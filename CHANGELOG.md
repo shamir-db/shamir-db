@@ -17,6 +17,16 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 ## [Unreleased]
 
 ### Fixed
+- `shamir-server service install` on Windows now refuses to install, with a
+  clear error and no change to the system, when the log file would be named
+  like the server program or the configuration file, including the default
+  log name next to the configuration (#2594).
+- `shamir-server service install` on Windows no longer confuses folders that
+  differ only in capitalization or separator spelling: a data directory is
+  still refused when it really holds the program or configuration under
+  another spelling, while folders that merely look similar (a longer sibling
+  name or a deeper folder) are correctly treated as separate and stay
+  usable (#2594).
 - `SELECT count(*) WHERE indexed_field = value` no longer counts postings
   whose row was deleted or whose stored bytes no longer decode between the
   index lookup and the count's row read (#2616): every candidate row is read,
@@ -34,6 +44,22 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   window plus catalogue/registry names, artifact identity and invocation
   before and after a real restart.
 
+### Vector search during a quantization transition no longer stalls the runtime
+- Fixed: while an SQ8 quantization fit was settling, filtered and unfiltered
+  vector searches scored the candidate rows inline on an async worker. On
+  runtimes with a single worker thread this stalled every other task until
+  the scan finished. The exact transition scoring now runs on the blocking
+  pool like the graph paths, with the same results.
+
+### Vector search after a quantization flip on small indexes
+- Fixed: a vector search on a small index (at most 256 live rows) could
+  return almost no committed rows if an SQ8 quantization fit completed
+  while the search was reading the pre-quantization buffer — the fit
+  drains that buffer after publication, so the search scored an emptied
+  set and only the transaction's own staged rows came back. The search now
+  re-checks the quantization flag after its scan and, when the flip has
+  happened, scores the live rows through the quantized route; staged rows
+  still merge on every route.
 ### Vector index: replacements survive a restart
 - Fixed: when one transaction replaced a vector (deleted and re-added the
   same row id), the durable delta log recorded the upsert before the
@@ -156,7 +182,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   anywhere in its row's history, so a clock set back could reclaim a
   version whose own replacement was newer than the cutoff. A version is
   now removed only when its IMMEDIATE successor's timestamp proves the
-  cutoff; unknown or too-recent successors keep the version.
+  cutoff, and a purge removes one unbroken run from the oldest version,
+  stopping at the first version that has to stay — while the history, the
+  cutoff and the protections are unchanged, repeating the same purge
+  cannot cut deeper through the gap an earlier purge left.
 - Fixed: a subscription `Gap` frame could be dropped when the client's
   queue was momentarily full and did not advance the stream. Gaps are now
   required frames: retried with backpressure and delivered once, in
