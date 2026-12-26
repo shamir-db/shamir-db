@@ -511,15 +511,44 @@ impl ShamirAdminExecutor {
             .await
             .map_err(|e| err(e.to_string()))?;
 
-        // S5c-X PR8b-2: dropping a quarantined subscription is refused —
-        // dropping is not evidence of consistency.
-        self.shamir
-            .ensure_drop_allowed(&name)
+        // Quiesce before ANY mutation; with `confirm_quarantine` the guard
+        // returns (claim keys, detach targets) instead of refusing. Claim
+        // keys cover ALL own pending keys (shared included, for the per-claim
+        // rollback); detach targets exclude destinations another subscription
+        // still binds.
+        let (claim_keys, detach_targets) = self
+            .shamir
+            .ensure_drop_allowed(&name, op.confirm_quarantine)
             .await
-            .map_err(repl_guard_error_to_batch)?; // quiesce (below) before ANY mutation
+            .map_err(repl_guard_error_to_batch)?;
+        let release_claims = if claim_keys.is_empty() {
+            Vec::new()
+        } else {
+            self.shamir
+                .resync_quarantine
+                .owner_claims_for_subscription(&name, &claim_keys)
+        };
         self.shamir
             .quiesce_subscription_lease_locked(&name, &_control)
             .await;
+        if op.confirm_quarantine && !detach_targets.is_empty() {
+            // Confirmed drop of a quarantined/pending subscription: detach
+            // each EXISTING released repo BEFORE the catalogue delete, so a
+            // stale active worker (lease quiesced above) cannot re-adopt a
+            // repo that the catalogue no longer names. Fail closed: an
+            // abandon error aborts here — the durable row and the pending
+            // quarantine claims stay intact, reads stay refused, and the
+            // retry re-runs the whole path.
+            for (db, repo) in &detach_targets {
+                if let Some(database) = self.shamir.get_db(db) {
+                    if let Some(repo) = database.get_repo(repo) {
+                        repo.abandon_replication()
+                            .await
+                            .map_err(|e| err(e.to_string()))?;
+                    }
+                }
+            }
+        }
 
         let del_op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new("subscriptions"),
@@ -536,12 +565,21 @@ impl ShamirAdminExecutor {
             .flush_system_repo_durable(&table)
             .await
             .map_err(|error| err(error.to_string()))?;
-        if result {
+        if result || op.confirm_quarantine {
             // PR8b: the delete can remove a non-quarantined row's cache
-            // entry (boxed: Round-14).
+            // entry (boxed: Round-14); a confirmed retry (row already gone)
+            // must still refresh before the claim rollback.
             Box::pin(self.shamir.refresh_resync_quarantine_cache())
                 .await
                 .map_err(|e| err(e.to_string()))?;
+        }
+        // Confirmed drop: release ONLY this subscription's own claims, per
+        // claim token, after durability + refresh succeeded. Other owners'
+        // claims over the same keys are preserved.
+        for claim in release_claims {
+            self.shamir
+                .resync_quarantine
+                .rollback_pending(&claim, claim_keys.clone());
         }
         Ok(admin_result(mpack!({
             "dropped_subscription": @(QueryValue::Str(name)),
@@ -625,7 +663,10 @@ impl ShamirAdminExecutor {
                     "",
                     "resync_required",
                     format!(
-                        "subscription '{name}' is quarantined (resync_required): DROP of a quarantined subscription is refused in this version; install a replacement seed per guide/09-seed-recovery.md, then Resume"
+                        "subscription '{name}' is quarantined (resync_required): a confirmed \
+                         DROP only abandons the subscription without repairing the stale data; \
+                         to recover, install a replacement seed into a NEW follower directory \
+                         per guide/09-seed-recovery.md, then Resume"
                     ),
                 ));
             }
