@@ -1,7 +1,7 @@
 use crate::mvcc_store::tests::gc::helpers::{
     archived_count, make_gate, make_mvcc, make_mvcc_with_gate,
 };
-use crate::mvcc_store::Retention;
+use crate::mvcc_store::{ts_key, Retention};
 use bytes::Bytes;
 use shamir_storage::types::RecordKey;
 
@@ -198,35 +198,149 @@ async fn purge_below_ts_respects_live_snapshot_floor() {
     mvcc.set_test_now(0);
 }
 
-/// Unknown-ts version: a version whose ts-key is missing is NEVER
-/// purged (can't prove it's old enough).
+/// #2628: the purge-through marker and the reclamation share one boundary.
+/// Writes that land after the marker is published (v3..v5) must survive a
+/// purge capped at the marker even with an unbounded time cutoff — an
+/// uncapped purge would reclaim them while the journal still serves their
+/// events, which the marker does not cover. A tombstone above the boundary
+/// survives too, `through: 0` removes nothing, and a later uncapped purge
+/// cleans up.
 #[tokio::test]
-async fn purge_below_ts_keeps_unknown_ts_versions() {
-    use crate::mvcc_store::ts_key;
-
+async fn purge_below_ts_through_never_exceeds_the_marker() {
     let mvcc = make_mvcc();
     mvcc.set_retention(Retention::keep_history()).unwrap();
 
-    // v1, v2 (history archives v1; both get ts-keys via record_ts).
+    let key = RecordKey::from(Bytes::from("k"));
     mvcc.set_test_now(1_000);
-    mvcc.set_versioned(RecordKey::from(Bytes::from("k")), Bytes::from("v1"))
+    mvcc.set_versioned(key.clone(), Bytes::from("v1"))
         .await
         .unwrap();
     mvcc.set_test_now(2_000);
-    mvcc.set_versioned(RecordKey::from(Bytes::from("k")), Bytes::from("v2"))
+    let v2 = mvcc
+        .set_versioned(key.clone(), Bytes::from("v2"))
         .await
         .unwrap();
 
-    // Surgically remove v1's ts-key so its age becomes unknown.
-    let v1 = mvcc.version_of(b"k") - 1; // v1 is one below the current version
-    let _ = mvcc.history_store().remove(ts_key(v1).into()).await;
+    // The marker is published; v3..v5 are the writes that land afterwards.
+    mvcc.record_purge_through(v2).await.unwrap();
+    for (ts, value) in [(3_000, "v3"), (4_000, "v4"), (5_000, "v5")] {
+        mvcc.set_test_now(ts);
+        mvcc.set_versioned(key.clone(), Bytes::from(value))
+            .await
+            .unwrap();
+    }
 
-    // Even an aggressive cutoff can't reclaim v1 — unknown age.
-    let deleted = mvcc.purge_below_ts(u64::MAX / 2).await.unwrap();
+    // A lone tombstone of another key, written entirely above the boundary
+    // (no value version under it).
+    let t = RecordKey::from(Bytes::from("t"));
+    mvcc.set_test_now(6_000);
+    mvcc.delete_versioned(t.clone()).await.unwrap();
+
+    // A ceiling of 0 removes nothing at all.
+    let removed = mvcc.purge_below_ts_through(u64::MAX, 0).await.unwrap();
+    assert_eq!(removed, 0, "through=0 removes nothing");
+
+    // Capped at the marker: only v1 is reclaimed. v2..v5 and the
+    // above-boundary tombstone survive.
+    let removed = mvcc.purge_below_ts_through(u64::MAX, v2).await.unwrap();
+    assert_eq!(
+        removed, 1,
+        "only v1 goes under the cap; v2 (the marker) stays"
+    );
+    let versions: Vec<u64> = mvcc
+        .history_of(b"k")
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| e.version)
+        .collect();
+    assert_eq!(versions, vec![v2, v2 + 1, v2 + 2, v2 + 3]);
+    assert_eq!(mvcc.history_of(b"t").await.unwrap().len(), 1);
+    assert_eq!(mvcc.purge_through().await.unwrap(), v2);
+
+    // A later uncapped purge cleans what the cap held back; only the
+    // current version remains for `k`, and the lone tombstone is gone.
+    mvcc.purge_below_ts(u64::MAX).await.unwrap();
+    let versions: Vec<u64> = mvcc
+        .history_of(b"k")
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| e.version)
+        .collect();
+    assert_eq!(versions, vec![v2 + 3], "only the current v5 remains");
+    assert!(mvcc.history_of(b"t").await.unwrap().is_empty());
+    assert_eq!(mvcc.purge_through().await.unwrap(), v2, "monotone");
+}
+
+/// A later timestamp on another row cannot establish when this row was
+/// replaced.
+#[tokio::test]
+async fn purge_below_ts_keeps_unknown_ts_versions() {
+    let mvcc = make_mvcc();
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+
+    // v1@1_000 and v2@2_000 of `k`; an unrelated write at 2_100 proves the
+    // feed is alive but proves nothing about `k`'s replacement; v3@3_000.
+    mvcc.set_test_now(1_000);
+    let v1 = mvcc
+        .set_versioned(RecordKey::from(Bytes::from("k")), Bytes::from("v1"))
+        .await
+        .unwrap();
+    mvcc.set_test_now(2_000);
+    let v2 = mvcc
+        .set_versioned(RecordKey::from(Bytes::from("k")), Bytes::from("v2"))
+        .await
+        .unwrap();
+    mvcc.set_test_now(2_100);
+    mvcc.set_versioned(RecordKey::from(Bytes::from("other")), Bytes::from("o1"))
+        .await
+        .unwrap();
+    mvcc.set_test_now(3_000);
+    mvcc.set_versioned(RecordKey::from(Bytes::from("k")), Bytes::from("v3"))
+        .await
+        .unwrap();
+
+    // Remove v2's ts-key: v1's replacement time is unknown, and v1's own
+    // time proves nothing (its age counts from its replacement). Without
+    // pre-cutoff proof, v1 stays even at an aggressive cutoff.
+    assert!(
+        mvcc.history_store()
+            .remove(ts_key(v2).into())
+            .await
+            .unwrap(),
+        "v2's ts-key must exist"
+    );
+    let deleted = mvcc.purge_below_ts(2_500).await.unwrap();
     assert_eq!(
         deleted, 0,
-        "unknown-ts version must be kept (can't prove it's old)"
+        "v1 without a known replacement stays (no pre-cutoff proof)"
     );
+    assert_eq!(mvcc.history_of(b"k").await.unwrap().len(), 3);
+
+    // Restore v2's timestamp and remove v1's own instead: the replacement
+    // is known again, so v1 is proven superseded and goes — its own missing
+    // timestamp must not keep it.
+    mvcc.history_store()
+        .set(
+            ts_key(v2).into(),
+            Bytes::copy_from_slice(&2_000u64.to_le_bytes()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        mvcc.history_store()
+            .remove(ts_key(v1).into())
+            .await
+            .unwrap(),
+        "v1's ts-key must exist"
+    );
+    let deleted = mvcc.purge_below_ts(2_500).await.unwrap();
+    assert_eq!(
+        deleted, 1,
+        "the known replacement supersedes v1 despite v1's own missing timestamp"
+    );
+    assert_eq!(mvcc.history_of(b"k").await.unwrap().len(), 2);
 
     mvcc.set_test_now(0);
 }
@@ -289,4 +403,74 @@ async fn purge_below_ts_zero_cutoff_reclaims_nothing() {
     assert_eq!(deleted, 0);
 
     mvcc.set_test_now(0);
+}
+
+// ========================================================================
+// T4-purge — the immediate successor proves a version's age
+// ========================================================================
+
+/// Shared fixture: one key written four times with the clock ROLLING BACK
+/// at the third write (ts: 1000, 2500, 2000, 3000 — versions 1..4), then
+/// `purge_below_ts(cutoff)`, returning the surviving versions.
+async fn rolled_back_timeline_purged(cutoff: u64, drop_ts_of_v2: bool) -> Vec<u64> {
+    let mvcc = make_mvcc();
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+    for ts in [1_000u64, 2_500, 2_000, 3_000] {
+        mvcc.set_test_now(ts);
+        mvcc.set_versioned(RecordKey::from(Bytes::from("k")), Bytes::from("v"))
+            .await
+            .unwrap();
+    }
+    if drop_ts_of_v2 {
+        // Simulate a lost commit time: the successor's age is unknown.
+        assert!(mvcc.history_store().remove(ts_key(2).into()).await.unwrap());
+    }
+    let purged = mvcc.purge_below_ts(cutoff).await.unwrap();
+    assert_eq!(
+        purged,
+        1 + usize::from(!drop_ts_of_v2 && cutoff > 2_500),
+        "v2 always goes; v1 joins only when the wider cutoff proves it"
+    );
+    mvcc.history_of(b"k")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.version)
+        .collect()
+}
+
+/// Known successor times: with cutoff 2500 the rollback (v3@2000 < 2500)
+/// proves v2's age, and ONLY v2 goes — v1's successor (v2@2500) is not
+/// below the cutoff, so v1 stays. The old max-eligible-cut rule removed
+/// v1 too, skipping its not-old-enough successor.
+#[tokio::test]
+async fn purge_removes_only_the_version_whose_successor_proves_the_cutoff() {
+    assert_eq!(
+        rolled_back_timeline_purged(2_500, false).await,
+        vec![1, 3, 4],
+        "v2 goes (successor v3@2000 < cutoff); v1 stays (successor v2@2500)"
+    );
+}
+
+/// Control with a cutoff one above the rollback: v1 and v2 both have
+/// successors strictly below 2501, so exactly they go.
+#[tokio::test]
+async fn purge_with_a_wider_cutoff_takes_both_proven_versions() {
+    assert_eq!(
+        rolled_back_timeline_purged(2_501, false).await,
+        vec![3, 4],
+        "v1 and v2 are proven by their successors"
+    );
+}
+
+/// A MISSING successor time (v2's commit time lost) keeps its
+/// predecessor: v1 stays even though a later version of the key is old
+/// enough — a clock rolled back may not skip an unprovable successor.
+#[tokio::test]
+async fn purge_keeps_a_version_when_its_successor_time_is_missing() {
+    assert_eq!(
+        rolled_back_timeline_purged(2_500, true).await,
+        vec![1, 3, 4],
+        "v1 is kept: v2's time is unknown; only v2 goes (v3@2000 proves it)"
+    );
 }
