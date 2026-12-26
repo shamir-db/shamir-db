@@ -16,6 +16,13 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### A failed write no longer costs the row's committed value
+- Fixed: when a single write, a batched write or a delete failed inside the
+  storage log, the background cleanup of old versions took the failed
+  version as the newest and destroyed the row's last committed value, in
+  memory and after a restart. The cleanup now never removes the newest
+  version the log actually holds for the row.
+
 ### Long reads keep the rows updated under them
 - Fixed: a read outside a transaction that ran longer than about half a minute
   could silently leave out rows updated after it began: missing from the answer,
