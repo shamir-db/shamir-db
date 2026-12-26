@@ -116,7 +116,7 @@ pub(crate) async fn run_abandon_receipt(
             if entered_with_reservation
                 && v3
                     .as_ref()
-                    .map_or(true, |v3| v3.outstanding_receipt.is_none())
+                    .is_none_or(|v3| v3.outstanding_receipt.is_none())
             {
                 return Err(DbError::RepoRequiresReopen(
                     "paused reservation without an outstanding receipt pointer; \
