@@ -29,6 +29,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::{AtomicCommitOutcome, Store};
+use shamir_tx::changefeed::cold;
 use shamir_tx::RepoTxGate;
 
 use crate::repo::changelog_store::write_domain::{RepoWriteError, RepoWritePermit};
@@ -40,16 +41,20 @@ use crate::repo::seed_install::{
 };
 use crate::tx::commit::core::RepoCore;
 
-use super::super::{apply, resume, stage};
+use super::super::{apply, checkpoint, resume, stage};
 use super::worker::ReceiptLease;
 
 const TX_STORE: &str = "__tx__";
 
-/// Worker entry (`ReceiptJobKind::Abandon`).
+/// Worker entry (`ReceiptJobKind::Abandon`). `confirmed: false` is the
+/// UNCONFIRMED-DROP form: ambiguous follower state refuses with the typed
+/// `DbError::ReplicationDestinationQuarantined` BEFORE any retirement work,
+/// so the caller keeps the subscription binding (fail closed).
 pub(crate) async fn run_abandon_receipt(
     repo: &RepoCore,
     info: Arc<dyn Store>,
     lease: &ReceiptLease,
+    confirmed: bool,
 ) -> DbResult<()> {
     // Same per-repo admission entry as the follower apply
     // (apply_replicated.rs): capture/seal blocks detach; a closed gate
@@ -108,16 +113,47 @@ pub(crate) async fn run_abandon_receipt(
     };
     let _marker = repo.marker_write_mutex().lock().await;
     let result = async {
+        // Finding 1: BOTH drop forms run this SAME serialized job. The
+        // unconfirmed form checks the ambiguity flags UNDER the write
+        // permit and returns WITHOUT any finish/retirement work: a HEALTHY
+        // follower keeps its binding and v3 provenance exactly like the old
+        // no-detach drop, an AMBIGUOUS one refuses with the typed
+        // quarantine error. Ambiguity = unresolved parked versions (a
+        // staged Prepared commit that failed before its atomic commit —
+        // `retire_parked()` removes only PROVEN-SETTLED guards, so any
+        // survivor is unresolved), a write reservation, or an outstanding
+        // v3 receipt. The `pause` Drop restores the entry reservation on
+        // every exit; the confirmed form owns the repair (or fails closed
+        // with `RepoRequiresReopen` when the ambiguity cannot be finished
+        // from the durable receipt).
+        if !confirmed {
+            if entered_with_reservation
+                || repo.write_domain().has_outstanding_reservation()
+                || v3
+                    .as_ref()
+                    .is_some_and(|v3| v3.outstanding_receipt.is_some())
+                || lease.retire_parked() > 0
+            {
+                return Err(DbError::ReplicationDestinationQuarantined {
+                    detail: format!(
+                        "repository '{}' still holds ambiguous follower state \
+                         (unresolved parked versions, a write reservation or an \
+                         outstanding receipt): DROP SUBSCRIPTION is refused — \
+                         re-send the drop with confirm_quarantine to release the \
+                         quarantine (local data stays in place; seed data is NOT \
+                         removed)",
+                        repo.name()
+                    ),
+                });
+            }
+            return Ok(());
+        }
         if v3_present {
             // A paused reservation is only legitimate while an outstanding
             // receipt pointer exists (it exists to protect that redo work).
             // Entered-with-reservation but nothing outstanding: fail closed
             // BEFORE any work — the `PausedReservation` Drop restores it.
-            if entered_with_reservation
-                && v3
-                    .as_ref()
-                    .is_none_or(|v3| v3.outstanding_receipt.is_none())
-            {
+            if entered_with_reservation && v3.is_none_or(|v3| v3.outstanding_receipt.is_none()) {
                 return Err(DbError::RepoRequiresReopen(
                     "paused reservation without an outstanding receipt pointer; \
                      reopen owns it"
@@ -128,6 +164,14 @@ pub(crate) async fn run_abandon_receipt(
             // reservation and retires parked guards — nothing releases them
             // here, so a failure below leaves the durable pause intact.
             apply::finish_outstanding_local(repo, &permit, &info, &gate, lease, &mut pause).await?;
+        }
+        // Defensive: retire only ALREADY-PUBLISHED parked guards; any guard
+        // left behind is an unpublished version the retirement must not
+        // outlive — refuse, reopen owns it.
+        if lease.retire_parked() > 0 {
+            return Err(DbError::RepoRequiresReopen(
+                "unresolved parked versions require reopen".into(),
+            ));
         }
         let pause_holds_reservation = pause.reservation.is_some();
         retire_follower_provenance(
@@ -251,21 +295,101 @@ async fn retire_follower_provenance(
         }
     };
     // Certified horizon → ordinary journal J BEFORE the v3 record is
-    // deleted (ordinary cold_reconcile deletes WAL-less journal rows above
-    // J). A repair ceiling that hinders the transfer refuses the retirement
-    // — v3 stays and a later retry retransfers once the ceiling clears.
+    // deleted (ordinary cold recovery deletes WAL-less journal rows above
+    // J). A repair ceiling that hinders the BASELINE transfer refuses the
+    // retirement — v3 stays and a later retry retransfers once the ceiling
+    // clears. The applied suffix beyond the baseline is certified only
+    // version-by-version below; never promoted blindly.
     let feed = repo.changefeed().await?.feed;
-    let horizon = v3.clean_through.unwrap_or(0);
+    let baseline = v3.clean_through.unwrap_or(0);
     if let Some(ceiling) = feed.repair_ceiling_clamp() {
-        if horizon > ceiling.saturating_sub(1) {
+        if baseline > ceiling.saturating_sub(1) {
             return Err(DbError::Storage(format!(
-                "clean-horizon transfer to {horizon} is hindered by the repair \
+                "clean-horizon transfer to {baseline} is hindered by the repair \
                  ceiling {ceiling} on repo {}; retirement refused",
                 repo.name()
             )));
         }
     }
+    // Settled suffix ceiling: the minimum of the RAM visible floor, the RAM
+    // durable watermark and the PERSISTED LastCommittedVersion marker — a
+    // version missing from any of the three is never certified.
+    let settled = gate
+        .visible_floor()
+        .min(gate.durable_watermark())
+        .min(stage::load_last_committed_marker(repo).await?);
+    // A repair ceiling at or below the settled suffix hinders the transfer:
+    // refuse, never clamp the suffix end (a clamp would silently drop
+    // applied rows — e.g. seed gap [1,1] losing applied 2,3 on reopen).
+    if let Some(ceiling) = feed.repair_ceiling_clamp() {
+        if ceiling <= settled {
+            return Err(DbError::Storage(format!(
+                "repair ceiling {ceiling} is at or below the settled suffix \
+                 {settled} on repo {}; clean-horizon transfer refused",
+                repo.name()
+            )));
+        }
+    }
+    // The journal store the per-version verification reads from — the same
+    // store the feed's writer persists to.
+    let store = repo.follower_journal_store().await?;
+    // Start from the certified coverage: the v3 baseline, the persisted J
+    // and the persisted retention cut (versions ≤ cut are truncated but
+    // certified), all capped at the settled suffix.
+    let mut horizon = baseline
+        .max(feed.clean_horizon())
+        .max(feed.cut_horizon().min(settled));
+    // FIFO confirm of the settled suffix BEFORE the scan (the writer
+    // persists gap markers ahead of J).
+    checkpoint::confirm_journal(repo, settled).await?;
+    // Strict per-version verification of the settled suffix above the
+    // existing coverage. Bounded: one key read per version, no allocation.
+    // A certified gap is crossed as certified coverage, never re-verified.
+    while horizon < settled {
+        let version = horizon + 1;
+        if let Some((first, through)) = feed.certified_gap_interval() {
+            if (first..=through).contains(&version) {
+                horizon = through.min(settled);
+                continue;
+            }
+        }
+        if cold::read_event(store.as_ref(), version).await?.is_none() {
+            // Finding 3: a missing version may advance ONLY on exact
+            // durable evidence — a certified existing gap/cut (handled
+            // above) or a per-version proven-unwritten proof record. The
+            // old terminal-missing exception is REMOVED: an unexplained
+            // hole fails closed, never certified, never silently skipped.
+            match super::unwritten_proof::load_unwritten_proof(repo, version).await? {
+                Some(true) => {
+                    // Exact proven-unwritten evidence: cross as certified
+                    // coverage (the proof is durable and immutable; the id
+                    // can never be reused above the raised LCV floor).
+                    horizon = version;
+                    continue;
+                }
+                Some(false) => {
+                    return Err(DbError::Storage(format!(
+                        "journal hole at {version} below the settled suffix \
+                         {settled} on repo {} has a proof record for a \
+                         DIFFERENT version; refusing to certify or retire",
+                        repo.name()
+                    )));
+                }
+                None => {
+                    return Err(DbError::Storage(format!(
+                        "unaccounted journal hole at {version} below the \
+                         settled suffix {settled} on repo {}; refusing to \
+                         certify or retire",
+                        repo.name()
+                    )));
+                }
+            }
+        }
+        horizon = version;
+    }
     if horizon > 0 {
+        // Monotonic J put (flushes, preserves gaps, keeps any horizon
+        // greater than ours).
         feed.record_clean_horizon(horizon).await?;
     }
     let floor = stage::load_last_committed_marker(repo)

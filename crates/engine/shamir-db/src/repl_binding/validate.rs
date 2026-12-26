@@ -393,11 +393,11 @@ impl ShamirDb {
     /// - `.0` claim keys — EVERY pending key of this subscription, shared
     ///   ones included, for the per-claim rollback;
     /// - `.1` detach targets — the engine-side repo-detach set: the row's
-    ///   exact bound destinations (only when the row is quarantined or
-    ///   pending; a HEALTHY confirmed drop never detaches a live binding)
-    ///   unioned with the own pending keys, minus every destination still
-    ///   bound by ANOTHER subscription's durable row (no stealing), even on
-    ///   the absent-row retry.
+    ///   exact bound destinations UNIONED with the own pending keys, minus
+    ///   every destination still bound by ANOTHER subscription's durable
+    ///   row (no stealing), for BOTH forms (a healthy drop must still
+    ///   detach an interrupted apply), even on the absent-row retry.
+    ///
     /// The caller abandons `.1` repos after quiescence, before the catalogue
     /// delete.
     pub(crate) async fn ensure_drop_allowed(
@@ -427,36 +427,75 @@ impl ShamirDb {
         let checked = if destinations.is_empty() {
             vec![("<unknown>".to_string(), "<unknown>".to_string())]
         } else {
-            destinations
+            destinations.clone()
         };
-        let quarantined = row_is_quarantined(&row)
-            || checked
-                .iter()
-                .any(|(db, repo)| self.destination_is_pending_quarantined(db, Some(repo.as_str())));
-        if confirm_quarantine {
-            if !quarantined {
-                // A confirmed drop of a HEALTHY subscription is a plain
-                // drop: nothing to release, no repo to detach. Its own
-                // pending keys (if any) still roll back.
-                return Ok((pending, Vec::new()));
-            }
-            // Dedup bound + pending via TSet (no O(n²) scan).
-            let mut bound: TSet<(String, String)> = TSet::default();
-            for key in checked.iter().chain(pending.iter()) {
-                bound.insert(key.clone());
-            }
-            let bound: Vec<(String, String)> = bound.into_iter().collect();
-            let detach = self.exclude_other_bindings(name, bound).await?;
-            return Ok((pending, detach));
-        }
-        for (db, repo) in &checked {
-            if row_is_quarantined(&row)
-                || self.destination_is_pending_quarantined(db, Some(repo.as_str()))
-            {
+        if !confirm_quarantine {
+            if let Some((db, repo)) = pending.first() {
                 return Err(quarantined_error(name, db, repo));
             }
+            for (db, repo) in &checked {
+                if row_is_quarantined(&row)
+                    || self.destination_is_pending_quarantined(db, Some(repo.as_str()))
+                {
+                    return Err(quarantined_error(name, db, repo));
+                }
+            }
         }
-        Ok((Vec::new(), Vec::new()))
+        // Detach real destinations and own pending keys, except destinations
+        // still bound by another subscription.
+        let mut bound: TSet<(String, String)> = TSet::default();
+        for key in destinations.iter().chain(pending.iter()) {
+            bound.insert(key.clone());
+        }
+        let detach = self
+            .exclude_other_bindings(name, bound.into_iter().collect())
+            .await?;
+        Ok((
+            if confirm_quarantine {
+                pending
+            } else {
+                Vec::new()
+            },
+            detach,
+        ))
+    }
+
+    /// Finding 1: BOTH drop forms detach every last-owner target through the
+    /// SAME serialized receipt-worker `Abandon` job (`RepoInstance::
+    /// abandon_replication`), invoked AFTER the subscription quiesce and
+    /// BEFORE the catalogue delete. Confirmed runs the full repair/detach;
+    /// unconfirmed detaches only a HEALTHY follower — the job's preflight
+    /// refuses ambiguous follower state (unresolved parked versions, a write
+    /// reservation, an outstanding receipt) with the typed
+    /// [`DbError::ReplicationDestinationQuarantined`] and the binding
+    /// survives (fail closed).
+    pub(crate) async fn abandon_drop_targets(
+        &self,
+        name: &str,
+        confirm_quarantine: bool,
+        targets: &[(String, String)],
+    ) -> DbResult<()> {
+        for (db, repo_name) in targets {
+            let Some(repo) = self
+                .get_db(db)
+                .and_then(|database| database.get_repo(repo_name))
+            else {
+                continue;
+            };
+            // Finding 1: BOTH forms run the SAME serialized receipt-worker
+            // job — admission and the authoritative ambiguity flags are
+            // checked INSIDE the job. A typed quarantine refusal maps to
+            // the standard unconfirmed-DROP error for this target.
+            if let Err(error) = repo.abandon_replication(confirm_quarantine).await {
+                return Err(match error {
+                    DbError::ReplicationDestinationQuarantined { .. } => {
+                        quarantined_error(name, db, repo_name)
+                    }
+                    other => other,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Remove from `keys` every destination still bound by ANOTHER

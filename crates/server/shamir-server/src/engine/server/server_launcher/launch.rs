@@ -379,6 +379,10 @@ impl ServerLauncher {
                 shutdown_token.clone(),
             )
             .with_background_jobs(Arc::clone(&background_jobs));
+            let registry = match config.backup_allowed_roots.clone() {
+                Some(roots) => registry.with_allowed_roots(roots),
+                None => registry,
+            };
             Arc::new(match maintenance_gate.as_ref() {
                 Some(gate) => registry.with_maintenance_gate(gate.clone()),
                 None => registry,
@@ -690,6 +694,7 @@ impl ServerLauncher {
             handler: &handler,
             meta: &meta,
             handler_concrete: &handler_concrete,
+            response_budget: &byte_budget,
             conn_tasks: &conn_tasks,
         };
         let spawned = on_heap(|| spawn_listeners(&listener_env, &shutdown_token)).await;

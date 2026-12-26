@@ -16,7 +16,29 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Added
+- Optional top-level server-config key `backup_allowed_roots`: an allowlist
+  of existing absolute root directories that operator-started online backup
+  destinations must resolve under (fail closed: an empty list denies every
+  manual backup, a destination outside every root is refused before any
+  write). Nothing changes without the key — absent `backup_allowed_roots`
+  keeps the previous manual-destination behaviour exactly; scheduled runs
+  from the `backup` block are unaffected (#2630).
+
 ### Fixed
+- The offline logical import no longer throws away a finished load with
+  `staged stores still locked` when closing its stores takes longer than
+  10 seconds, as it can on a slow or busy disk.
+
+- Subscription pushes waiting to be written now count in the reply byte
+  budget, under the same per-session share as replies. Before, the queued
+  frames of a connection were limited only by their number (#2638).
+
+- Pull replication page encoding now reserves the exact MessagePack array
+  header for the truncated prefix length (1/3/5 bytes instead of a fixed
+  5-byte worst case) (#2625), so a single journal event that fits its real
+  header is no longer refused as an empty page, and a full page that fits
+  the budget is still returned as one whole encoding.
 - `shamir-server service install` on Windows now refuses to install, with a
   clear error and no change to the system, when the log file would be named
   like the server program or the configuration file, including the default
@@ -60,6 +82,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   re-checks the quantization flag after its scan and, when the flip has
   happened, scores the live rows through the quantized route; staged rows
   still merge on every route.
+
 ### Vector index: replacements survive a restart
 - Fixed: when one transaction replaced a vector (deleted and re-added the
   same row id), the durable delta log recorded the upsert before the
@@ -181,9 +204,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: `PurgeHistory` judged a version's age by the newest timestamp
   anywhere in its row's history, so a clock set back could reclaim a
   version whose own replacement was newer than the cutoff. A version is
-  now removed only when its IMMEDIATE successor's timestamp proves the
-  cutoff, and a purge removes one unbroken run from the oldest version,
-  stopping at the first version that has to stay — while the history, the
+  now removed only when its IMMEDIATE successor among the versions the
+  log still holds proves the cutoff, and a purge removes one unbroken run
+  from the oldest version, stopping at the first version that has to stay
+  — including when a fresh historical read makes an in-flight batch come
+  back short; while the history, the
   cutoff and the protections are unchanged, repeating the same purge
   cannot cut deeper through the gap an earlier purge left.
 - Fixed: a subscription `Gap` frame could be dropped when the client's
@@ -231,6 +256,31 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   could compile repeatedly. They now compile once per query. Converting
   grouped results to numeric output slots no longer recompiles projection
   filters.
+
+### Follower receipt: proof-commit failure now fails the repo closed
+- Fixed: when the durable proof that a failed follower batch's allocated
+  versions were never written could itself not be persisted (plain commit
+  failure, or an uncertain commit whose read-back cannot prove the
+  versions), the pipeline previously returned the ambiguous original
+  storage error while keeping the repo writable. It now parks the armed
+  guards, fences the repo's direct MVCC writes, and fails with the typed
+  `RepoRequiresReopen` error naming the repo and the proof failure — no
+  recovery runs against the unproven state; a reopen resumes cleanly.
+
+### Replication detach (confirmed/unconfirmed drop) durability
+- Fixed: the UNCONFIRMED drop no longer silently skips detachment of a
+  destination it is the last owner of: confirmed and unconfirmed drops now
+  route the detachment through the SAME serialized receipt-worker abandon
+  job. The unconfirmed form refuses ambiguous follower state (unresolved
+  parked versions, a write reservation, an outstanding receipt) with the
+  typed `replication_destination_quarantined` error and keeps the binding;
+  a healthy destination keeps its old no-detach behavior.
+- Fixed: allocations proven never written (a follower batch that fails
+  before its Prepared commit) now record durable exact per-version proof
+  (with a non-regressing version floor, so the ids are never reused), and
+  the abandonment certifies such holes only from that proof — an
+  unexplained journal hole fails the drop closed instead of being silently
+  skipped.
 
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
@@ -295,9 +345,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: a confirmed DROP finishes outstanding apply before detaching.
   Unconfirmed DROP refuses even when only a pending quarantine claim
   survives a lost catalogue row.
+- Fixed: when SEVERAL subscriptions bind the same repository, dropping one
+  of them removes only its own binding: no detach, no receipt release. While
+  a remaining binding's interrupted apply leaves an unresolved reservation,
+  ordinary writes of the repository stay blocked and its unconfirmed DROP is
+  refused. The LAST confirmed DROP finishes the interrupted receipt first —
+  applied versions and a verified journal suffix survive, allocations proven
+  never written settle as aborted — then retires the repository's seed
+  provenance, and ordinary writes work again.
 - Changed: a leader now distinguishes missing identity-fence support
   (`unsupported_operation`) from a quarantined source (`resync_required`
   or, at the final Pull check, `replication_destination_quarantined`).
+  Diagnostics can tell the three refusals apart.
 
 ### Replication: a schema mismatch on a follower no longer quarantines it
 - Fixed: a change for a table that the follower lacks, has indexed or keeps no
@@ -640,6 +699,13 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Breaking (TypeScript types only): `TransactionInfo` has no index signature
   any more, `CancelOutcome` and `SessionAuthError.code` are literal unions, and
   casts written for the old loose types may no longer compile.
+
+### A failed write no longer costs the row's committed value
+- Fixed: when a single write, a batched write or a delete failed inside the
+  storage log, the background cleanup of old versions took the failed
+  version as the newest and destroyed the row's last committed value, in
+  memory and after a restart. The cleanup now never removes the newest
+  version the log actually holds for the row.
 
 ### Long reads and the runtime
 - Fixed: `DISTINCT`, `HAVING`, the ordering of `GROUP BY` keys and the sort of a

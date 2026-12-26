@@ -471,23 +471,22 @@ async fn apply_fresh(
         let end = chunk_end(&prepared, start);
         let mut guards = Vec::with_capacity(end - start);
         for event in &mut prepared[start..end] {
-            let mut guard = gate.assign_next_version_guarded();
-            // Receipt materialization writes follower-visible rows before local
-            // publication. A panic in that window must reopen, never Aborted-mark
-            // the allocated version and advance the floors beneath those rows.
-            guard.visibility_started_without_wal();
+            let guard = gate.assign_next_version_guarded();
+            // Arming is DEFERRED to the first possible write: an UNARMED
+            // guard's Drop aborts BOTH trackers (nothing was written), so a
+            // pre-Prepared failure settles the guards as unwritten instead
+            // of parking them into a requires-reopen hang.
             event.version = Some(guard.version());
             guards.push(guard);
         }
-        // Guard ownership across errors (finding 2): from allocation until
-        // publication the worker OWNS these guards — on ANY failure they are
-        // PARKED in the lease (never dropped), because a dropped guard
-        // marks Aborted and advances the watermarks past still-unpublished
-        // versions while the repo keeps serving. Storage failures retry the
-        // idempotent pipeline inline (the durable receipt is the redo
-        // authority); the 3rd failure or any NON-retryable error parks and
-        // returns. Parked guards retire on the next successful publication,
-        // or at worker shutdown under quarantine (requires_reopen).
+        // Guard ownership across errors (finding 2): from the Prepared batch
+        // submission until publication the worker OWNS these guards — on
+        // failure they are PARKED (a dropped armed guard would demand reopen
+        // over possibly-written versions). A failure before the first
+        // submission drops the UNARMED guards instead. Storage failures
+        // retry inline; the 3rd failure or any NON-retryable error parks
+        // and returns. `submitted` carries that state across retries.
+        let mut submitted = false;
         let mut attempt = 0usize;
         let (new_bookmark, chunk_local_end) = loop {
             match try_chunk(
@@ -498,6 +497,8 @@ async fn apply_fresh(
                 events,
                 &origins[start..end],
                 &prepared[start..end],
+                &mut guards,
+                &mut submitted,
                 &old,
                 lease,
             )
@@ -507,8 +508,77 @@ async fn apply_fresh(
                 Err(error) => {
                     attempt += 1;
                     if !matches!(error, DbError::Storage(_)) || attempt >= 3 {
-                        let parked: Vec<_> = guards.drain(0..end - start).collect();
-                        lease.park(parked);
+                        // Finding (pre-Prepared guard hang): park ONLY once
+                        // the Prepared batch was submitted (guards armed —
+                        // WAL-free ambiguity).
+                        let mut parked: Vec<_> = guards.drain(0..end - start).collect();
+                        if submitted {
+                            lease.park(parked);
+                        } else {
+                            // Finding 3: proven-unwritten pre-submission
+                            // allocations. The guards are ARMED BEFORE the
+                            // proof commit's await points: any interruption
+                            // (cancel/panic) fail-closes through the
+                            // reopen-on-drop Drop — no unproven abort. On
+                            // durable proof success each guard is settled
+                            // EXPLICITLY via `settle_proven_unwritten`
+                            // (abort + disarm; never a blind drop of armed
+                            // guards); on proof failure they stay ARMED and
+                            // PARKED — fail closed.
+                            let versions: Vec<u64> =
+                                parked.iter().map(|guard| guard.version()).collect();
+                            for guard in parked.iter_mut() {
+                                guard.visibility_started_without_wal();
+                            }
+                            match resume::unwritten_proof::record_unwritten_proof(
+                                repo, permit, &versions,
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    // The durable proof IS the unwritten
+                                    // evidence: settle both trackers Aborted
+                                    // and disarm (no reopen obligation).
+                                    for guard in parked {
+                                        guard.settle_proven_unwritten();
+                                    }
+                                }
+                                Err(proof_error) => {
+                                    // #2626: without the durable proof
+                                    // NOTHING evidences these pre-Prepared
+                                    // allocations as unwritten — no WAL
+                                    // entry, no receipt, no reservation —
+                                    // so no running recovery path can ever
+                                    // discharge them. Fail stop: retain the
+                                    // guards ARMED (park), fence the gate
+                                    // (refuses direct MVCC writes AND sets
+                                    // `requires_reopen`), and return the
+                                    // typed reopen error with repo/context.
+                                    // Visibility waiters need no explicit
+                                    // wake: `await_visible` re-checks
+                                    // `requires_reopen()` on every 50 ms
+                                    // park slice and returns
+                                    // `VisibleOutcome::ReopenRequired`.
+                                    lease.park(parked);
+                                    gate.fence_writes();
+                                    log::error!(
+                                        "receipt worker: unwritten-proof \
+                                         persistence failed ({proof_error}); \
+                                         parking {} armed guards and fencing \
+                                         writes on repo {}",
+                                        versions.len(),
+                                        repo.name()
+                                    );
+                                    return Err(DbError::RepoRequiresReopen(format!(
+                                        "repo {}: unwritten-proof persistence \
+                                         failed ({proof_error}); {} armed \
+                                         guards parked, writes fenced",
+                                        repo.name(),
+                                        versions.len()
+                                    )));
+                                }
+                            }
+                        }
                         // Paused reservation (PR6b-2c): only when a receipt
                         // is OUTSTANDING — the parked guards alone do not
                         // justify rejecting ordinary admission repo-wide. A
@@ -606,6 +676,8 @@ async fn try_chunk(
     events: &[ReplicatedEvent],
     origins: &[usize],
     prepared: &[PreparedEvent],
+    guards: &mut [shamir_tx::VersionGuard],
+    submitted: &mut bool,
     old: &BookmarkV3,
     lease: &ReceiptLease,
 ) -> DbResult<(u64, u64)> {
@@ -670,7 +742,17 @@ async fn try_chunk(
                 }
             }
         }
-        stage::commit_prepared(repo, permit, info, &plan, old).await?;
+        // Finding (pre-Prepared guard hang): `commit_prepared` invokes this
+        // AFTER its atomic batch staged and BEFORE submission — from there on
+        // a failure is WAL-free ambiguity, so the guards must fail closed
+        // and park. Idempotent across inline retries.
+        stage::commit_prepared(repo, permit, info, &plan, old, || {
+            *submitted = true;
+            for guard in guards.iter_mut() {
+                guard.visibility_started_without_wal();
+            }
+        })
+        .await?;
         #[cfg(any(test, feature = "test-util"))]
         fail_after(repo.name(), Phase::Prepared)?;
     }

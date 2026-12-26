@@ -67,8 +67,12 @@ pub(crate) enum ReceiptJobKind {
     /// Prepared/Materialized receipt from the LOCAL durable receipt only
     /// (no upstream events, no offered-identity check), then durably
     /// retire the follower v3 provenance. Serialized with applies through
-    /// this worker and the repository write domain.
-    Abandon,
+    /// this worker and the repository write domain. `confirmed: false`
+    /// adds the unconfirmed-DROP preflight: ambiguous follower state
+    /// (unresolved parked versions, a write reservation, an outstanding
+    /// receipt) refuses the job with the typed quarantine error instead of
+    /// retiring anything.
+    Abandon { confirmed: bool },
 }
 
 /// The worker's lease: parked guards, the paused reservation, and the idle
@@ -147,7 +151,10 @@ impl ReceiptLease {
 
     /// Commit parked obligations only after both visibility and durability
     /// floors cover them; retain any version not yet safely published.
-    pub(crate) fn retire_parked(&self) {
+    /// Returns the count of UNRESOLVED parked guards left behind (versions
+    /// not covered by both floors) — callers that are about to retire
+    /// durable follower provenance must refuse on a nonzero count.
+    pub(crate) fn retire_parked(&self) -> usize {
         let visible = self.inner.gate.last_committed();
         let durable = self.inner.gate.durable_watermark();
         let mut parked = self
@@ -163,7 +170,9 @@ impl ReceiptLease {
                 pending.push(guard);
             }
         }
+        let remaining = pending.len();
         *parked = pending;
+        remaining
     }
 
     /// Idle count of parked guards, for tests and diagnostics.
@@ -364,10 +373,11 @@ pub(crate) async fn receipt_handler(mut state: ReceiptJobState) {
                 )
                 .await
             }
-            ReceiptJobKind::Abandon => run_abandon_receipt(
+            ReceiptJobKind::Abandon { confirmed } => run_abandon_receipt(
                 &job.payload.repo,
                 Arc::clone(&job.payload.info),
                 state.lease(),
+                confirmed,
             )
             .await
             .map(|()| ApplyOutcome::Skipped),

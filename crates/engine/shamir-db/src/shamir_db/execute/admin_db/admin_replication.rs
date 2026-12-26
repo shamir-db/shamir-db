@@ -511,11 +511,7 @@ impl ShamirAdminExecutor {
             .await
             .map_err(|e| err(e.to_string()))?;
 
-        // Quiesce before ANY mutation; with `confirm_quarantine` the guard
-        // returns (claim keys, detach targets) instead of refusing. Claim
-        // keys cover ALL own pending keys (shared included, for the per-claim
-        // rollback); detach targets exclude destinations another subscription
-        // still binds.
+        // Quiesce before ANY mutation; the guard returns (claims, targets).
         let (claim_keys, detach_targets) = self
             .shamir
             .ensure_drop_allowed(&name, op.confirm_quarantine)
@@ -531,24 +527,19 @@ impl ShamirAdminExecutor {
         self.shamir
             .quiesce_subscription_lease_locked(&name, &_control)
             .await;
-        if op.confirm_quarantine && !detach_targets.is_empty() {
-            // Confirmed drop of a quarantined/pending subscription: detach
-            // each EXISTING released repo BEFORE the catalogue delete, so a
-            // stale active worker (lease quiesced above) cannot re-adopt a
-            // repo that the catalogue no longer names. Fail closed: an
-            // abandon error aborts here — the durable row and the pending
-            // quarantine claims stay intact, reads stay refused, and the
-            // retry re-runs the whole path.
-            for (db, repo) in &detach_targets {
-                if let Some(database) = self.shamir.get_db(db) {
-                    if let Some(repo) = database.get_repo(repo) {
-                        repo.abandon_replication()
-                            .await
-                            .map_err(|e| err(e.to_string()))?;
-                    }
-                }
-            }
-        }
+        // Detach EVERY last-owner target through the SAME serialized
+        // receipt-worker Abandon job (after quiescence, before the delete):
+        // confirmed always detaches; unconfirmed detaches only a HEALTHY
+        // follower — the authoritative guards (parked versions, reservation,
+        // outstanding receipt) run INSIDE the job, refusing with the typed
+        // `replication_destination_quarantined`.
+        self.shamir
+            .abandon_drop_targets(&name, op.confirm_quarantine, &detach_targets)
+            .await
+            .map_err(|e| match e {
+                DbError::ReplicationDestinationQuarantined { .. } => repl_guard_error_to_batch(e),
+                other => err(other.to_string()),
+            })?;
 
         let del_op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new("subscriptions"),
@@ -566,16 +557,12 @@ impl ShamirAdminExecutor {
             .await
             .map_err(|error| err(error.to_string()))?;
         if result || op.confirm_quarantine {
-            // PR8b: the delete can remove a non-quarantined row's cache
-            // entry (boxed: Round-14); a confirmed retry (row already gone)
-            // must still refresh before the claim rollback.
+            // Refresh before the claim rollback (also covers the retry).
             Box::pin(self.shamir.refresh_resync_quarantine_cache())
                 .await
                 .map_err(|e| err(e.to_string()))?;
         }
-        // Confirmed drop: release ONLY this subscription's own claims, per
-        // claim token, after durability + refresh succeeded. Other owners'
-        // claims over the same keys are preserved.
+        // Release ONLY this subscription's own claims, per claim token.
         for claim in release_claims {
             self.shamir
                 .resync_quarantine
