@@ -283,6 +283,19 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   version-1 buffer-config rows remain readable and retain their stored flush
   settings. Embedded write-back buffers still honor both settings (#2656).
 
+### Fixed
+- Derive `WireCodec`: `Self` in a named field type is replaced with the enum's own name
+  before the type is copied into the generated payload structs, so `Wrap { inner:
+  Box<Self> }` compiles; newtype payloads are inferred instead of copied, so
+  `Branch(Vec<Self>)` works. Direct self-recursion in an unnamed newtype payload is still
+  refused (#2738).
+- Derive `WireCodec`: a variant field named `serializer` no longer shadows the serializer
+  parameter, and the decoder's numeric-key helper is renamed so a module-local `Id` no
+  longer changes the payload type a variant decodes (#2739).
+- Derive `WireCodec`: the recursion check only rejects a bare path naming the enum, so
+  `enum Event { Imported(other::Event) }` with an unrelated same-named type is accepted,
+  and the error is reported at the field type instead of the enum name (#2740).
+
 ### Added
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist
   of existing absolute root directories that operator-started online backup
