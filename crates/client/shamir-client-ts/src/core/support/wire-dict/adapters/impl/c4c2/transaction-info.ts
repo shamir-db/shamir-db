@@ -63,7 +63,7 @@
  */
 
 import { WireStrictError } from '../../../primitives/errors.js';
-import { MAX_SKIP_DEPTH, type StrictReader } from '../../../primitives/reader.js';
+import { type StrictReader } from '../../../primitives/reader.js';
 import { type WireWriter } from '../../../primitives/writer.js';
 import { sliceCodec } from '../../slice-codec.js';
 import type { WireDictAdapter } from '../../adapter.js';
@@ -195,7 +195,7 @@ function checkU64(raw: unknown, name: string): bigint {
 export const TRANSACTION_INFO_ADAPTER: WireDictAdapter = {
   typeName: 'TransactionInfo',
 
-  read(reader, budget) {
+  read(reader, budget, tolerant = reader.tolerant) {
     if (budget <= 0) {
       throw new WireStrictError('decode', 'TransactionInfo: nested slice depth budget exceeded');
     }
@@ -239,7 +239,10 @@ export const TRANSACTION_INFO_ADAPTER: WireDictAdapter = {
           throw new WireStrictError('decode', 'TransactionInfo: duplicate member id ' + String(id));
         }
         unknownSeen.add(id);
-        reader.skipValue(MAX_SKIP_DEPTH, 'TransactionInfo unknown member');
+        // The skip bound is the TOTAL physical ledger (every enclosing
+        // container charges MAX_RAW_WIRE_DEPTH), independent of the slice
+        // graph budget.
+        reader.skipUnknownValue('TransactionInfo unknown member');
         continue;
       }
       if (seen[id]!) {
@@ -279,7 +282,10 @@ export const TRANSACTION_INFO_ADAPTER: WireDictAdapter = {
             reader.readNil();
             value.visibility = null;
           } else {
-            value.visibility = sliceCodec().read(reader, 'VisibilityState', budget);
+            // Lane #2618: the reply context rides into the visibility, so
+            // an unknown member inside `VisibilityState::Pending` is
+            // skipped by the slice codec instead of refused.
+            value.visibility = sliceCodec().read(reader, 'VisibilityState', budget, tolerant);
           }
           break;
       }

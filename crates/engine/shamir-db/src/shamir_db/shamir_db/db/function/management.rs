@@ -186,7 +186,7 @@ impl ShamirDb {
         // `ready` is Some for shamir sources: the service already built and
         // gate-checked the function, so rebuild from bytes would compile
         // twice under two gate acquisitions.
-        let (wasm, lang_tag, source_str, ready, call_signature) =
+        let (wasm, lang_tag, lang_version, source_str, ready, call_signature) =
             on_heap(|| self.materialize_function_source(source, &actor, opts.optimize)).await?;
         let (wf, report) = match ready {
             Some((wf, report)) => (wf, report),
@@ -256,6 +256,12 @@ impl ShamirDb {
             "lang".to_string(),
             shamir_types::types::value::QueryValue::Str(lang_tag.to_string()),
         );
+        if let Some(lang_version) = lang_version {
+            m.insert(
+                "lang_version".to_string(),
+                shamir_types::types::value::QueryValue::Int(lang_version as i64),
+            );
+        }
         m.insert(
             "source".to_string(),
             match source_str {

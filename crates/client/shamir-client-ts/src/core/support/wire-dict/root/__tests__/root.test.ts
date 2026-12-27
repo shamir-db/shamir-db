@@ -21,6 +21,7 @@ interface VectorRecord {
   readonly type: string;
   readonly kind: 'accept' | 'reject';
   readonly hex: string;
+  readonly canonicalHex?: string;
   readonly error?: string;
   readonly variant?: string;
   readonly nilForm?: boolean;
@@ -148,8 +149,12 @@ describe('root codec slice: accept vectors', () => {
         continue;
       }
       const reEncoded = encodeOf(vector.type)(decoded);
-      if (hexOf(reEncoded) !== vector.hex) {
-        failures.push(`${vector.name}: re-encoded ${hexOf(reEncoded)} != ${vector.hex}`);
+      // A lane #2618 row carries the unknown member its reply codec SKIPS,
+      // so the canonical re-encode drops it: compare against the row's
+      // `canonicalHex` when the row carries one.
+      const expected = vector.canonicalHex ?? vector.hex;
+      if (hexOf(reEncoded) !== expected) {
+        failures.push(`${vector.name}: re-encoded ${hexOf(reEncoded)} != ${expected}`);
       }
     }
     expect(failures).toEqual([]);

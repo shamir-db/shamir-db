@@ -132,6 +132,7 @@ fn function_receipt() -> FunctionValidatorReceiptDto {
     FunctionValidatorReceiptDto::DescribeFunction(DescribeFunctionReceipt {
         name: "f".into(),
         lang: "wasm".into(),
+        lang_version: None,
         origin: None,
         abi: None,
         hash: None,
@@ -688,6 +689,7 @@ fn service_receipt_absent_versus_explicit_nil_is_preserved() {
     let describe_none = DescribeFunctionReceipt {
         name: "f".into(),
         lang: "wasm".into(),
+        lang_version: None,
         origin: None,
         abi: None,
         hash: None,
@@ -833,6 +835,7 @@ fn service_receipt_extra_variants_round_trip() {
     let described = FunctionValidatorReceiptDto::DescribeFunction(DescribeFunctionReceipt {
         name: "f".into(),
         lang: "rust".into(),
+        lang_version: Some(Some(1)),
         origin: Some(Some("mod".into())),
         abi: Some(Some(2)),
         hash: Some(None),

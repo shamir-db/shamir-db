@@ -17,7 +17,8 @@
   "BatchOp::StartMigration": [0],
   "BatchOp::CommitMigration": [0],
   "BatchOp::RollbackMigration": [0],
-  "BatchOp::MigrationStatus": [0]
+  "BatchOp::MigrationStatus": [0],
+  "FilterValue::QueryRef": [0, 1]
  },
  "types": {
   "DbRequest": {
@@ -10477,33 +10478,14 @@
     {
      "name": "QueryRef",
      "wire": "QueryRef",
-     "shape": "struct",
+     "shape": "newtype",
      "serde": [],
      "fields": [
       {
-       "name": "alias",
-       "wire": "$query",
-       "type": "String",
-       "serde": [
-        {
-         "name": "rename",
-         "value": "$query"
-        }
-       ]
-      },
-      {
-       "name": "path",
-       "wire": "path",
-       "type": "Option<String>",
-       "serde": [
-        {
-         "name": "default"
-        },
-        {
-         "name": "skip_serializing_if",
-         "value": "Option::is_none"
-        }
-       ]
+       "name": "0",
+       "wire": "0",
+       "type": "RefStep",
+       "serde": []
       }
      ]
     },
@@ -19975,7 +19957,7 @@
    "kind": "struct",
    "impl": "hand_written",
    "verdict": "indexed",
-   "reason": "reply id 17 op-kind 0: members 0-8 name, lang, origin, abi, hash, size, optimize, tier, state",
+   "reason": "reply id 17 op-kind 0: members 0-9 name, lang, origin, abi, hash, size, optimize, tier, state, lang_version (optional member 9, absent for rows compiled before the language version was recorded)",
    "serde": []
   },
   "DescribeFunctionState": {

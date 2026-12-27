@@ -23,11 +23,16 @@ pub enum FunctionValidatorReceiptDto {
 }
 
 /// Op-kind 0: DESCRIBE FUNCTION (`{0: name, 1: lang, 2: origin, 3: abi,
-/// 4: hash, 5: size, 6: optimize, 7: tier, 8: state}`).
+/// 4: hash, 5: size, 6: optimize, 7: tier, 8: state, 9: lang_version}`).
+/// Member 9 is optional and absent for rows compiled before the language
+/// version was recorded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DescribeFunctionReceipt {
     pub name: String,
     pub lang: String,
+    /// Member 9, optional: version of the `shamir` language the stored
+    /// source was compiled with; absent for old rows and non-shamir.
+    pub lang_version: Option<Option<u32>>,
     pub origin: Option<Option<String>>,
     pub abi: Option<Option<u32>>,
     pub hash: Option<Option<String>>,
@@ -253,6 +258,12 @@ mod numeric {
         )]
         pub tier: Option<Option<DescribeFunctionTier>>,
         pub state: DescribeFunctionState,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::read::receipts::base::numeric_wire::deserialize_double_option"
+        )]
+        pub lang_version: Option<Option<u32>>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -268,7 +279,18 @@ numeric_serde_fields!(
     DescribeFunctionReceipt,
     numeric,
     MirrorDescribeFunction,
-    [name, lang, origin, abi, hash, size, optimize, tier, state]
+    [
+        name,
+        lang,
+        origin,
+        abi,
+        hash,
+        size,
+        optimize,
+        tier,
+        state,
+        lang_version
+    ]
 );
 numeric_serde_fields!(
     DescribeFunctionTier,
