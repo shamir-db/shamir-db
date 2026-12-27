@@ -18,7 +18,7 @@ fn echo_wasm() -> Vec<u8> {
 
           (func (export "shamir_alloc") (param $len i32) (result i32)
             (local $ptr i32)
-            (local.set $ptr (global $bump))
+            (local.set $ptr (global.get $bump))
             (global.set $bump (i32.add (global.get $bump) (local.get $len)))
             (local.get $ptr)
           )

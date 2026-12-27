@@ -663,16 +663,26 @@ fn skipped_nested_value_depth_boundary_is_exact() {
         bytes.extend_from_slice(&hex(SUFFIX));
         bytes
     };
-    let decoded: TypedReplyDto = wire_decode(&frame(1019))
-        .unwrap_or_else(|e| panic!("the 1023rd open container must decode: {e}"));
-    assert!(
-        wire_encode(&decoded).is_ok(),
-        "the decoded reply re-encodes"
-    );
-    assert!(
-        wire_decode::<TypedReplyDto>(&frame(1020)).is_err(),
-        "opening the 1024th container must be refused"
-    );
+    // rmp-serde skips by recursion: this many unoptimised frames outgrow the
+    // stack of a test thread.
+    let boundary = move || {
+        let decoded: TypedReplyDto = wire_decode(&frame(1019))
+            .unwrap_or_else(|e| panic!("the 1023rd open container must decode: {e}"));
+        assert!(
+            wire_encode(&decoded).is_ok(),
+            "the decoded reply re-encodes"
+        );
+        assert!(
+            wire_decode::<TypedReplyDto>(&frame(1020)).is_err(),
+            "opening the 1024th container must be refused"
+        );
+    };
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(boundary)
+        .expect("spawn the decode thread")
+        .join()
+        .expect("depth boundary");
 }
 
 /// Lane #2618 round 2: request strictness is tested through the decoding of
