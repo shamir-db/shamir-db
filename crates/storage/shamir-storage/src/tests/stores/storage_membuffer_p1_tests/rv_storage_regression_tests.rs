@@ -1,6 +1,7 @@
 use crate::error::{DbError, DbResult};
+use crate::storage_cached::CachedStore;
 use crate::storage_in_memory::InMemoryRepo;
-use crate::storage_membuffer::{MemBufferConfig, MemBufferStore};
+use crate::storage_membuffer::{MemBufferConfig, MemBufferStore, ReadCacheStore};
 use crate::types::{KvOp, RecordKey, RecordStream, Repo, Store};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -623,4 +624,178 @@ async fn rv_storage_2726_batch_flags_inner_dirty_and_duplicate_semantics() {
         vec![true, true, false]
     );
     assert_eq!(s.dirty_count_for_test(), 3);
+}
+#[tokio::test]
+async fn rv_storage_2726_stacked_cold_set_many_one_batch_existence() {
+    // MemBufferStore over ReadCacheStore over CountingInner over InMemory:
+    // a cold distinct-key `set_many` through BOTH wrappers must still reach
+    // the counting backing as exactly one batched existence read.
+    let r = InMemoryRepo::new();
+    let backing = r.store_get("2726-stack-set").await.unwrap();
+    let a = RecordKey::from_slice(b"a");
+    let b = RecordKey::from_slice(b"b");
+    let c = RecordKey::from_slice(b"c");
+    for k in [&a, &b, &c] {
+        backing
+            .set(k.clone(), Bytes::from_static(b"old"))
+            .await
+            .unwrap();
+    }
+    let counting = Arc::new(CountingInner {
+        inner: backing,
+        gets: AtomicUsize::new(0),
+        get_manys: AtomicUsize::new(0),
+        get_many_existences: AtomicUsize::new(0),
+        fail_get_on: Mutex::new(None),
+    });
+    let view = ReadCacheStore::new(counting.clone(), config(10));
+    let s = MemBufferStore::new(Arc::new(view), config(10));
+    s.disable_background_flusher_for_test();
+    let fresh = RecordKey::from_slice(b"fresh");
+    assert_eq!(
+        s.set_many(vec![
+            (a.clone(), Bytes::from_static(b"na")),
+            (b.clone(), Bytes::from_static(b"nb")),
+            (c.clone(), Bytes::from_static(b"nc")),
+            (fresh, Bytes::from_static(b"nf")),
+        ])
+        .await
+        .unwrap(),
+        vec![false, false, false, true]
+    );
+    assert_eq!(counting.gets.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_manys.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_many_existences.load(Ordering::Acquire), 1);
+    assert_eq!(s.dirty_count_for_test(), 4);
+}
+#[tokio::test]
+async fn rv_storage_2726_stacked_cold_remove_many_one_batch_existence() {
+    let r = InMemoryRepo::new();
+    let backing = r.store_get("2726-stack-remove").await.unwrap();
+    let a = RecordKey::from_slice(b"a");
+    let b = RecordKey::from_slice(b"b");
+    for k in [&a, &b] {
+        backing
+            .set(k.clone(), Bytes::from_static(b"old"))
+            .await
+            .unwrap();
+    }
+    let counting = Arc::new(CountingInner {
+        inner: backing,
+        gets: AtomicUsize::new(0),
+        get_manys: AtomicUsize::new(0),
+        get_many_existences: AtomicUsize::new(0),
+        fail_get_on: Mutex::new(None),
+    });
+    let view = ReadCacheStore::new(counting.clone(), config(10));
+    let s = MemBufferStore::new(Arc::new(view), config(10));
+    s.disable_background_flusher_for_test();
+    let absent = RecordKey::from_slice(b"absent");
+    assert_eq!(
+        s.remove_many(vec![a.clone(), b.clone(), absent])
+            .await
+            .unwrap(),
+        vec![true, true, false]
+    );
+    assert_eq!(counting.gets.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_manys.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_many_existences.load(Ordering::Acquire), 1);
+    assert_eq!(s.dirty_count_for_test(), 3);
+}
+#[tokio::test]
+async fn rv_storage_2726_read_cache_existence_truncates_at_error_keeps_prefix() {
+    // ReadCacheStore::get_many_existence directly: a warm hit AFTER the
+    // armed error key must never be exposed, the prefix before the error
+    // stays ordered, and the batched existence read is the only thing that
+    // reaches the counting backing.
+    let r = InMemoryRepo::new();
+    let backing = r.store_get("2726-stack-trunc").await.unwrap();
+    let pre = RecordKey::from_slice(b"pre");
+    let gap = RecordKey::from_slice(b"gap");
+    let warm = RecordKey::from_slice(b"warm");
+    let tail = RecordKey::from_slice(b"tail");
+    for k in [&pre, &warm] {
+        backing
+            .set(k.clone(), Bytes::from_static(b"v"))
+            .await
+            .unwrap();
+    }
+    let counting = Arc::new(CountingInner {
+        inner: backing,
+        gets: AtomicUsize::new(0),
+        get_manys: AtomicUsize::new(0),
+        get_many_existences: AtomicUsize::new(0),
+        fail_get_on: Mutex::new(Some(gap.clone())),
+    });
+    let rc = ReadCacheStore::new(counting.clone(), config(10));
+    // Prime the read-cache layer: the second `get` is served warm and the
+    // counting backing saw the fill only once.
+    assert_eq!(
+        rc.get(warm.clone()).await.unwrap(),
+        Bytes::from_static(b"v")
+    );
+    assert_eq!(
+        rc.get(warm.clone()).await.unwrap(),
+        Bytes::from_static(b"v")
+    );
+    counting.reset_counts();
+    // Warm-only: the primed key answers from the read-cache layer alone —
+    // nothing reaches the counting backing at all.
+    let warm_out = rc.get_many_existence(vec![warm.clone()]).await;
+    assert_eq!(warm_out.len(), 1);
+    assert!(matches!(&warm_out[0], Ok(true)));
+    assert_eq!(counting.gets.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_manys.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_many_existences.load(Ordering::Acquire), 0);
+    let out = rc.get_many_existence(vec![pre, gap, warm, tail]).await;
+    // Ordered truncation: `[Ok(pre), Err(gap)]` — the warm hit (and `tail`)
+    // after the error are not reported.
+    assert_eq!(out.len(), 2);
+    assert!(matches!(&out[0], Ok(true)));
+    assert!(
+        matches!(&out[1], Err(DbError::Storage(m)) if m == "injected get failure"),
+        "the inner error must surface unchanged at its item"
+    );
+    assert_eq!(counting.gets.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_manys.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_many_existences.load(Ordering::Acquire), 1);
+}
+#[tokio::test]
+async fn rv_storage_2726_cached_mirror_misses_one_batch_truncates_before_trailing_hit() {
+    // CachedStore::new_sync over CountingInner: two mirror misses yield ONE
+    // batched existence read; an inner error at the second miss truncates
+    // the result BEFORE the trailing mirror hit, and no point `get` fires.
+    let r = InMemoryRepo::new();
+    let backing = r.store_get("2726-cached").await.unwrap();
+    let mirror_hit = RecordKey::from_slice(b"mirror");
+    backing
+        .set(mirror_hit.clone(), Bytes::from_static(b"v"))
+        .await
+        .unwrap();
+    let m1 = RecordKey::from_slice(b"miss-1");
+    let m2 = RecordKey::from_slice(b"miss-2");
+    let counting = Arc::new(CountingInner {
+        inner: backing,
+        gets: AtomicUsize::new(0),
+        get_manys: AtomicUsize::new(0),
+        get_many_existences: AtomicUsize::new(0),
+        fail_get_on: Mutex::new(None),
+    });
+    let cached = CachedStore::new_sync(counting.clone() as Arc<dyn Store>)
+        .await
+        .unwrap();
+    // Arm AFTER creation: the second miss errors, the first succeeds.
+    *counting.fail_get_on.lock().unwrap() = Some(m2.clone());
+    let out = cached.get_many_existence(vec![m1, m2, mirror_hit]).await;
+    // Ordered truncation: `[Ok(miss-1), Err(miss-2)]` — the trailing
+    // mirror hit is never exposed.
+    assert_eq!(out.len(), 2);
+    assert!(matches!(&out[0], Ok(false)));
+    assert!(
+        matches!(&out[1], Err(DbError::Storage(m)) if m == "injected get failure"),
+        "the inner error must surface unchanged at its item"
+    );
+    assert_eq!(counting.gets.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_manys.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_many_existences.load(Ordering::Acquire), 1);
 }

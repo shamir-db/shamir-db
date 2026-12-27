@@ -19,6 +19,7 @@ pub(crate) use admission::QUEUED_PAYLOAD_BUDGET_BYTES;
 pub(crate) use admission::{
     budget_waits_for_tests, reset_retry_count_for_tests, retry_count_for_tests,
 };
+mod existence;
 mod owner_health;
 use async_stream::stream;
 use async_trait::async_trait;
@@ -789,6 +790,10 @@ impl Store for CachedStore {
         })
         .await?;
         value.ok_or_else(|| DbError::missing_key(&key))
+    }
+
+    async fn get_many_existence(&self, keys: Vec<RecordKey>) -> Vec<DbResult<bool>> {
+        existence::get_many_existence(self, keys).await
     }
 
     async fn remove(&self, key: RecordKey) -> DbResult<bool> {

@@ -577,4 +577,15 @@ impl Store for MemBufferStore {
         }
         Ok(out)
     }
+
+    async fn get_many_existence(&self, keys: Vec<RecordKey>) -> Vec<DbResult<bool>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        // #2726: batched existence WITHOUT the mutation lock — `existed_many`
+        // re-probes dirty after each validated cache miss, so unlocked
+        // probes are authoritative. No fills: negative results are not
+        // cached on this path.
+        self.state.existed_many(self.inner.as_ref(), &keys).await
+    }
 }

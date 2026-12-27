@@ -325,11 +325,9 @@ impl MemBufferState {
         }
     }
 
-    /// Batch existence for `set_many`/`remove_many` (#2726): per-key order as
-    /// [`Self::existed_hint`], misses via one batched `get_many_existence`.
-    /// Keys arrive in FIRST INPUT order; results are aligned to `keys`, with
-    /// a backing error landing as `Err` at its item. Call under
-    /// `mutation_lock` BEFORE the batch opens its stripe epochs.
+    /// Batch existence for `set_many`/`remove_many` and the lock-free
+    /// `Store::get_many_existence` override (#2726): dirty → validated cache
+    /// → dirty re-probe → one batched `inner.get_many_existence` (no fills).
     pub(super) async fn existed_many(
         &self,
         inner: &dyn Store,
@@ -348,22 +346,32 @@ impl MemBufferState {
                 Some(slot) => existed.push(Ok(matches!(slot, Slot::Live(_)))),
                 None => match self.validated_cache_get(key, s0).await {
                     Some(slot) => existed.push(Ok(matches!(slot, Slot::Live(_)))),
-                    None => {
-                        miss_idxs.push(existed.len());
-                        miss_keys.push(key.clone());
-                        existed.push(Ok(false)); // placeholder, filled below
-                    }
+                    // Authoritative dirty re-probe after a validated cache
+                    // miss — mirrors `get_many`'s unlocked read order.
+                    None => match self.dirty_probe(key) {
+                        Some(slot) => existed.push(Ok(matches!(slot, Slot::Live(_)))),
+                        None => {
+                            miss_idxs.push(existed.len());
+                            miss_keys.push(key.clone());
+                            existed.push(Ok(false)); // placeholder, filled below
+                        }
+                    },
                 },
             }
         }
         if miss_keys.is_empty() {
             return existed;
         }
-        let answers = inner.get_many_existence(miss_keys).await;
-        // `answers` follows miss order and may stop at the error item; the
-        // trailing placeholders stay `Ok(false)` and are never read.
-        for (batch_idx, answer) in answers.into_iter().enumerate() {
-            existed[miss_idxs[batch_idx]] = answer;
+        for (idx, answer) in miss_idxs
+            .into_iter()
+            .zip(inner.get_many_existence(miss_keys).await)
+        {
+            let failed = answer.is_err();
+            existed[idx] = answer;
+            if failed {
+                existed.truncate(idx + 1);
+                break;
+            }
         }
         existed
     }
