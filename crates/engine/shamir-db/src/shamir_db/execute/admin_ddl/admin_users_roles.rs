@@ -123,6 +123,16 @@ impl ShamirAdminExecutor {
             .await
             .map_err(err_access)?;
 
+        // Task #2630: hold the ownership gate EXCLUSIVE across the
+        // `owned_objects` scan AND `port.drop_user`, so a concurrent
+        // owner-stamping create (which holds the gate SHARED across its
+        // save) cannot commit an orphaning row between the check and the
+        // drop. Contention model: rare admin/DDL op, never a per-record hot
+        // path. Neither `owned_objects` (plain system-store reads) nor the
+        // injected port re-enters this gate, so the exclusive section
+        // cannot deadlock.
+        let _ownership_gate = self.shamir.ownership_gate().write().await;
+
         let Some(port) = self.shamir.user_admin_port() else {
             return Err(err_code(
                 "not_supported",

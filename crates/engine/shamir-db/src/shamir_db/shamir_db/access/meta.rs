@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use shamir_engine::function::Security;
 use shamir_types::types::value::QueryValue;
@@ -30,6 +31,49 @@ pub(super) fn checked_meta(record: &QueryValue, kind: &str) -> DbResult<Resource
 }
 
 impl ShamirDb {
+    /// The ownership gate (task #2630): creators `.read()` it around an
+    /// owner-stamping save; `drop user` `.write()`s it across the
+    /// owned-objects check and the port drop. Contention model: rare
+    /// admin/DDL operations, never a per-record hot path.
+    pub(in crate::shamir_db) fn ownership_gate(&self) -> &Arc<tokio::sync::RwLock<()>> {
+        &self.ownership_gate
+    }
+
+    /// The per-instance ownership-gate test probe (cfg(test) only). A test
+    /// arms it by installing its `Notify` before racing the gate; when
+    /// armed, `add_table_as_locked` notifies it the moment the gate's SHARED
+    /// acquisition actually suspends behind the EXCLUSIVE holder. Unused
+    /// instances cost nothing.
+    #[cfg(test)]
+    pub(in crate::shamir_db) fn ownership_gate_probe(
+        &self,
+    ) -> &Arc<std::sync::OnceLock<Arc<tokio::sync::Notify>>> {
+        &self.ownership_gate_probe
+    }
+
+    /// Task #2630 — owner-liveness re-validation performed under the SHARED
+    /// ownership gate just before an owner-stamping catalogue save: with a
+    /// resolver installed, an `Actor::User` owner must still resolve, or the
+    /// create is refused instead of committing a row owned by a principal a
+    /// concurrent `drop user` is removing. `Actor::System` / `Admin` bypass;
+    /// with NO resolver installed the check is a no-op — the documented
+    /// permissive fallback for embedded/no-directory deployments (§1),
+    /// where `drop user` itself is `not_supported`.
+    pub(in crate::shamir_db) async fn ensure_owner_alive(&self, actor: &Actor) -> DbResult<()> {
+        let Actor::User(p64) = actor else {
+            return Ok(());
+        };
+        let Some(resolver) = self.principal_resolver() else {
+            return Ok(());
+        };
+        if resolver.resolve(*p64).is_none() {
+            return Err(DbError::Validation(format!(
+                "owner '{p64}' no longer exists"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn set_table_resource_meta_locked(
         &self,
         db: &str,

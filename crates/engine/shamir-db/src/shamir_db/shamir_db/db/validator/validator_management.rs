@@ -555,6 +555,12 @@ impl ShamirDb {
             kind.as_query_value(),
         );
         let record = shamir_types::types::value::QueryValue::Map(m);
+        // Task #2630: hold the ownership gate SHARED across the
+        // owner-stamping save (a concurrent `drop user` holds it EXCLUSIVE),
+        // re-validating that the owner principal still exists. Rare admin/
+        // DDL op, never a per-record hot path.
+        let _ownership_gate = self.ownership_gate().read().await;
+        self.ensure_owner_alive(&actor).await?;
         // Persist before registering so a crash can't leave a live entry
         // without a catalogue record.
         self.system_store

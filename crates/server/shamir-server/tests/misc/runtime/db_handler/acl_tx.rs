@@ -2,7 +2,7 @@
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
-use shamir_query_builder::filter::eq as filter_eq;
+use shamir_query_builder::filter::lte as filter_lte;
 use shamir_query_builder::write::{delete, insert, update, upsert};
 use shamir_query_builder::Query;
 use shamir_query_types::read::OpSlot;
@@ -305,8 +305,17 @@ async fn tx_under_cap_passes_through() {
 // `tx_too_large` before the whole batch is staged).
 // --------------------------------------------------------------------------
 
-/// Seed `n` rows `{ id: i, data: <~130-byte value> }` — a handful of them
-/// already overshoot a 512-byte staged budget.
+/// Seed `n` rows `{ id: i, data: <~170-byte value> }`.
+///
+/// Byte arithmetic (the discriminating shape): each OLD row encodes to
+/// ~190 B (id + ~170 B `data` + overhead), so a by-condition write matching
+/// all `n` rows charges `n × ~190 B` of collected-old bytes against the
+/// budget (12 × ~190 ≈ 2280 B ≫ 512), while what the write STAGES is tiny
+/// (UPDATE: 16-byte key + ~20 B new row ≈ 36 B ⇒ 12 × ~36 ≈ 432 B < 512;
+/// DELETE: 16-byte key only ⇒ 12 × 16 = 192 B < 512). So on the old code
+/// (no budget on the conditional write) the batch is accepted by the
+/// end-of-batch staged-size check, and the early budget refusal can only
+/// come from the `RowBudget` charge.
 async fn seed_padded_rows(shamir: &shamir_db::ShamirDb, db: &str, repo: &str, table: &str, n: i64) {
     let (resolver, scope) = repo_scope(shamir, db, repo, &["id", "data"]).await;
     let mut b = Batch::new();
@@ -315,7 +324,7 @@ async fn seed_padded_rows(shamir: &shamir_db::ShamirDb, db: &str, repo: &str, ta
         let op = insert(table)
             .row(doc! {
                 "id" => i,
-                "data" => format!("pad-{i:04}-{}", "x".repeat(120)),
+                "data" => format!("pad-{i:04}-{}", "x".repeat(160)),
             })
             .build(resolver.as_ref())
             .expect("seed insert builder");
@@ -383,6 +392,36 @@ fn assert_tx_too_large(res: &DbResponse) {
     }
 }
 
+/// The early budget refusal keeps the tx handle open: a follow-up COMMIT on
+/// the same handle must NOT answer `tx_not_found` (that would mean the
+/// end-of-batch abort path removed the handle instead).
+async fn assert_handle_still_open(
+    handler: &ShamirDbHandler,
+    session: &Session,
+    db: &str,
+    tx_handle: u64,
+) {
+    let res = decode(
+        &handler
+            .handle(
+                session,
+                &encode(&DbRequest::TxCommit {
+                    query_version: CURRENT_QUERY_LANG_VERSION,
+                    visibility_wait: None,
+                    db: db.into(),
+                    tx_handle,
+                }),
+                &ConnectionServices::without_push(0),
+            )
+            .await
+            .unwrap(),
+    );
+    if let DbResponse::Error { fault } = &res {
+        let (code, message) = shamir_server::db_handler::db_fault_parts(fault);
+        assert_ne!(code, "tx_not_found", "handle was removed; got {message}");
+    }
+}
+
 /// A large UPDATE-by-condition inside an interactive transaction whose
 /// staged rows exceed the interactive `max_tx_bytes` is refused.
 ///
@@ -393,11 +432,15 @@ fn assert_tx_too_large(res: &DbResponse) {
 /// and any refusal could only come from the post-execution
 /// `staged_bytes > max_tx_bytes` check (tx_handlers.rs:560) — i.e. at the
 /// very end of the whole batch, after the full scan was staged, not from
-/// the byte budget reaching the write path.
+/// the byte budget reaching the write path. The seeded population makes the
+/// two refusals distinguishable: the collected OLD rows (~2280 B) blow the
+/// 512-byte cap mid-scan, while what the tiny SET stages (~432 B) stays
+/// under it, so the end-of-batch check can never be what fires and the
+/// handle survives (assert_handle_still_open).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_large_update_by_condition_refused_over_interactive_byte_budget() {
     let shamir = make_db_with_table("prod", "main", "items").await;
-    seed_padded_rows(&shamir, "prod", "main", "items", 20).await;
+    seed_padded_rows(&shamir, "prod", "main", "items", 12).await;
     let handler =
         ShamirDbHandler::new(shamir.clone()).with_tx_limits(TxLimitsCap { max_tx_bytes: 512 });
     let session = user_session();
@@ -406,26 +449,32 @@ async fn tx_large_update_by_condition_refused_over_interactive_byte_budget() {
     let (resolver, scope) = repo_scope(&shamir, "prod", "main", &["id", "data"]).await;
     let mut b = Batch::new();
     b.scopes([scope]);
-    let filter = filter_eq(resolver.as_ref(), "id", 0i64).expect("filter lowers");
-    let op = update("items")
-        .where_(filter)
-        .set(doc! { "data" => "updated" })
-        .scoped(resolver.clone())
-        .build()
-        .expect("update builder");
-    b.try_update("u", op).expect("update registers");
+    let filter = filter_lte(resolver.as_ref(), "id", 11i64).expect("filter lowers");
+    b.try_update(
+        "u",
+        update("items")
+            .where_(filter)
+            .set(doc! { "data" => "u" })
+            .scoped(resolver.clone()),
+    )
+    .expect("update registers");
 
     let res = tx_exec(&handler, &session, "prod", tx_handle, b.build()).await;
     assert_tx_too_large(&res);
+    assert_handle_still_open(&handler, &session, "prod", tx_handle).await;
 }
 
 /// Same red-reason as the UPDATE case, for DELETE-by-condition: before the
 /// staged limit reached the conditional path, the whole-table match was
 /// staged first and only the end-of-batch `staged_bytes` check could refuse.
+/// The DELETE stages only the 16-byte keys (12 × 16 = 192 B < 512), so on
+/// the old code the batch is accepted, while the collected OLD records
+/// (~2280 B) blow the cap on the new code; the handle survives the early
+/// refusal (assert_handle_still_open).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_large_delete_by_condition_refused_over_interactive_byte_budget() {
     let shamir = make_db_with_table("prod", "main", "items").await;
-    seed_padded_rows(&shamir, "prod", "main", "items", 20).await;
+    seed_padded_rows(&shamir, "prod", "main", "items", 12).await;
     let handler =
         ShamirDbHandler::new(shamir.clone()).with_tx_limits(TxLimitsCap { max_tx_bytes: 512 });
     let session = user_session();
@@ -434,74 +483,67 @@ async fn tx_large_delete_by_condition_refused_over_interactive_byte_budget() {
     let (resolver, scope) = repo_scope(&shamir, "prod", "main", &["id", "data"]).await;
     let mut b = Batch::new();
     b.scopes([scope]);
-    let filter = filter_eq(resolver.as_ref(), "id", 0i64).expect("filter lowers");
-    let op = delete("items")
-        .where_(filter)
-        .scoped(resolver.clone())
-        .build()
-        .expect("delete builder");
-    b.try_delete("d", op).expect("delete registers");
+    let filter = filter_lte(resolver.as_ref(), "id", 11i64).expect("filter lowers");
+    b.try_delete("d", delete("items").where_(filter).scoped(resolver.clone()))
+        .expect("delete registers");
 
     let res = tx_exec(&handler, &session, "prod", tx_handle, b.build()).await;
     assert_tx_too_large(&res);
+    assert_handle_still_open(&handler, &session, "prod", tx_handle).await;
 }
 
 /// Named check that the interactive `max_tx_bytes` reaches the CONDITIONAL
-/// write path: the SAME statement-by-condition is accepted while under the
-/// budget and refused over it — a behaviour flip driven purely by
+/// write path: the SAME statement-by-condition over the SAME seeded
+/// population is accepted under a generous cap (control) and refused with
+/// `tx_too_large` under a 512-byte cap — a behaviour flip driven purely by
 /// `set_staged_limit`, not by statement shape or wording.
 ///
 /// Red-reason: on a build where the limit does not reach the conditional
-/// write, the generous-cap leg behaves the same but the tiny-cap leg would
-/// either succeed (nothing charges the budget) or refuse only via the
-/// end-of-batch staged-size check — the under/over flip observed here is
-/// exactly the `RowBudget` charge of the conditional write.
+/// write, BOTH legs are accepted — the UPDATE stages only the tiny NEW rows
+/// (~12 × ~36 B < 512), so neither the budget nor the end-of-batch
+/// staged-size check ever fires. The under/over flip exists ONLY when the
+/// `RowBudget` charge of the collected OLD rows (~12 × ~190 B ≈ 2280 B)
+/// reaches the by-condition write path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tx_update_by_condition_accepted_under_budget_refused_over_it() {
     let shamir = make_db_with_table("prod", "main", "items").await;
-    // Two small rows fit a 512-byte budget; twenty do not.
-    seed_padded_rows(&shamir, "prod", "main", "items", 2).await;
+    // 12 padded rows: collected old bytes ~2280 B ≫ 512; staged new bytes
+    // ~432 B < 512 (see seed_padded_rows for the arithmetic).
+    seed_padded_rows(&shamir, "prod", "main", "items", 12).await;
     let session = user_session();
+    let (resolver, scope) = repo_scope(&shamir, "prod", "main", &["id", "data"]).await;
 
     let build = |max_tx_bytes: usize| {
         ShamirDbHandler::new(shamir.clone()).with_tx_limits(TxLimitsCap { max_tx_bytes })
     };
+    let mut make_batch = || {
+        let mut b = Batch::new();
+        b.scopes([scope.clone()]);
+        let filter = filter_lte(resolver.as_ref(), "id", 11i64).expect("filter lowers");
+        b.try_update(
+            "u",
+            update("items")
+                .where_(filter)
+                .set(doc! { "data" => "u" })
+                .scoped(resolver.clone()),
+        )
+        .expect("update registers");
+        b.build()
+    };
 
-    // UNDER the budget: the same conditional UPDATE is accepted.
-    let handler = build(512);
+    // Control: a generous cap accepts the identical conditional UPDATE.
+    let handler = build(64 * 1024 * 1024);
     let tx_handle = tx_begin(&handler, &session, "prod").await;
-    let (resolver, scope) = repo_scope(&shamir, "prod", "main", &["id", "data"]).await;
-    let mut b = Batch::new();
-    b.scopes([scope]);
-    let filter = filter_eq(resolver.as_ref(), "id", 0i64).expect("filter lowers");
-    let op = update("items")
-        .where_(filter)
-        .set(doc! { "data" => "updated" })
-        .scoped(resolver.clone())
-        .build()
-        .expect("update builder");
-    b.try_update("u", op).expect("update registers");
-    let res = tx_exec(&handler, &session, "prod", tx_handle, b.build()).await;
+    let res = tx_exec(&handler, &session, "prod", tx_handle, make_batch()).await;
     assert!(
         matches!(res, DbResponse::TxBatch { .. }),
-        "same statement must be accepted under the budget, got {res:?}"
+        "same statement must be accepted under a generous cap, got {res:?}"
     );
 
-    // OVER the budget: the identical statement is refused.
-    seed_padded_rows(&shamir, "prod", "main", "items", 18).await;
+    // Small cap: the identical statement is refused.
     let handler = build(512);
     let tx_handle = tx_begin(&handler, &session, "prod").await;
-    let (resolver, scope) = repo_scope(&shamir, "prod", "main", &["id", "data"]).await;
-    let mut b = Batch::new();
-    b.scopes([scope]);
-    let filter = filter_eq(resolver.as_ref(), "id", 0i64).expect("filter lowers");
-    let op = update("items")
-        .where_(filter)
-        .set(doc! { "data" => "updated" })
-        .scoped(resolver.clone())
-        .build()
-        .expect("update builder");
-    b.try_update("u", op).expect("update registers");
-    let res = tx_exec(&handler, &session, "prod", tx_handle, b.build()).await;
+    let res = tx_exec(&handler, &session, "prod", tx_handle, make_batch()).await;
     assert_tx_too_large(&res);
+    assert_handle_still_open(&handler, &session, "prod", tx_handle).await;
 }

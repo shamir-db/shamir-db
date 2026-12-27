@@ -19,7 +19,6 @@
 //! `WasmRecordValidator`, so the whole real write path runs unchanged and
 //! the test stays fast and deterministic (no sleeps).
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -124,12 +123,12 @@ fn insert_ops() -> smallvec::SmallVec<[WriteOp; 4]> {
 
 async fn insert_one_row(tbl: &TableManager) -> Result<WriteResult, DbError> {
     let interner = tbl.interner().get().await.unwrap();
-    let scope = Rc::new(Scope(
+    let scope = Scope(
         ["name"]
             .iter()
             .filter_map(|n| interner.get_ind(*n).map(|k| ((*n).to_string(), k.id())))
             .collect(),
-    ));
+    );
     let op = write::insert("t")
         .rows([write::doc().set("name", "v1").unwrap()])
         .build(&scope)

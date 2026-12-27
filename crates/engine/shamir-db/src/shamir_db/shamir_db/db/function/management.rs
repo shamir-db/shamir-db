@@ -13,8 +13,8 @@ use shamir_types::types::value::QueryValue;
 
 use super::super::super::{ArtifactKind, FunctionSource, ShamirDb};
 use super::super::db_gateway::InvokeFailure;
-use super::artifact::{fresh_artifact_id, ARTIFACT_ID_FIELD, HOME_DB_FIELD};
-use super::types::{optimize_name, FunctionState};
+use super::artifact::{ARTIFACT_ID_FIELD, HOME_DB_FIELD, fresh_artifact_id};
+use super::types::{FunctionState, optimize_name};
 #[cfg(test)]
 use crate::shamir_db::shamir_db::core::FunctionDdlHookPoint;
 
@@ -295,7 +295,7 @@ impl ShamirDb {
         // Authorization, the live-only guard and the `home` merge happen here,
         // before the write task is spawned.
         meta.inject_into(&mut record);
-        let save_meta = if opts.replace {
+        let (save_meta, stamps_new_owner) = if opts.replace {
             let existing_record = self.system_store.load_function(name).await?;
             if self.functions.contains(name) && existing_record.is_none() {
                 return Err(DbError::Function(format!(
@@ -314,12 +314,14 @@ impl ShamirDb {
                             fields.insert(HOME_DB_FIELD.to_string(), kept.clone());
                         }
                     }
-                    ResourceMeta::from_record(&existing)
+                    // Replaces keep the existing meta: no NEW ownership is
+                    // stamped, so no ownership-gate re-validation is needed.
+                    (ResourceMeta::from_record(&existing), false)
                 }
-                None => ResourceMeta::owned_enforced(actor.clone()),
+                None => (ResourceMeta::owned_enforced(actor.clone()), true),
             }
         } else {
-            ResourceMeta::owned_enforced(actor.clone())
+            (ResourceMeta::owned_enforced(actor.clone()), true)
         };
 
         // #2639: the DDL guard must serialise the whole write tail even when
@@ -335,9 +337,25 @@ impl ShamirDb {
             let _function_ddl_guard = function_ddl_guard;
             let db = &db;
             let name: &str = &name;
+            let actor: &Actor = &actor;
+            // Task #2630: hold the ownership gate SHARED across the
+            // owner-stamping save (a concurrent `drop user` holds it
+            // EXCLUSIVE), re-validating that the owner principal still
+            // exists. Acquired INSIDE the spawned task so the guard can
+            // live in this `'static` future, and bound as an `Option`
+            // (not inside an `if`) so it is held THROUGH `save_function`
+            // below, not released before the catalogue row is written.
+            let ownership_guard = if stamps_new_owner {
+                let guard = db.ownership_gate().read().await;
+                db.ensure_owner_alive(&actor).await?;
+                Some(guard)
+            } else {
+                None
+            };
             db.system_store
                 .save_function(name, &record, &save_meta)
                 .await?;
+            drop(ownership_guard);
 
             #[cfg(test)]
             db.function_ddl_test_hook(FunctionDdlHookPoint::ReplaceAfterRowSaveBeforeRegistryWrite)
@@ -534,6 +552,15 @@ impl ShamirDb {
                 shamir_types::types::value::QueryValue::List(segments_list),
             );
             let record = shamir_types::types::value::QueryValue::Map(m);
+            // Task #2630: this arm stamps a NEW owner (`existing.is_some()`
+            // arm above already `continue`d), so hold the ownership gate
+            // SHARED across the owner-stamping save (a concurrent
+            // `drop user` holds it EXCLUSIVE), re-validating that the owner
+            // principal still exists. Rare admin/DDL op, never a per-record
+            // hot path. Scoped to the iteration, dropped before the next
+            // folder prefix.
+            let _ownership_gate = self.ownership_gate().read().await;
+            self.ensure_owner_alive(&actor).await?;
             self.system_store
                 .save_function_folder(
                     &path_key,

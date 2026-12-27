@@ -233,6 +233,14 @@ async fn rv_tx_088de4b5_age_scan_reclaim_batches_removals_into_one_transact() {
     //     `get_many`, which the counting double sees as one ts-key `get`
     //     because it does not override `get_many`; v1's commit time has no
     //     shared rows, so no further read follows). Total: 4.
+    // w2: 1 age check; w3: 2 age checks; prune of v1: 1 `read_times` ts read.
+    assert_eq!(
+        history.ts_reads.load(Ordering::SeqCst),
+        4,
+        "w2: one age-check ts read; w3: two age-check ts reads; the prune \
+         of v1 re-reads ts(v1) via `read_times` -> `get_many`, whose \
+         default loops `get` and is seen by the counting double"
+    );
 
     // v1 gone, v2 (age-kept) + v3 (current).
     assert_eq!(count_history_entries(&mvcc).await, 2);

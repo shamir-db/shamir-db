@@ -14,7 +14,9 @@ use shamir_query_builder::query::Query;
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::preflight::raw_cursor::MAX_REQUEST_VALUES;
 use shamir_query_types::wire::{DbRequest, DbResponse, WireFault, WireFaultCode};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use tokio::task::yield_now;
 
 use crate::db_handler::handler::ShamirDbHandler;
 use crate::db_handler::{db_fault_label, fault_code};
@@ -692,27 +694,39 @@ fn a_request_with_too_many_values_is_a_limit_refusal() {
 // --------------------------------------------------------------------------
 
 /// A syntactically valid `Execute` request whose encoded body exceeds
-/// `OFF_WORKER_BODY_BYTES` (1 MiB): a batch of 20 000 long-aliased read
-/// queries. Decode stays in the numeric grammar; dispatch later refuses it
-/// with `unknown_db` (`prod` does not exist), which is exactly the
-/// decode-succeeded signal these tests assert on.
+/// `OFF_WORKER_BODY_BYTES` (1 MiB) by a wide margin (target ~16-20 MiB): a
+/// batch of plain `items` read queries (no aliases on the wire — aliases are
+/// client-side, so the payload is pure query structure). The count grows by
+/// doubling until the ENCODED body clears the target, so the fixture stays
+/// correct even if the per-query encoded size shifts. Decode stays in the
+/// numeric grammar; dispatch later refuses it with `unknown_db` (`prod`
+/// does not exist), which is exactly the decode-succeeded signal these
+/// tests assert on.
 fn large_valid_request_bytes() -> Vec<u8> {
-    let mut b = Batch::new();
-    b.id(0);
-    for i in 0..20_000u64 {
-        let alias = format!("a-{i:06}-{}", "p".repeat(64));
-        b.try_query(alias, Query::from("items"))
-            .expect("query registers");
-    }
-    let req = DbRequest::Execute {
-        query_version: CURRENT_QUERY_LANG_VERSION,
-        db: "prod".into(),
-        batch: b.build(),
+    const TARGET_BYTES: usize = 16 * 1024 * 1024;
+    let mut count = 20_000u64;
+    let bytes = loop {
+        let mut b = Batch::new();
+        b.id(0);
+        for i in 0..count {
+            b.try_query(format!("q{i}"), Query::from("items"))
+                .expect("query registers");
+        }
+        let req = DbRequest::Execute {
+            query_version: CURRENT_QUERY_LANG_VERSION,
+            db: "prod".into(),
+            batch: b.build(),
+        };
+        let bytes = wire_encode(&req).expect("encode valid request");
+        if bytes.len() >= TARGET_BYTES || count >= 2_000_000 {
+            break bytes;
+        }
+        count *= 2;
     };
-    let bytes = wire_encode(&req).expect("encode valid request");
     assert!(
-        bytes.len() > 1024 * 1024,
-        "fixture must exceed the 1 MiB offload threshold, got {} bytes",
+        bytes.len() > 16 * 1024 * 1024,
+        "fixture must exceed the 16 MiB starvation-probe target \
+         (and thereby the 1 MiB `OFF_WORKER_BODY_BYTES` threshold), got {} bytes",
         bytes.len()
     );
     bytes
@@ -736,35 +750,98 @@ async fn assert_large_body_reached_db_layer(handler: &ShamirDbHandler, bytes: &[
     );
 }
 
-/// On a multi-thread runtime with a SINGLE worker thread, a >1 MiB body
+/// On a multi-thread runtime with a SINGLE worker thread, a >16 MiB body
 /// decodes through the `block_in_place` branch (`off_worker_if_large`) and
-/// completes: the decode entry hands the body to the blocking-allowed
-/// section, so a one-worker runtime neither hangs nor aborts.
+/// the runtime keeps making progress DURING the decode: per tokio's docs,
+/// `block_in_place` "converts the current worker thread into a blocking
+/// thread, allowing the runtime to spawn a replacement worker and run other
+/// tasks". A starvation probe pinned to the same runtime therefore ticks
+/// continuously through the multi-hundred-millisecond decode.
 ///
-/// Reachability note: `off_worker_if_large` is private and its decode
-/// closure (`decode_request_gated`) is not injectable, so the deadlock-style
-/// proof (decode blocked until another task on the same runtime progresses)
-/// is NOT reachable without a production seam. This is the closest reachable
-/// check: it exercises the exact `block_in_place` branch on a
-/// `worker_threads = 1` runtime and asserts decode completed and dispatched.
+/// Threshold arithmetic (deterministic; no wall-clock dependence):
+/// - OFFLOAD side: while `block_in_place` runs the decode, tokio spawns a
+///   replacement worker and the probe loops freely (`yield_now` per tick),
+///   so it ticks for the WHOLE decode. A 16-20 MiB MessagePack decode takes
+///   at least tens of milliseconds even on very fast machines, and each
+///   yield+tick is nanoseconds — hundreds of thousands of ticks minimum.
+///   A SLOWER machine only grows this side's tick count.
+/// - SYNC side (the mutation this test must reject): the decode runs
+///   synchronously inside the handle task's poll, so the probe is starved
+///   for the entire decode. It can only tick while the handle task is
+///   parked at an await point, and each scheduling window is bounded by
+///   tokio's cooperative budget (~128 operations per poll, one `yield_now`
+///   op per tick). The unknown-db dispatch path has only a handful of await
+///   points, so the sync-side ceiling is ~(await points × 128) — single-
+///   digit thousands at most, independent of machine speed.
 ///
-/// Red-reason: this is a control for the neighbouring flavour guard — if the
-/// `RuntimeFlavor::MultiThread` condition (core.rs:585) were dropped in
-/// favour of an unconditional `block_in_place`, the current_thread control
-/// below panics; if the offload branch itself hung on a single worker, this
-/// test would never complete.
+/// Threshold 10 000 sits comfortably above the sync ceiling and far below
+/// the offload floor.
+///
+/// Red-reason: on synchronous decoding the probe starves through the whole
+/// decode window and can only tick in the handle task's post-decode await
+/// windows (bounded by the cooperative budget), staying under 10 000 ticks;
+/// with the offload the replacement worker keeps the probe ticking past it.
+/// If `handle` errors, the joined result is asserted (the test fails with
+/// the response) rather than hanging.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn large_body_decodes_on_single_worker_multithread_runtime() {
+async fn large_body_decode_offloads_the_single_worker() {
     let db = ShamirDb::init_memory().await.expect("init shamir");
     let handler = ShamirDbHandler::new(Arc::new(db));
     let bytes = large_valid_request_bytes();
-    assert_large_body_reached_db_layer(&handler, &bytes).await;
+
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+
+    // Probe FIRST, so it is parked on the worker before the handle task
+    // monopolises (or, with the offload, vacates) it.
+    let probe = {
+        let ticks = Arc::clone(&ticks);
+        let done = Arc::clone(&done);
+        tokio::spawn(async move {
+            while !done.load(Ordering::Acquire) {
+                ticks.fetch_add(1, Ordering::AcqRel);
+                yield_now().await;
+            }
+        })
+    };
+
+    let result = tokio::spawn(async move {
+        let conn = ConnectionServices::without_push(0);
+        let res = handler.handle(&session(), &bytes, &conn).await;
+        done.store(true, Ordering::Release);
+        (handler, res)
+    })
+    .await
+    .expect("handle task must not panic");
+    probe.await.expect("probe task must not panic");
+
+    let (handler, res) = result;
+    let res = res.expect("large valid request must handle");
+    let res: DbResponse = wire_decode(&res).expect("decode response");
+    assert!(
+        matches!(&res, DbResponse::Error { ref fault }
+            if fault.code == WireFaultCode::UnknownDb),
+        "a >16 MiB body must DECODE (reaching the db layer's unknown_db), got {res:?}"
+    );
+    assert_eq!(
+        handler.decoded_request_count(),
+        1,
+        "the body must have passed through the decode entry (off_worker_if_large)"
+    );
+    assert!(
+        ticks.load(Ordering::Acquire) > 10_000,
+        "probe starved: with block_in_place the replacement worker keeps \
+         the probe ticking through the decode; got {} ticks",
+        ticks.load(Ordering::Acquire)
+    );
 }
 
-/// Control: on a `current_thread` runtime the same >1 MiB body still decodes
+/// Control: on a `current_thread` runtime the same >16 MiB body still decodes
 /// through the guard's plain-decode branch — a `block_in_place` there panics
 /// ("can call blocking only on a multi-threaded runtime"), so this test pins
 /// the `RuntimeFlavor::MultiThread` flavour guard in `off_worker_if_large`.
+/// (The fixture is a batch of plain `items` queries sized by doubling until
+/// the encoded body clears the 16 MiB probe target.)
 #[tokio::test]
 async fn control_large_body_decodes_on_current_thread_runtime() {
     let db = ShamirDb::init_memory().await.expect("init shamir");

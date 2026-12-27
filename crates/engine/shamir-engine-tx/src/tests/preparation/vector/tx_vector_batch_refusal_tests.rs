@@ -17,8 +17,6 @@
 //!    `is_rollback_only`), which makes a later COMMIT refuse — it does not
 //!    clear `tx.staged_vectors`.
 
-
-
 use std::sync::Arc;
 
 use shamir_query_types::admin::CreateIndexOp;

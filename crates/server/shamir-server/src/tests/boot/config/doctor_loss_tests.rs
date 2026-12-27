@@ -69,9 +69,11 @@ async fn remove_dir_when_free(dir: &Path) {
 }
 
 /// Database `lost` with disk repository `main`, database `kept` with disk
-/// repository `side`, each with one row. The catalogue rows are written by
-/// the normal `add_repo` path, so at the moment a row is written its store
-/// and journal folders both exist. After the engine is dropped the journal
+/// repository `side`, each with one row. `add_repo` opens the repository
+/// (creating the store and journal folders) before it persists the catalogue
+/// row, so the check runs as soon as `add_repo` returned, before any further
+/// writes: each row exists with both of its folders on disk. After the engine
+/// is dropped the journal
 /// folder of `lost/main` vanishes — the state `lost_repositories` reports
 /// (`on_disk` row, missing directory).
 async fn lost_fixture(dir: &Path) -> (PathBuf, PathBuf, Vec<RecordId>) {
@@ -87,6 +89,25 @@ async fn lost_fixture(dir: &Path) -> (PathBuf, PathBuf, Vec<RecordId>) {
     )
     .await
     .expect("add lost repository");
+
+    // The loss precondition, checked when the row is written: as soon as
+    // `add_repo` returned, the row is durable with both folders on disk.
+    let lost_row = db
+        .system_store()
+        .load_repository_record("lost", "main")
+        .await
+        .expect("catalogue")
+        .expect("repository row");
+    let store_dir = PathBuf::from(
+        lost_row
+            .get("path")
+            .and_then(QueryValue::as_str)
+            .expect("row carries its path"),
+    );
+    let journal = journal_of(&store_dir);
+    assert!(store_dir.is_dir(), "store written with the row");
+    assert!(journal.is_dir(), "journal written with the row");
+
     let kept_dir = dir.join("kept-side");
     db.add_repo(
         "kept",
@@ -95,6 +116,22 @@ async fn lost_fixture(dir: &Path) -> (PathBuf, PathBuf, Vec<RecordId>) {
     )
     .await
     .expect("add kept repository");
+
+    let kept_row = db
+        .system_store()
+        .load_repository_record("kept", "side")
+        .await
+        .expect("catalogue")
+        .expect("repository row");
+    let kept_store = PathBuf::from(
+        kept_row
+            .get("path")
+            .and_then(QueryValue::as_str)
+            .expect("row carries its path"),
+    );
+    let kept_journal = journal_of(&kept_store);
+    assert!(kept_store.is_dir(), "store written with the row");
+    assert!(kept_journal.is_dir(), "journal written with the row");
 
     let mut kept_ids = Vec::new();
     for (db_name, repo) in [("lost", "main"), ("kept", "side")] {
@@ -113,22 +150,6 @@ async fn lost_fixture(dir: &Path) -> (PathBuf, PathBuf, Vec<RecordId>) {
         }
     }
     db.flush_all().await.expect("flush");
-
-    // The loss precondition: the row exists with both folders on disk.
-    let row = db
-        .system_store()
-        .load_repository_record("lost", "main")
-        .await
-        .expect("catalogue")
-        .expect("repository row");
-    let store_dir = PathBuf::from(
-        row.get("path")
-            .and_then(QueryValue::as_str)
-            .expect("row carries its path"),
-    );
-    let journal = journal_of(&store_dir);
-    assert!(store_dir.is_dir(), "store written with the row");
-    assert!(journal.is_dir(), "journal written with the row");
 
     drop(db);
     remove_dir_when_free(&journal).await;

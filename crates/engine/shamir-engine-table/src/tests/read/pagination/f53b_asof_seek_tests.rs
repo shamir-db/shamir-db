@@ -10,32 +10,29 @@
 //!
 //! ## What each test proves
 //!
-//! - `asof_seek_asc_pages_match_baseline` — when NO concurrent write has
-//!   touched the index since the pin (the common, quiescent-table cursor
-//!   workload), the production seek arm yields BYTE-IDENTICAL page contents
-//!   to the full-scan baseline across 3 pages, at `O(page_size)` seek cost
-//!   per page instead of `O(N)`. `index_used` is the seek label.
+//! - `asof_seek_asc_pages_match_baseline` — with NO concurrent write since
+//!   the pin, the seek arm yields BYTE-IDENTICAL pages to the full-scan
+//!   baseline across 3 pages, at `O(page_size)` seek cost per page instead
+//!   of `O(N)`. `index_used` is the seek label.
 //!
-//! - `asof_seek_desc_parity` — DESC direction: same proof as the ASC case
-//!   but walking the index in reverse.
+//! - `asof_seek_desc_parity` — DESC direction: same proof, reversed walk.
 //!
-//! - `asof_seek_gate_fallback_on_concurrent_insert` — a concurrent INSERT
+//! - `asof_seek_gate_fallback_on_concurrent_insert` — concurrent INSERT
 //!   after the pin advances the high-water; the seek arm DECLINES and the
-//!   result equals the full-scan baseline (insert correctly excluded by the
-//!   full scan's `get_at == None` check). Proves the gate is bumped on
-//!   creates.
+//!   result equals the baseline (insert excluded by `get_at == None`).
+//!   Proves the gate is bumped on creates.
 //!
-//! - `asof_seek_gate_fallback_on_concurrent_update` — a concurrent UPDATE to
+//! - `asof_seek_gate_fallback_on_concurrent_update` — concurrent UPDATE to
 //!   the indexed field after the pin advances the high-water; the seek arm
-//!   declines and the row appears at its OLD (pinned) position via the full
-//!   scan. This is the test that proves the gate prevents the spike's
-//!   negative-test failure modes from ever reaching a real cursor.
+//!   declines and the row appears at its OLD (pinned) position. Proves the
+//!   gate prevents the spike's negative-test failure modes from reaching a
+//!   real cursor.
 //!
 //! - `asof_seek_gate_fallback_on_concurrent_delete` — same but with DELETE.
 
+use crate::TableManager;
 use crate::read_asof_seek::{SeekLoopPreIterHook, TEST_SEEK_LOOP_PRE_ITER_HOOK};
 use crate::support::test_seams::test_support::filter_field_target::field_target;
-use crate::TableManager;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::read::{QueryRecord, QueryResult};
 use shamir_query_types::filter::{Filter, FilterValue};
@@ -44,15 +41,14 @@ use shamir_query_types::read::{At, OrderBy, OutputSlot, Pagination, ReadQuery, T
 use shamir_query_types::write::DVal;
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
-use shamir_storage::types::Store;
+use shamir_storage::types::{RecordKey, Store};
 use shamir_tx::{MvccStore, RepoTxGate, Retention};
 use shamir_types::core::interner::Interner;
-use shamir_types::core::interner::InternerKey;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Harness — MVCC table with a single-column sorted index on `score` (Int).
@@ -937,64 +933,67 @@ async fn repair_does_not_prove_rows_of_older_versions() {
     assert!(indexes.last_mutation_version(name) >= pinned);
 }
 
-// #2610/#2611 — purged history: a time-travel read below the kept history
-// refuses with the dedicated fault, never silently skips the row via the seek.
-
-/// A row whose version at the read's AS OF point has been purged by age
-/// retention must NOT be taken for "inserted later" by the as-of seek: the
-/// read refuses with `DbError::AsOfBelowHistoryFloor` (wire code
-/// `as_of_below_history_floor`). Control: the SAME seek query returns the
-/// row while every version it needs is retained.
-/// RED (pre-c985302a0): no read-path refusal existed — `read_temporal.rs` did
-/// not call `pin_as_of` and `history_floor.rs` did not exist — so an `AsOf`
-/// read whose needed version was purged resolved to `None` in the seek
-/// classifier and silently skipped the row.
+/// #2610/#2611 — OVERLAP: an `AS OF` seek read parks at
+/// `TEST_SEEK_LOOP_PRE_ITER_HOOK` (after `pin_as_of`, before the walk) while
+/// the test deletes row-10 under current-only retention — the purge that
+/// would reclaim its insert version commits INSIDE the read (driven from the
+/// test task over the seam rendezvous; the sync seam cannot run the write;
+/// F-58 pattern, no sleeps). The pin keeps the version readable: the read
+/// yields EXACTLY the pinned snapshot, and a bounded min/max range at the
+/// pin the same page; once the reads end, `vacuum_superseded` reclaims the
+/// version, the floor rises to (purged, pin], and `AS OF` version 1 refuses
+/// `AsOfBelowHistoryFloor`. RED pre-c985302a0: purged version read as
+/// `None` → silent skip, no refusal (plain refusal: shamir-tx `history_floor_tests.rs`).
 #[tokio::test]
-async fn asof_seek_refuses_below_purged_history_floor() {
+async fn asof_read_overlapped_with_history_purge() {
     let (tbl, mvcc, gate) = make_mvcc_score_table().await;
-    mvcc.set_retention(Retention {
-        max_age_secs: Some(60),
-        max_count: None,
-        min_count: None,
-    })
-    .unwrap();
-    mvcc.set_test_now(1);
-    let (id, _v1) = insert_score(&tbl, &mvcc, 10, "r10").await;
+    mvcc.set_retention(Retention::current_only()).unwrap();
+    let row10 = insert_score(&tbl, &mvcc, 10, "r10").await.0;
+    let _ = insert_score(&tbl, &mvcc, 30, "r30").await;
     let pinned = pinned_at(&gate);
     let interner = tbl.interner().get().await.unwrap();
+    let hook = Arc::new(SeekLoopPreIterHook {
+        reached: AtomicUsize::new(0),
+        resume: tokio::sync::Notify::new(),
+        armed: AtomicBool::new(true),
+    });
+    TEST_SEEK_LOOP_PRE_ITER_HOOK
+        .set(Arc::clone(&hook))
+        .expect("hook once per process");
+    let tbl_r = tbl.clone();
+    let read = tokio::spawn(async move {
+        let interner = tbl_r.interner().get().await.unwrap();
+        let q = seek_query_asc(interner, i64::MIN, 10, pinned, None);
+        let refs = new_map();
+        let ctx = FilterContext::new(interner, &refs);
+        tbl_r.read(&q, &ctx).await.unwrap()
+    });
+    while hook.reached.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    tbl.delete(row10).await.unwrap();
+    hook.resume.notify_one();
+    assert!(baseline_scores(&read.await.unwrap()) == [10, 30]);
+    let mut q = ReadQuery::new("t")
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::asc(field_target(interner, "score")));
+    q.r#where = Some(Filter::Between {
+        field: field_target(interner, "score"),
+        from: FilterValue::Int(10),
+        to: FilterValue::Int(30),
+    });
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-
-    // Control: all versions retained — the SAME seek query returns the row via the seek path.
-    let q = seek_query_asc(interner, i64::MIN, 100, pinned, None);
-    let result = tbl.read(&q, &ctx).await.unwrap();
-    assert_seek_path(&result);
-    assert_eq!(baseline_scores(&result), vec![10], "row present pre-purge");
-
-    // Age out v1: v2 replaces it young at t=100_001; the next write 100s
-    // later drops v1 (replaced at 100_001 < cutoff 140_002), raising the floor.
-    let score_id = interner.touch_ind("score").unwrap().key().id();
-    let label_id = interner.touch_ind("label").unwrap().key().id();
-    for (now, score) in [(100_001u64, 20i64), (200_002, 30)] {
-        mvcc.set_test_now(now);
-        let mut m = new_map();
-        m.insert(InternerKey::new(score_id), InnerValue::Int(score));
-        m.insert(
-            InternerKey::new(label_id),
-            InnerValue::Str("upd".to_owned()),
-        );
-        tbl.set(id, &InnerValue::Map(m)).await.unwrap();
-    }
-    assert!(
-        mvcc.history_floor().await.unwrap() > 1,
-        "v1 must be purged (floor > 1)"
-    );
-
-    // The read AS OF version 1 needs the purged v1: refuse, never skip.
-    let q1 = seek_query_asc(interner, i64::MIN, 100, 1, None);
-    let err = tbl.read(&q1, &ctx).await.unwrap_err();
-    assert!(
-        matches!(err, DbError::AsOfBelowHistoryFloor { .. }),
-        "expected as_of_below_history_floor, got {err:?}"
-    );
+    q.temporal = Temporal::AsOf {
+        at: At::Version(pinned),
+    };
+    let ranged = tbl.read(&q, &ctx).await.unwrap();
+    assert!(baseline_scores(&ranged) == [10, 30]);
+    let key10 = RecordKey::from_slice(&row10.to_bytes());
+    mvcc.vacuum_superseded(key10).await.unwrap();
+    let floor = mvcc.history_floor().await.unwrap();
+    assert!(floor > 1 && floor <= pinned);
+    q.temporal = Temporal::AsOf { at: At::Version(1) };
+    let err = tbl.read(&q, &ctx).await.unwrap_err();
+    assert!(matches!(err, DbError::AsOfBelowHistoryFloor { .. }));
 }

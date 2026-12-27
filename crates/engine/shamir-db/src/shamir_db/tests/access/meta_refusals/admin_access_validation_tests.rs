@@ -25,8 +25,9 @@
 //!   of this op is validated unconditionally via `group_id_exists` (see
 //!   `add_group_member_nonexistent_group_id_is_rejected`).
 //! - **`drop_user` ownership-check race.** `drop_user_racing_concurrent_object_creation_must_not_leave_an_orphaned_owner`
-//!   parks the handler inside the injected `UserAdminPort` (deterministic
-//!   pause point) and commits a table owned by the victim in that window.
+//!   (sibling module `drop_user_race_tests.rs`, task #2630) parks the handler
+//!   inside the injected `UserAdminPort` (deterministic pause point) and
+//!   commits a table owned by the victim in that window.
 //!
 //! - **`chgrp` group-id check — UNCONDITIONAL.** Groups have ALWAYS been
 //!   directly, id-keyed checkable via `group_id_exists` (a point lookup on
@@ -43,7 +44,7 @@ use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
 use crate::engine::table::TableConfig;
 use crate::query::batch::{BatchError, BatchRequest, BatchResponse};
-use crate::shamir_db::{PortError, PrincipalInfo, PrincipalResolver, ShamirDb, UserAdminPort};
+use crate::shamir_db::{PrincipalInfo, PrincipalResolver, ShamirDb};
 use shamir_types::access::{
     principal64_from_username, Actor, ResourceMeta, ResourcePath, OWNER_SYSTEM,
 };
@@ -832,157 +833,7 @@ async fn access_tree_db_filter_scopes_to_one_database() {
 }
 
 // ============================================================================
-// drop_user — race of the ownership check with a concurrent object creation
+// drop_user — race of the ownership check with a concurrent object creation:
+// MOVED to `drop_user_race_tests.rs` (sibling module) so this file stays
+// under the 1000-line layout limit (task #2630).
 // ============================================================================
-
-/// Test double [`UserAdminPort`] whose `drop_user` parks on a
-/// `tokio::sync::Notify` gate: it signals `entered` the moment the handler
-/// reaches the port call
-/// (i.e. AFTER the ownership check passed), then waits until the test
-/// releases the gate. This is the deterministic pause point that holds the
-/// check→drop window open (no sleeps).
-struct GatedDropPort {
-    entered: tokio::sync::mpsc::UnboundedSender<()>,
-    gate: std::sync::Arc<tokio::sync::Notify>,
-}
-
-#[async_trait::async_trait]
-impl UserAdminPort for GatedDropPort {
-    async fn create_user(
-        &self,
-        _name: &str,
-        _password: &str,
-        _roles: Vec<String>,
-        _database: Option<String>,
-    ) -> Result<[u8; 16], PortError> {
-        Err(PortError::other("unused in this test"))
-    }
-
-    async fn drop_user(&self, _name: &str) -> Result<bool, PortError> {
-        // Reached only after `handle_drop_user`'s ownership check passed.
-        let _ = self.entered.send(());
-        self.gate.notified().await;
-        Ok(true)
-    }
-
-    async fn grant_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
-        Err(PortError::other("unused in this test"))
-    }
-
-    async fn revoke_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
-        Err(PortError::other("unused in this test"))
-    }
-
-    async fn set_superuser(&self, _user: &str, _on: bool) -> Result<(), PortError> {
-        Err(PortError::other("unused in this test"))
-    }
-}
-
-/// The invariant: when `DROP USER` completes, either it was REFUSED (the
-/// ownership check saw the object) or NO catalogue object owned by that
-/// user remains. The check in `handle_drop_user` (`owned_objects`) reads
-/// catalogue snapshots and only afterwards calls `port.drop_user` — with
-/// nothing serialising that window against the owner-stamping create path
-/// (`ResourceMeta::owned_enforced` in table/database creation), a concurrent
-/// `CREATE TABLE` as the victim commits between the check and the drop and
-/// keeps an owner that no longer exists.
-///
-/// RED on the current code: the drop succeeds while `testdb/main/orphan`
-/// stays owned by the dropped principal.
-#[tokio::test]
-async fn drop_user_racing_concurrent_object_creation_must_not_leave_an_orphaned_owner() {
-    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
-    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
-    let port: std::sync::Arc<dyn UserAdminPort> = std::sync::Arc::new(GatedDropPort {
-        entered: entered_tx,
-        gate: gate.clone(),
-    });
-    let shamir = ShamirDb::init_memory()
-        .await
-        .unwrap()
-        .with_principal_resolver(std::sync::Arc::new(MockResolver))
-        .with_user_admin_port(port);
-    shamir.create_db("testdb").await.expect("create_db");
-    let repo_config =
-        RepoConfig::new("main", BoxRepoFactory::in_memory()).add_table(TableConfig::new("items"));
-    shamir.add_repo("testdb", repo_config).await.unwrap();
-
-    // Open the database/store ancestors so the fixture user may create a
-    // table (mirrors `chown_to_system_by_non_system_actor_is_rejected`).
-    let open = ResourceMeta::open();
-    shamir
-        .set_resource_meta(&ResourcePath::database("testdb"), &open)
-        .await
-        .unwrap();
-    shamir
-        .set_resource_meta(&ResourcePath::store("testdb", "main"), &open)
-        .await
-        .unwrap();
-    let alice = seed_user(&shamir, "alice").await;
-
-    // DROP USER alice as System: the ownership check passes (alice owns
-    // nothing YET) and the handler parks inside the port's `drop_user`.
-    let mut drop_batch = Batch::new();
-    drop_batch.id(1);
-    drop_batch.drop_user(
-        "du",
-        ddl::drop_user("alice")
-            .hmac("test")
-            .build()
-            .expect("build op"),
-    );
-    let drop_req = drop_batch.try_build().expect("batch request encoding");
-    let dropper = tokio::spawn({
-        let shamir = shamir.clone();
-        async move { shamir.execute("testdb", &drop_req).await }
-    });
-
-    // Deterministic gate: the handler is parked at the pause point — the
-    // ownership check has run, the drop has NOT committed.
-    entered_rx
-        .recv()
-        .await
-        .expect("drop_user must reach the port");
-
-    // Concurrent statement INSIDE the window: CREATE TABLE as alice. The
-    // create path stamps `ResourceMeta::owned_enforced(actor)`
-    // (table_management.rs), so the new table is owned by the principal the
-    // in-flight drop is about to remove.
-    let mut create_batch = Batch::new();
-    create_batch.id(2);
-    create_batch.create_table("ct", ddl::create_table("orphan"));
-    let create_req = create_batch.try_build().expect("batch request encoding");
-    shamir
-        .execute_as(Actor::User(alice), "testdb", &create_req)
-        .await
-        .expect("the concurrent CREATE TABLE must commit inside the drop window");
-
-    // Release the drop; `Notify::notify_one` stores a permit even if the
-    // waiter has not suspended yet, so this cannot be lost.
-    gate.notify_one();
-    let outcome = dropper.await.expect("drop task must not panic");
-
-    // The invariant, either way:
-    match outcome {
-        Err(refusal) => {
-            assert_eq!(
-                refusal.code().unwrap_or_default(),
-                "validation",
-                "a refused drop must cite the ownership conflict, got: {refusal}"
-            );
-        }
-        Ok(_) => {
-            let meta = shamir
-                .resource_meta(&ResourcePath::table("testdb", "main", "orphan"))
-                .await
-                .expect("the orphan table must exist in the catalogue");
-            assert_ne!(
-                meta.owner,
-                Actor::User(alice),
-                "defect: DROP USER alice succeeded while a table created during the \
-                 check→drop window keeps alice as its owner — the ownership \
-                 check and the owner-stamping create are not serialised"
-            );
-        }
-    }
-}

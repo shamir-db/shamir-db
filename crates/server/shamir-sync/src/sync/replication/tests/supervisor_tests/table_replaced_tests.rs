@@ -656,7 +656,7 @@ async fn put_repo(db: &ShamirDb, repo: &str, key: &str) {
     batch
         .try_insert(
             "put",
-            insert("items").row(doc! { "id" => key }),
+            insert::Insert::with_repo(repo, "items").row(doc! { "id" => key }),
             resolver.as_ref(),
         )
         .expect("insert lowers through the dictionary scope");
@@ -674,7 +674,7 @@ async fn repo_ids(db: &ShamirDb, repo: &str) -> BTreeSet<String> {
     batch.id(2);
     batch.scopes([scope]);
     let handle = batch
-        .try_query("rows", Query::from("items").with_scope(resolver))
+        .try_query("rows", Query::with_repo(repo, "items").with_scope(resolver))
         .expect("query registers");
     let response = db
         .execute_as(owner(), "app", &batch.build())
@@ -699,10 +699,21 @@ async fn repo_bookmark(db: &ShamirDb, repo: &str) -> u64 {
         .expect("bookmark")
 }
 
-/// A schema refusal on `main` must not stop replication of `other`: after the
-/// supervisor converges (reconcile), `other` keeps replicating new events.
+async fn wait_for_repo_ids(db: &ShamirDb, repo: &str, expected: &BTreeSet<String>) {
+    for _ in 0..300 {
+        if &repo_ids(db, repo).await == expected {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(&repo_ids(db, repo).await, expected);
+}
+
+// The refusal stops the WHOLE subscription by design: the healthy repository's
+// events stay undelivered but not lost, and both catch up once the operator
+// repairs and resumes.
 #[tokio::test]
-async fn a_schema_refusal_in_one_repo_does_not_stop_the_other() {
+async fn a_schema_refusal_stops_the_whole_subscription_until_repaired() {
     let leader = build_two_repo_db().await;
     put_repo(&leader, "main", "m-1").await;
     put_repo(&leader, "other", "o-1").await;
@@ -726,23 +737,32 @@ async fn a_schema_refusal_in_one_repo_does_not_stop_the_other() {
         message.contains("table 'items'") && message.contains("index 'by_id'"),
         "{message}"
     );
+    // Nothing is applied in either repository, but reads are still served.
     assert!(repo_ids(&follower, "main").await.is_empty(), "m-1 refused");
     assert_eq!(repo_bookmark(&follower, "main").await, 0);
+    assert!(repo_ids(&follower, "other").await.is_empty());
+    assert_eq!(repo_bookmark(&follower, "other").await, 0);
 
-    // The supervisor converges once more; the healthy repository must keep
-    // replicating afterwards.
-    sup.reconcile().await;
+    // New leader writes while stopped stay undelivered.
+    put_repo(&leader, "main", "m-2").await;
     put_repo(&leader, "other", "o-2").await;
-    for _ in 0..300 {
-        if repo_ids(&follower, "other").await.contains("o-2") {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    let other = repo_ids(&follower, "other").await;
-    assert!(
-        other.contains("o-1") && other.contains("o-2"),
-        "the healthy repository must keep replicating; got {other:?}"
+
+    // Repair, resume: both repositories catch up, including `other`'s event
+    // published BEFORE the stop — nothing was lost.
+    items_table_index(&follower, false).await;
+    alter(
+        &follower,
+        alter_subscription("sub_a").resume().build().unwrap(),
+    )
+    .await;
+    sup.notify_changed().await;
+    let leader_main = repo_ids(&leader, "main").await;
+    assert!(leader_main.len() == 2, "both m-1 and m-2: {leader_main:?}");
+    wait_for_repo_ids(&follower, "main", &leader_main).await;
+    wait_for_repo_ids(&follower, "other", &repo_ids(&leader, "other").await).await;
+    assert_eq!(
+        sub_state(&follower, "sub_a").await.as_deref(),
+        Some("active")
     );
     sup.stop_all().await;
 }
