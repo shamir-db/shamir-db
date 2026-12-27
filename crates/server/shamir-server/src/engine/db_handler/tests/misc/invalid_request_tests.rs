@@ -685,3 +685,90 @@ fn a_request_with_too_many_values_is_a_limit_refusal() {
     };
     assert_eq!(fault.code, WireFaultCode::Validation);
 }
+
+// --------------------------------------------------------------------------
+// `off_worker_if_large` (handler/core.rs) — large bodies decode through the
+// async-worker offload branch.
+// --------------------------------------------------------------------------
+
+/// A syntactically valid `Execute` request whose encoded body exceeds
+/// `OFF_WORKER_BODY_BYTES` (1 MiB): a batch of 20 000 long-aliased read
+/// queries. Decode stays in the numeric grammar; dispatch later refuses it
+/// with `unknown_db` (`prod` does not exist), which is exactly the
+/// decode-succeeded signal these tests assert on.
+fn large_valid_request_bytes() -> Vec<u8> {
+    let mut b = Batch::new();
+    b.id(0);
+    for i in 0..20_000u64 {
+        let alias = format!("a-{i:06}-{}", "p".repeat(64));
+        b.try_query(alias, Query::from("items"))
+            .expect("query registers");
+    }
+    let req = DbRequest::Execute {
+        query_version: CURRENT_QUERY_LANG_VERSION,
+        db: "prod".into(),
+        batch: b.build(),
+    };
+    let bytes = wire_encode(&req).expect("encode valid request");
+    assert!(
+        bytes.len() > 1024 * 1024,
+        "fixture must exceed the 1 MiB offload threshold, got {} bytes",
+        bytes.len()
+    );
+    bytes
+}
+
+async fn assert_large_body_reached_db_layer(handler: &ShamirDbHandler, bytes: &[u8]) {
+    let res = handler
+        .handle(&session(), bytes, &ConnectionServices::without_push(0))
+        .await
+        .expect("large valid request must handle");
+    let res: DbResponse = wire_decode(&res).expect("decode response");
+    assert!(
+        matches!(&res, DbResponse::Error { ref fault }
+            if fault.code == WireFaultCode::UnknownDb),
+        "a >1 MiB body must DECODE (reaching the db layer's unknown_db), got {res:?}"
+    );
+    assert_eq!(
+        handler.decoded_request_count(),
+        1,
+        "the body must have passed through the decode entry (off_worker_if_large)"
+    );
+}
+
+/// On a multi-thread runtime with a SINGLE worker thread, a >1 MiB body
+/// decodes through the `block_in_place` branch (`off_worker_if_large`) and
+/// completes: the decode entry hands the body to the blocking-allowed
+/// section, so a one-worker runtime neither hangs nor aborts.
+///
+/// Reachability note: `off_worker_if_large` is private and its decode
+/// closure (`decode_request_gated`) is not injectable, so the deadlock-style
+/// proof (decode blocked until another task on the same runtime progresses)
+/// is NOT reachable without a production seam. This is the closest reachable
+/// check: it exercises the exact `block_in_place` branch on a
+/// `worker_threads = 1` runtime and asserts decode completed and dispatched.
+///
+/// Red-reason: this is a control for the neighbouring flavour guard — if the
+/// `RuntimeFlavor::MultiThread` condition (core.rs:585) were dropped in
+/// favour of an unconditional `block_in_place`, the current_thread control
+/// below panics; if the offload branch itself hung on a single worker, this
+/// test would never complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn large_body_decodes_on_single_worker_multithread_runtime() {
+    let db = ShamirDb::init_memory().await.expect("init shamir");
+    let handler = ShamirDbHandler::new(Arc::new(db));
+    let bytes = large_valid_request_bytes();
+    assert_large_body_reached_db_layer(&handler, &bytes).await;
+}
+
+/// Control: on a `current_thread` runtime the same >1 MiB body still decodes
+/// through the guard's plain-decode branch — a `block_in_place` there panics
+/// ("can call blocking only on a multi-threaded runtime"), so this test pins
+/// the `RuntimeFlavor::MultiThread` flavour guard in `off_worker_if_large`.
+#[tokio::test]
+async fn control_large_body_decodes_on_current_thread_runtime() {
+    let db = ShamirDb::init_memory().await.expect("init shamir");
+    let handler = ShamirDbHandler::new(Arc::new(db));
+    let bytes = large_valid_request_bytes();
+    assert_large_body_reached_db_layer(&handler, &bytes).await;
+}

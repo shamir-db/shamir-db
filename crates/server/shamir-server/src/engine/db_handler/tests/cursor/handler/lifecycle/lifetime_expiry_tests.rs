@@ -1,0 +1,107 @@
+//! Total-lifetime expiry of wire cursors: a non-default
+//! `security.cursors.max_lifetime_secs` configured on the handler must
+//! reach the cursor created by the handler (`handlers.rs` applies it via
+//! `Cursor::with_max_lifetime`) and expire the cursor, fetched or not.
+
+use std::time::Duration;
+
+use shamir_query_types::wire::DbResponse;
+
+use crate::db_handler::config::CursorLimitsCap;
+
+use super::super::common::*;
+
+/// Configure a SHORT total lifetime (1 s, the config floor), create the
+/// cursor THROUGH the wire handler, advance the clock past the lifetime
+/// (test-clock sweep — no sleeping), and assert the next use of the cursor
+/// is refused as expired.
+///
+/// Red-reason: before `with_max_lifetime(Duration::from_secs(
+/// self.cursor_limits.max_lifetime_secs))` was applied at cursor creation,
+/// `Cursor::new` left `max_lifetime` at `Duration::MAX` (unbounded), so the
+/// lifetime edge could never fire: the sweep below would reap 0 and the
+/// follow-up fetch would still return a page.
+#[tokio::test]
+async fn configured_max_lifetime_expires_cursor_created_through_handler() {
+    let handler = build_handler_with_rows(
+        3,
+        CursorLimitsCap {
+            max_cursors_per_session: 16,
+            // Idle edge disabled: only the TOTAL-LIFETIME edge may expire
+            // this cursor, isolating the `max_lifetime_secs` plumbing.
+            idle_timeout_secs: u64::MAX,
+            max_lifetime_secs: 1,
+            max_cursor_page_size: u32::MAX,
+        },
+    )
+    .await;
+    let session = alice_session();
+
+    let query = ordered_query(&handler, &["v"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 1).await,
+    )
+    .await;
+    let cursor_id = match resp {
+        DbResponse::CursorPage { cursor_id, .. } => cursor_id,
+        other => panic!("expected CursorPage, got {other:?}"),
+    };
+
+    // Test clock: jump 2 s past a 1 s total lifetime. Idle ttl stays MAX so
+    // the sweep can ONLY reap through the lifetime edge.
+    let registry = handler.cursor_registry;
+    let reaped = registry.sweep_and_reap(
+        std::time::Instant::now() + Duration::from_secs(2),
+        Duration::MAX,
+    );
+    assert_eq!(reaped, 1, "cursor must be lifetime-expired at 1s");
+    assert!(registry.is_empty());
+
+    // The next use of that cursor reports the expired (not not-found) fault.
+    let resp = send(&handler, &session, fetch_next_req(cursor_id, 1)).await;
+    match resp {
+        DbResponse::Error { fault } => {
+            let (code, _) = crate::db_handler::db_fault_parts(&fault);
+            assert_eq!(code, "cursor_expired")
+        }
+        other => panic!("expected cursor_expired after lifetime expiry, got {other:?}"),
+    }
+}
+
+/// Control of the neighbouring path: with the config left at the
+/// effectively-unbounded test default, the same +2 s clock advance must NOT
+/// reap the cursor and a fetch must still serve a page — proving the sweep
+/// above expires through the configured lifetime, not through the idle edge
+/// or the +2 s jump alone.
+#[tokio::test]
+async fn control_unlimited_lifetime_cursor_survives_same_clock_advance() {
+    let handler = build_handler_with_rows(3, CursorLimitsCap::UNLIMITED).await;
+    let session = alice_session();
+
+    let query = ordered_query(&handler, &["v"]).await;
+    let resp = send(
+        &handler,
+        &session,
+        create_cursor_req(&handler, query, 1).await,
+    )
+    .await;
+    let cursor_id = match resp {
+        DbResponse::CursorPage { cursor_id, .. } => cursor_id,
+        other => panic!("expected CursorPage, got {other:?}"),
+    };
+
+    let registry = handler.cursor_registry;
+    let reaped = registry.sweep_and_reap(
+        std::time::Instant::now() + Duration::from_secs(2),
+        Duration::MAX,
+    );
+    assert_eq!(reaped, 0, "unbounded lifetime must survive the +2s jump");
+
+    let resp = send(&handler, &session, fetch_next_req(cursor_id, 1)).await;
+    assert!(
+        matches!(resp, DbResponse::CursorPage { .. }),
+        "unbounded-lifetime cursor must still fetch, got {resp:?}"
+    );
+}

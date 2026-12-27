@@ -10,12 +10,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use shamir_db::access::{principal64_from_username, Actor};
+use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
+use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
-use shamir_query_builder::ddl::{alter_subscription, create_index};
+use shamir_query_builder::ddl::{
+    alter_subscription, create_index, repl_scope, replication_profile, subscription,
+};
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
+use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::read::{OpSlot, QueryRecord};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::repl::ReplResponse;
@@ -592,4 +597,152 @@ async fn create_index_is_refused_on_a_subscribed_repository() {
         .expect_err("an index on a replicated table is refused");
     let error = format!("{error:?}");
     assert!(error.contains("replication_destination_bound"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// Two-repository isolation: a schema refusal in one repository must not stop
+// the other repository of the same subscription.
+// ---------------------------------------------------------------------------
+
+async fn build_two_repo_db() -> Arc<ShamirDb> {
+    let db = ShamirDb::init_memory().await.expect("init database");
+    let owner = Actor::User(principal64_from_username("alice"));
+    db.create_db_as("app", owner.clone())
+        .await
+        .expect("create app");
+    for repo in ["main", "other"] {
+        let config =
+            RepoConfig::new(repo, BoxRepoFactory::in_memory()).add_table(TableConfig::new("items"));
+        db.add_repo_as("app", config, owner.clone())
+            .await
+            .expect("create repo");
+    }
+    Arc::new(db)
+}
+
+/// Profile streaming BOTH `app/main` and `app/other`, plus a subscription.
+async fn create_two_target_subscription(follower: &ShamirDb) {
+    let mut batch = Batch::new();
+    batch.id(1);
+    batch.op(
+        "cp",
+        replication_profile("prof_ab")
+            .stream(
+                repl_scope("app").repo("main").build(),
+                ReplDirection::Pull,
+                ReplMode::ReadOnly,
+            )
+            .stream(
+                repl_scope("app").repo("other").build(),
+                ReplDirection::Pull,
+                ReplMode::ReadOnly,
+            ),
+    );
+    batch.op(
+        "cs",
+        subscription("sub_a", "tcp://leader:9000", "pub_a", "prof_ab"),
+    );
+    follower
+        .execute("app", &batch.try_build().expect("encode batch"))
+        .await
+        .expect("create two-target subscription");
+}
+
+async fn put_repo(db: &ShamirDb, repo: &str, key: &str) {
+    let (resolver, scope) = field_scope(db, "app", repo, &["id"]).await;
+    let mut batch = Batch::new();
+    batch.id(1);
+    batch.scopes([scope]);
+    batch
+        .try_insert(
+            "put",
+            insert("items").row(doc! { "id" => key }),
+            resolver.as_ref(),
+        )
+        .expect("insert lowers through the dictionary scope");
+    let response = db
+        .execute_as(owner(), "app", &batch.build())
+        .await
+        .expect("fixture write");
+    assert!(!response.results.is_empty(), "write failed: {response:?}");
+}
+
+/// The record ids `items` serves on the given repository.
+async fn repo_ids(db: &ShamirDb, repo: &str) -> BTreeSet<String> {
+    let (resolver, scope) = field_scope(db, "app", repo, &["id"]).await;
+    let mut batch = Batch::new();
+    batch.id(2);
+    batch.scopes([scope]);
+    let handle = batch
+        .try_query("rows", Query::from("items").with_scope(resolver))
+        .expect("query registers");
+    let response = db
+        .execute_as(owner(), "app", &batch.build())
+        .await
+        .expect("fixture read");
+    response.results[&OpSlot(handle.slot())]
+        .records
+        .iter()
+        .map(|record| match record {
+            QueryRecord::Full(_, Some(id)) => id.to_string(),
+            other => panic!("row carries no record id: {other:?}"),
+        })
+        .collect()
+}
+
+async fn repo_bookmark(db: &ShamirDb, repo: &str) -> u64 {
+    db.get_db("app")
+        .and_then(|d| d.get_repo(repo))
+        .expect("repo")
+        .replication_bookmark()
+        .await
+        .expect("bookmark")
+}
+
+/// A schema refusal on `main` must not stop replication of `other`: after the
+/// supervisor converges (reconcile), `other` keeps replicating new events.
+#[tokio::test]
+async fn a_schema_refusal_in_one_repo_does_not_stop_the_other() {
+    let leader = build_two_repo_db().await;
+    put_repo(&leader, "main", "m-1").await;
+    put_repo(&leader, "other", "o-1").await;
+
+    let follower = build_two_repo_db().await;
+    // The index predates the subscription, so creating it is allowed; it makes
+    // the leader's first `main` insert event refused at apply time.
+    field_scope(&follower, "app", "main", &["id"]).await;
+    items_table_index(&follower, true).await;
+    create_two_target_subscription(&follower).await;
+    let source_db = Arc::clone(&leader);
+    let sup = supervisor(&follower, move || {
+        Arc::new(InProcessReplSource::new((*source_db).clone()))
+    });
+    sup.reconcile().await;
+
+    // The refusal in `main` is observable and explicit.
+    wait_for_sub_state(&follower, "schema_refused").await;
+    let message = status_message(&follower).await;
+    assert!(
+        message.contains("table 'items'") && message.contains("index 'by_id'"),
+        "{message}"
+    );
+    assert!(repo_ids(&follower, "main").await.is_empty(), "m-1 refused");
+    assert_eq!(repo_bookmark(&follower, "main").await, 0);
+
+    // The supervisor converges once more; the healthy repository must keep
+    // replicating afterwards.
+    sup.reconcile().await;
+    put_repo(&leader, "other", "o-2").await;
+    for _ in 0..300 {
+        if repo_ids(&follower, "other").await.contains("o-2") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let other = repo_ids(&follower, "other").await;
+    assert!(
+        other.contains("o-1") && other.contains("o-2"),
+        "the healthy repository must keep replicating; got {other:?}"
+    );
+    sup.stop_all().await;
 }

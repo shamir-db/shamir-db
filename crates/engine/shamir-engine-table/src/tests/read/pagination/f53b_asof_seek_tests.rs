@@ -42,10 +42,12 @@ use shamir_query_types::filter::{Filter, FilterValue};
 use shamir_query_types::read::select::Select;
 use shamir_query_types::read::{At, OrderBy, OutputSlot, Pagination, ReadQuery, Temporal};
 use shamir_query_types::write::DVal;
+use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_tx::{MvccStore, RepoTxGate, Retention};
 use shamir_types::core::interner::Interner;
+use shamir_types::core::interner::InternerKey;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
@@ -933,4 +935,66 @@ async fn repair_does_not_prove_rows_of_older_versions() {
     assert!(!indexes.holds_every_row_since(name, older));
     assert!(indexes.holds_every_row_since(name, pinned));
     assert!(indexes.last_mutation_version(name) >= pinned);
+}
+
+// #2610/#2611 — purged history: a time-travel read below the kept history
+// refuses with the dedicated fault, never silently skips the row via the seek.
+
+/// A row whose version at the read's AS OF point has been purged by age
+/// retention must NOT be taken for "inserted later" by the as-of seek: the
+/// read refuses with `DbError::AsOfBelowHistoryFloor` (wire code
+/// `as_of_below_history_floor`). Control: the SAME seek query returns the
+/// row while every version it needs is retained.
+/// RED (pre-c985302a0): no read-path refusal existed — `read_temporal.rs` did
+/// not call `pin_as_of` and `history_floor.rs` did not exist — so an `AsOf`
+/// read whose needed version was purged resolved to `None` in the seek
+/// classifier and silently skipped the row.
+#[tokio::test]
+async fn asof_seek_refuses_below_purged_history_floor() {
+    let (tbl, mvcc, gate) = make_mvcc_score_table().await;
+    mvcc.set_retention(Retention {
+        max_age_secs: Some(60),
+        max_count: None,
+        min_count: None,
+    })
+    .unwrap();
+    mvcc.set_test_now(1);
+    let (id, _v1) = insert_score(&tbl, &mvcc, 10, "r10").await;
+    let pinned = pinned_at(&gate);
+    let interner = tbl.interner().get().await.unwrap();
+    let refs = new_map();
+    let ctx = FilterContext::new(interner, &refs);
+
+    // Control: all versions retained — the SAME seek query returns the row via the seek path.
+    let q = seek_query_asc(interner, i64::MIN, 100, pinned, None);
+    let result = tbl.read(&q, &ctx).await.unwrap();
+    assert_seek_path(&result);
+    assert_eq!(baseline_scores(&result), vec![10], "row present pre-purge");
+
+    // Age out v1: v2 replaces it young at t=100_001; the next write 100s
+    // later drops v1 (replaced at 100_001 < cutoff 140_002), raising the floor.
+    let score_id = interner.touch_ind("score").unwrap().key().id();
+    let label_id = interner.touch_ind("label").unwrap().key().id();
+    for (now, score) in [(100_001u64, 20i64), (200_002, 30)] {
+        mvcc.set_test_now(now);
+        let mut m = new_map();
+        m.insert(InternerKey::new(score_id), InnerValue::Int(score));
+        m.insert(
+            InternerKey::new(label_id),
+            InnerValue::Str("upd".to_owned()),
+        );
+        tbl.set(id, &InnerValue::Map(m)).await.unwrap();
+    }
+    assert!(
+        mvcc.history_floor().await.unwrap() > 1,
+        "v1 must be purged (floor > 1)"
+    );
+
+    // The read AS OF version 1 needs the purged v1: refuse, never skip.
+    let q1 = seek_query_asc(interner, i64::MIN, 100, 1, None);
+    let err = tbl.read(&q1, &ctx).await.unwrap_err();
+    assert!(
+        matches!(err, DbError::AsOfBelowHistoryFloor { .. }),
+        "expected as_of_below_history_floor, got {err:?}"
+    );
 }
