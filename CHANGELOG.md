@@ -220,6 +220,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   from the `backup` block are unaffected (#2630).
 
 ### Fixed
+- A batched non-transactional insert (`insert_many`) could let a Serializable
+  transaction miss a phantom conflict: the batch's MVCC versions became
+  visible inside the storage layer before the write's predicate footprint was
+  recorded, so a Serializable snapshot could open at the batch maximum (or
+  between two versions of the batch) without the batch in its conflict
+  window — the transaction then serialized as if the rows were written after
+  it read them. The batch's versions are now published only after its index
+  postings and its serializability footprint have landed, and the footprint
+  is visible no later than the versions (#2665).
 - `DROP USER` no longer deletes from the directory when the target's
   ownership cannot be resolved. Previously, with a user-administration port
   installed but no principal resolver (or a resolver that did not know the
@@ -307,6 +316,22 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   staged together with the rows after the last fallible step, so a refused
   statement leaves neither; earlier statements of the same transaction keep
   their staged rows and vectors (#2601).
+- A direct multi-row insert that succeeds no longer bypasses serializable
+  isolation: a concurrent serializable transaction now detects the
+  conflicting inserts at commit and aborts with the serialization error.
+- When a direct commit fails after a repository rename, it now releases
+  record locks in the original repository.
+- On Unix, an error syncing the parent directory of the WAL file is no
+  longer swallowed at open or during WAL rotation retry: the directory
+  fsync's result propagates to the caller instead of reporting a WAL a
+  power loss could take with the unsynced directory entry.
+- The vendored HNSW library's full iterator reuses the graph guard it
+  already holds instead of reacquiring it, so it no longer deadlocks
+  against a writer queued for the graph lock.
+- A retention vacuum no longer drops a guaranteed old version when a
+  failed write left a phantom version number in the row's cell.
+- A snapshot opened while the eager vacuum's fast path was mid-check no
+  longer loses the history version it needs at its floor.
 
 ### Vector search during a quantization transition no longer stalls the runtime
 - Fixed: while an SQ8 quantization fit was settling, filtered and unfiltered

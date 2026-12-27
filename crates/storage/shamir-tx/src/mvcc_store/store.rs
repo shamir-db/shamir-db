@@ -133,6 +133,15 @@ pub struct MvccState {
     /// another worker.
     #[cfg(test)]
     pub(crate) shared_time_lock_contention: tokio::sync::Notify,
+    /// Test-only (B13) probe: the fast-path vacuum announces the read
+    /// point and parks while armed, so a test can register a snapshot and
+    /// complete a stalled version between the floor reads.
+    #[cfg(test)]
+    pub(crate) vacuum_probe_arrived: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) vacuum_probe_resume: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) vacuum_probe_armed: std::sync::atomic::AtomicBool,
 }
 
 impl std::ops::Deref for MvccStore {
@@ -173,6 +182,12 @@ impl MvccStore {
                 history_floor_loaded: AtomicBool::new(false),
                 #[cfg(test)]
                 shared_time_lock_contention: tokio::sync::Notify::new(),
+                #[cfg(test)]
+                vacuum_probe_arrived: tokio::sync::Notify::new(),
+                #[cfg(test)]
+                vacuum_probe_resume: tokio::sync::Notify::new(),
+                #[cfg(test)]
+                vacuum_probe_armed: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -490,7 +505,7 @@ impl MvccStore {
 
     /// RV-TX-2CB455A7: fail-stop refusal once a failed write's compensating
     /// cleanup could not settle its versions.
-    fn ensure_writable(&self) -> DbResult<()> {
+    pub(in crate::mvcc_store) fn ensure_writable(&self) -> DbResult<()> {
         if self.gate.writes_fenced() {
             return Err(DbError::RepoRequiresReopen(
                 "failed-write cleanup left versions unsettled; writes refused".into(),
@@ -505,7 +520,7 @@ impl MvccStore {
     /// removal itself fails the versions are NOT settled: fail-stop — the
     /// guards are never dropped (the floor stalls below them),
     /// `requires_reopen` is set and further writes are refused.
-    async fn compensate_failed_write<'a>(
+    pub(in crate::mvcc_store) async fn compensate_failed_write<'a>(
         &self,
         guards: Vec<VersionGuard>,
         keys: impl IntoIterator<Item = &'a RecordKey>,
@@ -801,6 +816,9 @@ impl MvccStore {
             .await
     }
 
+    /// Split into PREPARE + SETTLE (see `set_versioned_many_append_only_prepare`):
+    /// the deferred engine path parks between the two phases while its sorted
+    /// postings and SSI footprint land (#2665); this caller phases back-to-back.
     async fn set_versioned_many_append_only_inner(
         &self,
         items: Vec<(RecordKey, Bytes)>,
@@ -809,73 +827,9 @@ impl MvccStore {
         if items.is_empty() {
             return Ok(0);
         }
-        self.ensure_writable()?;
-        if items.iter().any(|(_, value)| value.is_empty()) {
-            return Err(DbError::Validation("empty value is a tombstone".into()));
-        }
-
-        // Phase 1 (bump-first): assign a fresh version per key and update the
-        // cell BEFORE the physical log write. No old_versions collection needed
-        // — caller guarantees every key is fresh (no prior version to capture).
-        let mut max_v = 0u64;
-        let mut new_versions: Vec<u64> = Vec::with_capacity(items.len());
-        let mut guards: Vec<VersionGuard> = Vec::with_capacity(items.len());
-        let ts_ms = self.now_millis();
-        let ts_val = Bytes::from(ts_ms.to_le_bytes().to_vec());
-        let mut history_ops: Vec<KvOp> = Vec::with_capacity(items.len() * 2);
-        for (key, value) in &items {
-            let guard = self.gate.assign_next_version_guarded();
-            let new_v = guard.version();
-            self.publish_cell(key.clone(), new_v).await;
-            new_versions.push(new_v);
-            guards.push(guard);
-            max_v = new_v;
-            history_ops.push(KvOp::Set(
-                encode_version_key(key, new_v).into(),
-                value.clone(),
-            ));
-            history_ops.push(KvOp::Set(ts_key(new_v).into(), ts_val.clone()));
-        }
-
-        if !history_ops.is_empty() {
-            if let Err(e) = self.history.transact(history_ops).await {
-                // RV-TX-2CB455A7: remove every attempted version+ts key
-                // before the guards settle as Aborted.
-                self.compensate_failed_write(
-                    guards,
-                    items.iter().map(|(key, _)| key),
-                    &new_versions,
-                )
-                .await;
-                return Err(e);
-            }
-        }
-
-        // Phase 3: maintain the in-memory ts-index for every version in the batch.
-        for &new_v in &new_versions {
-            self.ts_index_insert(ts_ms, new_v);
-        }
-
-        // P1c: dual-write — populate the overlay.
-        for ((key, value), &new_v) in items.iter().zip(new_versions.iter()) {
-            self.overlay.insert(key.clone(), new_v, value.clone());
-        }
-
-        // Mark every version Materialized and advance the reader-visible floor.
-        for guard in guards {
-            guard.commit();
-        }
-        // P1d-1: mark each version durable.
-        for &v in &new_versions {
-            self.gate.mark_durable(v);
-        }
-        // Vacuum with old_v=0: append-only no-op in L6 fast path (CurrentOnly
-        // + no snapshots), or scan path (independent of old_v) otherwise.
-        for (key, _) in &items {
-            if self.vacuum_key(key, 0).await.is_err() {
-                self.vacuum_needs_scan.store(true, Ordering::Release);
-            }
-        }
+        let prepared = self.set_versioned_many_append_only_prepare(items).await?;
+        let max_v = prepared.max_version();
+        self.set_versioned_many_append_only_settle(prepared).await;
         if wait {
             self.strict_ack(max_v).await?;
         }
