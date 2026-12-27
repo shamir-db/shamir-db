@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 
 use crate::client::transport::connect_with_timeout;
 use crate::client::{await_pending_response, ConnectOptions, Lifecycle, LifecycleHooks};
+use crate::client::{long_batch_walks, reset_long_batch_walks};
 use crate::error::ClientError;
 use crate::{
     batch_deadline, effective_timeout, Client, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
@@ -354,4 +355,21 @@ fn a_long_operation_has_no_deadline_unless_the_caller_sets_one() {
     let five = Duration::from_secs(5);
     assert_eq!(batch_deadline(Some(five), &long), Some(five));
     assert_eq!(batch_deadline(Some(Duration::ZERO), &quick), None);
+}
+
+#[test]
+fn an_explicit_deadline_is_kept_without_classifying_the_batch() {
+    let mut long = Batch::new();
+    long.op("rename", ddl::rename_table("a", "b").build());
+    let long = built(long);
+    let five = Duration::from_secs(5);
+    reset_long_batch_walks();
+    assert_eq!(batch_deadline(Some(five), &long), Some(five));
+    // An explicit limit answers without walking the batch for a default.
+    assert_eq!(long_batch_walks(), 0);
+    assert_eq!(batch_deadline(Some(Duration::ZERO), &long), None);
+    assert_eq!(long_batch_walks(), 0);
+    // Unset still classifies.
+    assert_eq!(batch_deadline(None, &long), None);
+    assert_eq!(long_batch_walks(), 1);
 }

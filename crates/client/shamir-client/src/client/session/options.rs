@@ -61,10 +61,29 @@ pub fn is_long_operation(op: &BatchOp) -> bool {
 }
 
 fn long_batch(batch: &BatchRequest) -> bool {
+    #[cfg(test)]
+    LONG_BATCH_WALKS.with(|walks| walks.set(walks.get() + 1));
     batch
         .queries
         .values()
         .any(|entry| is_long_operation(&entry.op))
+}
+
+/// Test seam: how many times `long_batch` walked a batch. An explicit
+/// request timeout must keep this at zero.
+#[cfg(test)]
+pub(crate) fn long_batch_walks() -> u32 {
+    LONG_BATCH_WALKS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_long_batch_walks() {
+    LONG_BATCH_WALKS.with(|walks| walks.set(0));
+}
+
+#[cfg(test)]
+thread_local! {
+    static LONG_BATCH_WALKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The deadline of one request under a `request_timeout` option: a given value
@@ -81,10 +100,13 @@ pub fn request_deadline(option: Option<Duration>, request: &DbRequest) -> Option
 
 /// [`request_deadline`] of a request that carries `batch`.
 pub fn batch_deadline(option: Option<Duration>, batch: &BatchRequest) -> Option<Duration> {
-    effective_timeout(
-        option,
-        (!long_batch(batch)).then_some(DEFAULT_REQUEST_TIMEOUT),
-    )
+    match option {
+        // An explicit limit applies as given (zero is none): no need to walk
+        // the batch to choose a default.
+        Some(limit) => effective_timeout(Some(limit), None),
+        // Unset: only then is the batch classified.
+        None => (!long_batch(batch)).then_some(DEFAULT_REQUEST_TIMEOUT),
+    }
 }
 
 /// Connection parameters.

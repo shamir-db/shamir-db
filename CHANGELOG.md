@@ -144,6 +144,25 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   from the `backup` block are unaffected (#2630).
 
 ### Fixed
+- The shell `data query` / `data apply` aggregate document accepts `count`
+  given as a segment list (`"count": ["price.net"]`) exactly like `sum`,
+  `avg`, `min` and `max`; previously only a dotted string was accepted, which
+  cannot name a field whose name contains a dot. The raw string is checked
+  before the path is normalized, so `"*"` stays count-all while the list
+  `["*"]` keeps the star as a literal field name. An aggregate argument
+  written as an explicit `null` now refuses the document instead of being
+  silently treated as an absent key, so `{"sum": "price", "max": null}` no
+  longer parses as a plain sum (#2695, #2696).
+- The native Rust client no longer walks a batch to classify long operations
+  when the caller set an explicit `request_timeout`: the explicit limit
+  applies as given and only an unset option triggers the batch walk. The
+  chosen deadline is unchanged in every case (#2736).
+- Aggregate validation in the query engine is exhaustive on purpose:
+  `is_execution_constant` now names every `FilterValue` variant instead of a
+  wildcard default, and the `DISTINCT` check matches every `AggFunc` instead
+  of `matches!` with an implicit allow, so a future variant must pick its
+  semantics at compile time. Behaviour for existing variants is unchanged
+  (#2748).
 - `DROP USER` no longer deletes from the directory when the target's
   ownership cannot be resolved. Previously, with a user-administration port
   installed but no principal resolver (or a resolver that did not know the
