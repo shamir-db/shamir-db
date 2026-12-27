@@ -31,6 +31,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   and restore, and logical dump are unaffected (#2657).
 
 ### Changed
+- `MemBufferStore::set_many`/`remove_many` resolve the existence of all unique
+  keys with one batched backing read (`get_many`) taken before the batch opens
+  its write epochs, instead of one sequential `get` per key under the write
+  lock. Flags, duplicate handling and dirty/cache revision checks are
+  unchanged; on a backing read error the whole batch is refused and no key is
+  published into the buffer (#2726).
+- Write selection no longer re-reads rows that were not written since the
+  transaction snapshot: the bytes the selection found are the newest in that
+  case (#2721).
+- Row-commit locks allocate each stripe on its first use instead of all 1024
+  at once, and the transaction commit takes row stripes by borrow, cloning a
+  stripe only when it actually takes the lock (#2728, #2729).
 - Breaking: the native Node.js package is now `@shamir/client-node` instead of `shamir-client`. Update imports; release tarballs remain private artifacts (#2658). The compatibility promise made in 0.1.0 covers `@shamir/client` only, not the experimental `@shamir/client-node`.
 - CI: dropped `shamir-connect` from the semver gate's public-API crate list.
   The crate is `publish = false`, the native Rust client consumes

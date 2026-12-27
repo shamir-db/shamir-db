@@ -325,6 +325,49 @@ impl MemBufferState {
         }
     }
 
+    /// Batch existence resolution for `set_many`/`remove_many` (#2726).
+    /// Per-key read order is identical to [`Self::existed_hint`] (stamp `s0`
+    /// before the dirty probe → dirty → validated cache), but the misses are
+    /// served by ONE batched `inner.get_many`. The caller runs this under
+    /// `mutation_lock` BEFORE the batch opens its stripe epochs. On an inner
+    /// error the result is `Err` and nothing was published yet (the old
+    /// per-key loop could leave earlier items' dirty entries behind).
+    pub(super) async fn existed_many(
+        &self,
+        inner: &dyn Store,
+        keys: &[RecordKey],
+    ) -> DbResult<Vec<bool>> {
+        let mut existed = Vec::with_capacity(keys.len());
+        let mut miss_idxs: Vec<usize> = Vec::new();
+        let mut miss_keys: Vec<RecordKey> = Vec::new();
+        for key in keys {
+            let s0 = self.revisions.stamp(key);
+            match self
+                .dirty
+                .get(key)
+                .map(|entry| entry.value().as_ref().clone())
+            {
+                Some(slot) => existed.push(matches!(slot, Slot::Live(_))),
+                None => match self.validated_cache_get(key, s0).await {
+                    Some(slot) => existed.push(matches!(slot, Slot::Live(_))),
+                    None => {
+                        miss_idxs.push(existed.len());
+                        miss_keys.push(key.clone());
+                        existed.push(false); // placeholder, filled below
+                    }
+                },
+            }
+        }
+        if miss_keys.is_empty() {
+            return Ok(existed);
+        }
+        let answers = inner.get_many(miss_keys).await?;
+        for (batch_idx, answer) in answers.into_iter().enumerate() {
+            existed[miss_idxs[batch_idx]] = answer.is_some();
+        }
+        Ok(existed)
+    }
+
     /// Authoritative dirty lookup — returns the slot if `key` is dirty.
     /// (RV-STORAGE-98f6650d: the read path always probes `dirty` directly;
     /// `dirty_count` is never correctness evidence.)

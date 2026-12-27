@@ -4,9 +4,80 @@ use crate::storage_membuffer::{MemBufferConfig, MemBufferStore};
 use crate::types::{KvOp, RecordKey, RecordStream, Repo, Store};
 use async_trait::async_trait;
 use bytes::Bytes;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
+
+/// #2726 — inner store that counts `get` vs `get_many` calls and can
+/// inject a (non-`NotFound`) storage error for one armed key, once.
+struct CountingInner {
+    inner: Arc<dyn Store>,
+    gets: AtomicUsize,
+    get_manys: AtomicUsize,
+    fail_get_on: Mutex<Option<RecordKey>>,
+}
+#[async_trait]
+impl Store for CountingInner {
+    async fn insert(&self, v: Bytes) -> DbResult<RecordKey> {
+        self.inner.insert(v).await
+    }
+    async fn set(&self, k: RecordKey, v: Bytes) -> DbResult<bool> {
+        self.inner.set(k, v).await
+    }
+    async fn get(&self, k: RecordKey) -> DbResult<Bytes> {
+        self.gets.fetch_add(1, Ordering::AcqRel);
+        if self.armed(&k) {
+            self.disarm();
+            return Err(DbError::Storage("injected get failure".into()));
+        }
+        self.inner.get(k).await
+    }
+    async fn remove(&self, k: RecordKey) -> DbResult<bool> {
+        self.inner.remove(k).await
+    }
+    async fn get_many(&self, keys: Vec<RecordKey>) -> DbResult<Vec<Option<Bytes>>> {
+        self.get_manys.fetch_add(1, Ordering::AcqRel);
+        if keys.iter().any(|k| self.armed(k)) {
+            self.disarm();
+            return Err(DbError::Storage("injected get failure".into()));
+        }
+        self.inner.get_many(keys).await
+    }
+    async fn set_many(&self, items: Vec<(RecordKey, Bytes)>) -> DbResult<Vec<bool>> {
+        self.inner.set_many(items).await
+    }
+    async fn remove_many(&self, v: Vec<RecordKey>) -> DbResult<Vec<bool>> {
+        self.inner.remove_many(v).await
+    }
+    async fn transact(&self, v: Vec<KvOp>) -> DbResult<()> {
+        self.inner.transact(v).await
+    }
+    fn iter_stream(&self, n: usize) -> RecordStream {
+        self.inner.iter_stream(n)
+    }
+    fn scan_prefix_stream(&self, p: Bytes, n: usize) -> RecordStream {
+        self.inner.scan_prefix_stream(p, n)
+    }
+    fn iter_range_stream(&self, a: Option<Bytes>, b: Option<Bytes>, n: usize) -> RecordStream {
+        self.inner.iter_range_stream(a, b, n)
+    }
+    fn iter_range_stream_reverse(
+        &self,
+        a: Option<Bytes>,
+        b: Option<Bytes>,
+        n: usize,
+    ) -> RecordStream {
+        self.inner.iter_range_stream_reverse(a, b, n)
+    }
+}
+impl CountingInner {
+    fn armed(&self, key: &RecordKey) -> bool {
+        self.fail_get_on.lock().unwrap().as_ref() == Some(key)
+    }
+    fn disarm(&self) {
+        *self.fail_get_on.lock().unwrap() = None;
+    }
+}
 
 fn config(max_entries: usize) -> MemBufferConfig {
     MemBufferConfig {
@@ -333,4 +404,134 @@ async fn rv_storage_995fd07d_exposes_flush_error_counter() {
         backing.get(RecordKey::from_slice(b"k")).await.unwrap(),
         Bytes::from_static(b"v")
     );
+}
+#[tokio::test]
+async fn rv_storage_2726_set_many_unique_misses_use_one_get_many() {
+    let r = InMemoryRepo::new();
+    let backing = r.store_get("2726-set").await.unwrap();
+    let a = RecordKey::from_slice(b"a");
+    let b = RecordKey::from_slice(b"b");
+    let c = RecordKey::from_slice(b"c");
+    for k in [&a, &b, &c] {
+        backing
+            .set(k.clone(), Bytes::from_static(b"old"))
+            .await
+            .unwrap();
+    }
+    let counting = Arc::new(CountingInner {
+        inner: backing,
+        gets: AtomicUsize::new(0),
+        get_manys: AtomicUsize::new(0),
+        fail_get_on: Mutex::new(None),
+    });
+    let s = MemBufferStore::new(counting.clone(), config(10));
+    s.disable_background_flusher_for_test();
+    let fresh = RecordKey::from_slice(b"fresh");
+    assert_eq!(
+        s.set_many(vec![
+            (a.clone(), Bytes::from_static(b"na")),
+            (b.clone(), Bytes::from_static(b"nb")),
+            (c.clone(), Bytes::from_static(b"nc")),
+            (fresh, Bytes::from_static(b"nf")),
+        ])
+        .await
+        .unwrap(),
+        vec![false, false, false, true]
+    );
+    assert_eq!(counting.gets.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_manys.load(Ordering::Acquire), 1);
+    assert_eq!(s.dirty_count_for_test(), 4);
+}
+#[tokio::test]
+async fn rv_storage_2726_remove_many_unique_misses_use_one_get_many() {
+    let r = InMemoryRepo::new();
+    let backing = r.store_get("2726-remove").await.unwrap();
+    let a = RecordKey::from_slice(b"a");
+    let b = RecordKey::from_slice(b"b");
+    for k in [&a, &b] {
+        backing
+            .set(k.clone(), Bytes::from_static(b"old"))
+            .await
+            .unwrap();
+    }
+    let counting = Arc::new(CountingInner {
+        inner: backing,
+        gets: AtomicUsize::new(0),
+        get_manys: AtomicUsize::new(0),
+        fail_get_on: Mutex::new(None),
+    });
+    let s = MemBufferStore::new(counting.clone(), config(10));
+    s.disable_background_flusher_for_test();
+    let absent = RecordKey::from_slice(b"absent");
+    assert_eq!(
+        s.remove_many(vec![a.clone(), b.clone(), absent])
+            .await
+            .unwrap(),
+        vec![true, true, false]
+    );
+    assert_eq!(counting.gets.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_manys.load(Ordering::Acquire), 1);
+    assert_eq!(s.dirty_count_for_test(), 3);
+}
+#[tokio::test]
+async fn rv_storage_2726_batch_existence_error_publishes_nothing() {
+    let r = InMemoryRepo::new();
+    let backing = r.store_get("2726-fail").await.unwrap();
+    let x = RecordKey::from_slice(b"x");
+    let gap = RecordKey::from_slice(b"gap");
+    backing
+        .set(x.clone(), Bytes::from_static(b"old"))
+        .await
+        .unwrap();
+    let counting = Arc::new(CountingInner {
+        inner: backing,
+        gets: AtomicUsize::new(0),
+        get_manys: AtomicUsize::new(0),
+        fail_get_on: Mutex::new(Some(gap.clone())),
+    });
+    let s = MemBufferStore::new(counting.clone(), config(10));
+    s.disable_background_flusher_for_test();
+    // The armed key fails the batched existence read; nothing may be
+    // published into `dirty` — not even the keys resolved before it (the
+    // old per-key loop left earlier items' entries behind).
+    assert!(s
+        .set_many(vec![
+            (x.clone(), Bytes::from_static(b"n1")),
+            (gap.clone(), Bytes::from_static(b"n2")),
+        ])
+        .await
+        .is_err());
+    assert_eq!(s.dirty_count_for_test(), 0);
+    *counting.fail_get_on.lock().unwrap() = Some(gap.clone());
+    assert!(s.remove_many(vec![x.clone(), gap.clone()]).await.is_err());
+    assert_eq!(s.dirty_count_for_test(), 0);
+}
+#[tokio::test]
+async fn rv_storage_2726_batch_flags_inner_dirty_and_duplicate_semantics() {
+    let r = InMemoryRepo::new();
+    let i = r.store_get("2726-flags").await.unwrap();
+    let x = RecordKey::from_slice(b"x");
+    i.set(x.clone(), Bytes::from_static(b"v")).await.unwrap();
+    let s = MemBufferStore::new(i, config(10));
+    s.disable_background_flusher_for_test();
+    let f = RecordKey::from_slice(b"f");
+    assert_eq!(
+        s.set_many(vec![
+            (x.clone(), Bytes::from_static(b"nx")),
+            (f.clone(), Bytes::from_static(b"nf")),
+            (f.clone(), Bytes::from_static(b"nf2")),
+        ])
+        .await
+        .unwrap(),
+        vec![false, true, false]
+    );
+    assert_eq!(s.dirty_count_for_test(), 2);
+    let g = RecordKey::from_slice(b"g");
+    assert_eq!(
+        s.remove_many(vec![x.clone(), f.clone(), g.clone()])
+            .await
+            .unwrap(),
+        vec![true, true, false]
+    );
+    assert_eq!(s.dirty_count_for_test(), 3);
 }

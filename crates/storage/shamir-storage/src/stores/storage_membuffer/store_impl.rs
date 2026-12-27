@@ -5,6 +5,7 @@ use crate::error::{DbError, DbResult};
 use crate::types::{merge_overlay_stream, RecordKey, RecordStream, Store};
 use async_trait::async_trait;
 use bytes::Bytes;
+use shamir_collections::TFxMap;
 use shamir_types::types::record_id::RecordId;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -413,10 +414,22 @@ impl Store for MemBufferStore {
         }
         // Batch outcome flags are derived atomically against wrapper mutations.
         let mut flags = Vec::with_capacity(items.len());
-        let _mutation = self.state.mutation_lock.lock().await;
+        // #2726: unique-key preparation needs no lock.
         let mut unique: Vec<RecordKey> = items.iter().map(|(k, _)| k.clone()).collect();
         unique.sort();
         unique.dedup();
+        let _mutation = self.state.mutation_lock.lock().await;
+        // #2726: resolve existence for ALL unique keys in one pass (dirty →
+        // validated cache → ONE batched `inner.get_many`) under `mutation_lock`
+        // and BEFORE this batch's stripe epochs. First occurrence of a key uses
+        // the pre-batch existence; later duplicates see dirty ⇒ exists.
+        let existed = self
+            .state
+            .existed_many(self.inner.as_ref(), &unique)
+            .await?;
+        let mut first_existed: TFxMap<RecordKey, bool> =
+            unique.iter().cloned().zip(existed).collect();
+        let repeat_existed = true;
         unique.sort_by(|a, b| {
             self.state
                 .revisions
@@ -425,7 +438,7 @@ impl Store for MemBufferStore {
         });
         let guards: Vec<StripeGuard<'_>> = unique.iter().map(|k| self.guard_for(k)).collect();
         for (k, v) in items {
-            let existed = self.state.existed_hint(self.inner.as_ref(), &k).await?;
+            let existed = first_existed.remove(&k).unwrap_or(repeat_existed);
             // Task #539 — increment inline, only on a genuinely-new key.
             // A duplicate key within the same batch correctly increments at
             // most once.
@@ -449,10 +462,22 @@ impl Store for MemBufferStore {
             return Ok(Vec::new());
         }
         let mut flags = Vec::with_capacity(keys.len());
-        let _mutation = self.state.mutation_lock.lock().await;
+        // #2726: unique-key preparation needs no lock.
         let mut unique: Vec<RecordKey> = keys.clone();
         unique.sort();
         unique.dedup();
+        let _mutation = self.state.mutation_lock.lock().await;
+        // #2726: one batched existence pass under `mutation_lock`, BEFORE
+        // this batch's stripe epochs — see `set_many` above.
+        let existed = self
+            .state
+            .existed_many(self.inner.as_ref(), &unique)
+            .await?;
+        let mut first_existed: TFxMap<RecordKey, bool> =
+            unique.iter().cloned().zip(existed).collect();
+        // Duplicates after the first occurrence: dirty holds `Tombstone`, so
+        // the old per-key hint read `false` — flag `false`.
+        let repeat_existed = false;
         unique.sort_by(|a, b| {
             self.state
                 .revisions
@@ -461,7 +486,7 @@ impl Store for MemBufferStore {
         });
         let guards: Vec<StripeGuard<'_>> = unique.iter().map(|k| self.guard_for(k)).collect();
         for k in keys {
-            let existed = self.state.existed_hint(self.inner.as_ref(), &k).await?;
+            let existed = first_existed.remove(&k).unwrap_or(repeat_existed);
             // Task #539 — increment inline, only on a genuinely-new key.
             if self
                 .state
