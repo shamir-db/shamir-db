@@ -303,7 +303,10 @@ describe('ShamirClient keepalive timing (fake timers, real channel)', () => {
   async function armed(): Promise<{ s: FakeClientSession; sends: number[] }> {
     const { s, sends } = await keepaliveSession();
     s.client.setKeepalive(null); // the constructor's default: no real timer leaks
-    vi.useFakeTimers();
+    // The schedule reads the monotonic clock: it has to be faked as well.
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'],
+    });
     // Real traffic first: the channel anchor was set with the real clock at
     // dial time; this send re-anchors it on the fake clock.
     await traffic(s);
