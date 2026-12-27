@@ -31,6 +31,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   and restore, and logical dump are unaffected (#2657).
 
 ### Changed
+- Rust and TypeScript clients now skip an optional unknown member nested
+  inside a typed success reply (schema and access receipts included).
+- A duplicated member id and a body over the depth cap are still refused, and
+  requests are unchanged.
+  Wire-format only; no API changed.
 - Breaking: the native Node.js package is now `@shamir/client-node` instead of `shamir-client`. Update imports; release tarballs remain private artifacts (#2658). The compatibility promise made in 0.1.0 covers `@shamir/client` only, not the experimental `@shamir/client-node`.
 
 ### Changed

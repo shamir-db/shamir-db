@@ -228,97 +228,120 @@ function writeMember(writer: WireWriter, id: number, value: unknown, budget: num
   }
 }
 
+/** The shared core of the two read modes. STRICT (`tolerant = false`, the
+ * adapter and every request/standalone site): the `FieldRuleWire`
+ * `deny_unknown_fields` rule of schema_ops.rs — an unknown member id is the
+ * `decode` class. TOLERANT (`readFieldRuleReply`, the REPLY context of the
+ * typed receipts 18/25, lane #2618): a SUCCESS REPLY may gain optional
+ * members within one query-version major — an unknown member id is SKIPPED
+ * (its whole value, containers included, drained with the remaining depth
+ * budget); a repeated id, known or unknown, is the `decode` refusal either
+ * way (the `readFieldMap` semantics of the typed-reply families). Both
+ * modes keep `path` and `type` required, and the nested
+ * `CompareDto`/`ForeignKeyDto` constraints ride the slice codec with the
+ * same mode as this frame (Rust now tolerates them in replies too,
+ * schema_ops.rs:391,435). */
+function readStruct(reader: StrictReader, budget: number, tolerant: boolean): unknown {
+  if (budget <= 0) throw decodeError('nested slice depth budget exceeded');
+  const count = readWireStructHeader(reader, 'FieldRuleDto');
+  const seen = new Set<number | bigint>();
+  const values = new Map<number, unknown>();
+  for (let i = 0; i < count; i += 1) {
+    const key = reader.readIdentifier('FieldRuleDto');
+    if (seen.has(key)) throw decodeError(`duplicate member index ${String(key)}`);
+    seen.add(key);
+    if (typeof key !== 'number' || !Number.isInteger(key) || key < 0 || key >= MEMBER_COUNT) {
+      if (!tolerant) throw decodeError(`unknown member index ${String(key)}`);
+      reader.skipValue(budget - 1, 'FieldRuleDto');
+      continue;
+    }
+    switch (key) {
+      case PATH: {
+        values.set(key, readIdPath(reader, 'FieldRuleDto.path'));
+        break;
+      }
+      case TYPE:
+        values.set(key, reader.readStr());
+        break;
+      case KEYSET_SAFE:
+      case AUTO_NOW:
+      case AUTO_NOW_ADD:
+        values.set(key, reader.readBool());
+        break;
+      case REQUIRED:
+      case NULLABLE:
+      case UNSIGNED:
+      case UNIQUE:
+        values.set(key, readOption(reader, () => reader.readBool()));
+        break;
+      case MIN:
+      case MAX:
+        values.set(key, readOption(reader, () => sliceCodec().read(reader, 'NumDto', budget)));
+        break;
+      case LEN:
+      case MAX_LEN:
+      case MIN_LEN:
+        values.set(key, readOption(reader, () => normalizeInt(reader.readU64())));
+        break;
+      case ONE_OF: {
+        values.set(key, readOption(reader, () => {
+          const n = reader.readArrayHeader();
+          const items: unknown[] = [];
+          for (let j = 0; j < n; j += 1) items.push(QUERY_VALUE_ADAPTER.read(reader, budget));
+          return items;
+        }));
+        break;
+      }
+      case DEFAULT:
+        values.set(key, readOption(reader, () => FILTER_VALUE_ADAPTER.read(reader, budget)));
+        break;
+      case ARRAY_OF:
+      case SCALAR:
+      case FORMAT:
+        values.set(key, readOption(reader, () => reader.readStr()));
+        break;
+      case COMPARE:
+        values.set(key, readOption(reader, () => sliceCodec().read(reader, 'CompareDto', budget, tolerant)));
+        break;
+      case FOREIGN_KEY:
+        values.set(key, readOption(reader, () => sliceCodec().read(reader, 'ForeignKeyDto', budget, tolerant)));
+        break;
+      default:
+        throw decodeError(`unknown member index ${key}`);
+    }
+  }
+  // REQUIRED members: Rust `FieldRuleWire` declares `path` and `type` as
+  // required (schema_ops.rs lines 71-73) — a map missing either id is the
+  // serde `missing_field` error, the `decode` class (never a synthesized
+  // default).
+  if (!seen.has(PATH)) throw decodeError('missing required member index 0 (path)');
+  if (!seen.has(TYPE)) throw decodeError('missing required member index 1 (type)');
+  // Absent members decode to their Rust defaults: `None` → `null`,
+  // `false` → `false` (field_rule_tests.rs
+  // `field_rule_numeric_full_round_trip_and_absence`, lines 388-436).
+  const out: Record<string, unknown> = {};
+  for (let id = 0; id < MEMBER_COUNT; id += 1) {
+    if (seen.has(id)) {
+      out[MEMBER_WIRES[id]!] = values.get(id);
+      continue;
+    }
+    out[MEMBER_WIRES[id]!] = OPTION_IDS.has(id) ? null : FLAG_IDS.has(id) ? false : '';
+  }
+  return out;
+}
+
+/** The REPLY-context read of the typed receipts 18/25 (`fieldRuleVec`):
+ * unknown member ids are skipped, duplicates refused, depth respected. The
+ * standalone adapter `read` above stays strict. */
+export function readFieldRuleReply(reader: StrictReader, budget: number): unknown {
+  return readStruct(reader, budget, true);
+}
+
 export const FIELD_RULE_DTO_ADAPTER: WireDictAdapter = {
   typeName: 'FieldRuleDto',
 
   read(reader: StrictReader, budget: number): unknown {
-    if (budget <= 0) throw decodeError('nested slice depth budget exceeded');
-    const count = readWireStructHeader(reader, 'FieldRuleDto');
-    const seen = new Set<number>();
-    const values = new Map<number, unknown>();
-    for (let i = 0; i < count; i += 1) {
-      const key = reader.readIdentifier('FieldRuleDto');
-      if (typeof key !== 'number' || !Number.isInteger(key) || key < 0 || key >= MEMBER_COUNT) {
-        // The wire branch decodes through `FieldRuleWire`, which is
-        // `deny_unknown_fields` (schema_ops.rs): an unknown member id is
-        // the `decode` class.
-        throw decodeError(`unknown member index ${String(key)}`);
-      }
-      if (seen.has(key)) throw decodeError(`duplicate member index ${key}`);
-      seen.add(key);
-      switch (key) {
-        case PATH: {
-          values.set(key, readIdPath(reader, 'FieldRuleDto.path'));
-          break;
-        }
-        case TYPE:
-          values.set(key, reader.readStr());
-          break;
-        case KEYSET_SAFE:
-        case AUTO_NOW:
-        case AUTO_NOW_ADD:
-          values.set(key, reader.readBool());
-          break;
-        case REQUIRED:
-        case NULLABLE:
-        case UNSIGNED:
-        case UNIQUE:
-          values.set(key, readOption(reader, () => reader.readBool()));
-          break;
-        case MIN:
-        case MAX:
-          values.set(key, readOption(reader, () => sliceCodec().read(reader, 'NumDto', budget)));
-          break;
-        case LEN:
-        case MAX_LEN:
-        case MIN_LEN:
-          values.set(key, readOption(reader, () => normalizeInt(reader.readU64())));
-          break;
-        case ONE_OF: {
-          values.set(key, readOption(reader, () => {
-            const n = reader.readArrayHeader();
-            const items: unknown[] = [];
-            for (let j = 0; j < n; j += 1) items.push(QUERY_VALUE_ADAPTER.read(reader, budget));
-            return items;
-          }));
-          break;
-        }
-        case DEFAULT:
-          values.set(key, readOption(reader, () => FILTER_VALUE_ADAPTER.read(reader, budget)));
-          break;
-        case ARRAY_OF:
-        case SCALAR:
-        case FORMAT:
-          values.set(key, readOption(reader, () => reader.readStr()));
-          break;
-        case COMPARE:
-          values.set(key, readOption(reader, () => sliceCodec().read(reader, 'CompareDto', budget)));
-          break;
-        case FOREIGN_KEY:
-          values.set(key, readOption(reader, () => sliceCodec().read(reader, 'ForeignKeyDto', budget)));
-          break;
-        default:
-          throw decodeError(`unknown member index ${key}`);
-      }
-    }
-    // REQUIRED members: Rust `FieldRuleWire` declares `path` and `type` as
-    // required (schema_ops.rs lines 71-73) — a map missing either id is the
-    // serde `missing_field` error, the `decode` class (never a synthesized
-    // default).
-    if (!seen.has(PATH)) throw decodeError('missing required member index 0 (path)');
-    if (!seen.has(TYPE)) throw decodeError('missing required member index 1 (type)');
-    // Absent members decode to their Rust defaults: `None` → `null`,
-    // `false` → `false` (field_rule_tests.rs
-    // `field_rule_numeric_full_round_trip_and_absence`, lines 388-436).
-    const out: Record<string, unknown> = {};
-    for (let id = 0; id < MEMBER_COUNT; id += 1) {
-      if (seen.has(id)) {
-        out[MEMBER_WIRES[id]!] = values.get(id);
-        continue;
-      }
-      out[MEMBER_WIRES[id]!] = OPTION_IDS.has(id) ? null : FLAG_IDS.has(id) ? false : '';
-    }
-    return out;
+    return readStruct(reader, budget, false);
   },
 
   write(writer: WireWriter, value: unknown, budget: number): void {

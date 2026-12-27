@@ -177,5 +177,112 @@ class ReplyOptionalityTests(unittest.TestCase):
         self.assertEqual(check.reply_optionality_findings(base, required, None, 5), [])
 
 
+class NestedReplyClosureTests(unittest.TestCase):
+    """#2618: the optionality closure must reach the nested strict types a
+    success reply carries, not only the top receipt members."""
+
+    def test_generic_wrappers_are_followed(self):
+        types = {
+            "TypedReplyDto": {"fields": [{"name": "a", "type": "Vec<Inner>"}]},
+            "Inner": {"fields": [{"name": "x", "type": "Option<Leaf>"}]},
+            "Leaf": {"fields": []},
+        }
+        closure = check.reply_type_closure(types)
+        self.assertIn("Inner", closure)
+        self.assertIn("Leaf", closure)
+
+    def test_wrapper_names_are_not_mistaken_for_types(self):
+        types = {
+            "TypedReplyDto": {"fields": [{"name": "a", "type": "Option<Retention>"}]},
+            "Retention": {"fields": []},
+            "RetentionOverflow": {"fields": []},
+        }
+        closure = check.reply_type_closure(types)
+        self.assertIn("Retention", closure)
+        self.assertNotIn("RetentionOverflow", closure)
+        self.assertNotIn("Option", closure)
+
+    def test_new_required_member_on_nested_type_is_refused(self):
+        base = {
+            "numbering": 1,
+            "types": {
+                "TypedReplyDto": {"fields": [{"name": "a", "type": "Retention"}]},
+                "Retention": {
+                    "fields": [{"name": "max_age", "type": "Option<u64>"}]
+                },
+            },
+        }
+        head = json.loads(json.dumps(base))
+        head["types"]["Retention"]["fields"].append({"name": "min_count"})
+        found = check.compare(base, head, 5, 5)
+        self.assertEqual(len(found), 1)
+        self.assertIn("Retention: new reply member 1 (min_count) is required", found[0])
+
+    def test_new_optional_member_on_nested_type_passes(self):
+        base = {
+            "numbering": 1,
+            "types": {
+                "TypedReplyDto": {"fields": [{"name": "a", "type": "Retention"}]},
+                "Retention": {"fields": [{"name": "max_age"}]},
+            },
+        }
+        head = json.loads(json.dumps(base))
+        head["types"]["Retention"]["fields"].append(
+            {"name": "min_count", "serde": [{"name": "default"}]}
+        )
+        self.assertEqual(check.compare(base, head, 5, 5), [])
+
+    def test_new_major_leaves_nested_types_free(self):
+        base = {
+            "numbering": 1,
+            "types": {
+                "TypedReplyDto": {"fields": [{"name": "a", "type": "Retention"}]},
+                "Retention": {"fields": [{"name": "max_age"}]},
+            },
+        }
+        head = json.loads(json.dumps(base))
+        head["types"]["Retention"]["fields"].append({"name": "min_count"})
+        self.assertEqual(check.compare(base, head, 5, 6), [])
+
+    def test_request_only_scope_stays_outside_the_closure(self):
+        types = {
+            "TypedReplyDto": {"fields": [{"name": "a", "type": "Vec<Inner>"}]},
+            "Inner": {"fields": []},
+            "SetRetentionOp": {"fields": [{"name": "r", "type": "Retention"}]},
+            "Retention": {"fields": []},
+        }
+        closure = check.reply_type_closure(types)
+        self.assertNotIn("SetRetentionOp", closure)
+
+    def test_committed_closure_reaches_nested_success_reply_types(self):
+        head = json.loads((ROOT / check.DICTIONARY).read_text(encoding="utf-8"))
+        seeds = check.nested_reply_types(ROOT, head["types"])
+        closure = check.reply_type_closure(head["types"], seeds)
+        for name in (
+            "BufferConfigDto",
+            "FieldRuleDto",
+            "Retention",
+            "ConstraintsDto",
+            "SchemaIndexEntry",
+            "ValidatorBindingDto",
+        ):
+            self.assertIn(name, closure, "%s is not covered" % name)
+
+    def test_committed_harvest_finds_the_receipt_payloads(self):
+        head = json.loads((ROOT / check.DICTIONARY).read_text(encoding="utf-8"))
+        seeds = check.nested_reply_types(ROOT, head["types"])
+        for name in (
+            "BufferConfigDto",
+            "FieldRuleDto",
+            "Retention",
+            "SchemaIndexEntry",
+            "ValidatorBindingDto",
+        ):
+            self.assertIn(name, seeds, "%s is not harvested" % name)
+
+    def test_missing_receipt_sources_harvest_nothing(self):
+        self.assertEqual(check.nested_reply_types(ROOT / "no-such-dir", {}), [])
+
+
 if __name__ == "__main__":
     unittest.main()

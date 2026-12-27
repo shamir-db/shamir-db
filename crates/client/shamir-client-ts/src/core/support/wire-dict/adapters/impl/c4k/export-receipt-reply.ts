@@ -359,17 +359,17 @@ const ACCESS_TREE_FIELDS: readonly ReplyField[] = [
 ];
 
 const ACCESS_CHMOD_FIELDS: readonly ReplyField[] = [
-  { index: 0, wire: 'resource', kind: { slice: 'ResourceRef' }, req: true },
+  { index: 0, wire: 'resource', kind: { sliceReply: 'ResourceRef' }, req: true },
   { index: 1, wire: 'mode', kind: 'u16', req: true },
 ];
 
 const ACCESS_CHOWN_FIELDS: readonly ReplyField[] = [
-  { index: 0, wire: 'resource', kind: { slice: 'ResourceRef' }, req: true },
+  { index: 0, wire: 'resource', kind: { sliceReply: 'ResourceRef' }, req: true },
   { index: 1, wire: 'owner', kind: 'u64Big', req: true },
 ];
 
 const ACCESS_CHGRP_FIELDS: readonly ReplyField[] = [
-  { index: 0, wire: 'resource', kind: { slice: 'ResourceRef' }, req: true },
+  { index: 0, wire: 'resource', kind: { sliceReply: 'ResourceRef' }, req: true },
   { index: 1, wire: 'group', kind: 'doubleU64', req: false },
 ];
 
@@ -553,8 +553,9 @@ export const BUFFER_CONFIG_FIELDS: readonly ReplyField[] = [
   { index: 0, wire: 'max_bytes', kind: 'u64Big', req: true },
   { index: 1, wire: 'max_entries', kind: 'u64Big', req: true },
   { index: 2, wire: 'ttl_ms', kind: 'optU64Big', req: false },
-  // Member ids 3/4 are RETIRED (the removed inert `flush_*` knobs):
-  // `readFieldMap` refuses a frame carrying them (`deny_unknown_fields`).
+  // Member ids 3/4 are RETIRED (the removed inert `flush_*` knobs): under
+  // the lane #2618 reply contract `readFieldMap` SKIPS such an unknown id
+  // (value drained with the depth budget) and refuses a repeated one.
 ];
 
 const BUFFER_CONFIG_RECEIPT_FIELDS: readonly ReplyField[] = [

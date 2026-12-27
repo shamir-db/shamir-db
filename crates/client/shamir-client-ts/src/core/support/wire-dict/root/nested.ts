@@ -32,7 +32,7 @@
  *   plain string, shamir-types/src/entries/secret.rs);
  * - a plain struct is the keyed member map of its table (recursed through
  *   `readStructPayload`/`writeStructPayload`), rejecting unknown members for
- *   a `deny_unknown_fields` type.
+ *   a `deny_unknown_fields` type (skipped in the REPLY context, lane #2618).
  *
  * The recursion depth bound is computed ONCE from the generated table graph
  * (`sliceDepthBudget()`), never from input; exceeding it is a `decode` error.
@@ -179,7 +179,7 @@ type CachedExtVariant =
   | {
       readonly id: number;
       readonly unit: false;
-      readonly readPayload: (payloadReader: StrictReader, depth: number) => Record<string, unknown>;
+      readonly readPayload: (payloadReader: StrictReader, depth: number, tolerant: boolean) => Record<string, unknown>;
     };
 
 /** The per-type immutable decode structures, built once and reused. */
@@ -725,8 +725,8 @@ function extEnumDecodeTable(type: string, extTable: ExtEnumTable): CachedExtTabl
       return {
         id: variant.index,
         unit: false as const,
-        readPayload: (payloadReader: StrictReader, depth: number) => {
-          const value = readFieldValue(payloadReader, field, SLICE_CODEC, depth);
+        readPayload: (payloadReader: StrictReader, depth: number, tolerant: boolean) => {
+          const value = readFieldValue(payloadReader, field, SLICE_CODEC, depth, tolerant);
           return { [field.wire]: value } as Record<string, unknown>;
         },
       };
@@ -735,8 +735,8 @@ function extEnumDecodeTable(type: string, extTable: ExtEnumTable): CachedExtTabl
     return {
       id: variant.index,
       unit: false as const,
-      readPayload: (payloadReader: StrictReader, depth: number) => {
-        return readStructPayload(payloadReader, fields, SLICE_CODEC, depth, extTable.deny, type, structMemberOverrides(type));
+      readPayload: (payloadReader: StrictReader, depth: number, tolerant: boolean) => {
+        return readStructPayload(payloadReader, fields, SLICE_CODEC, depth, extTable.deny, type, structMemberOverrides(type), tolerant && extTable.deny);
       },
     };
   });
@@ -749,8 +749,9 @@ function extEnumDecodeTable(type: string, extTable: ExtEnumTable): CachedExtTabl
   return built;
 }
 
-/** Read one slice-typed value with the remaining `depth` budget. */
-export function readSliceValue(reader: StrictReader, type: string, depth: number): unknown {
+/** Read one slice-typed value with the remaining `depth` budget; lane
+ * #2618 `tolerant` (REPLY) SKIPS a deny frame's unknown member id. */
+export function readSliceValue(reader: StrictReader, type: string, depth: number, tolerant = false): unknown {
   if (depth <= 0) {
     throw depthError(type);
   }
@@ -801,7 +802,7 @@ export function readSliceValue(reader: StrictReader, type: string, depth: number
         : {
             id: variant.id,
             unit: false as const,
-            readPayload: (payloadReader: StrictReader) => variant.readPayload(payloadReader, depth - 1),
+            readPayload: (payloadReader: StrictReader) => variant.readPayload(payloadReader, depth - 1, tolerant),
           },
     );
     const decoded = readExternalEnum(
@@ -836,7 +837,7 @@ export function readSliceValue(reader: StrictReader, type: string, depth: number
     // `positional-struct` class, and a child member's `invalid-shape` is
     // preserved.
     const fields = STRUCT_FIELD_OVERLAYS[type] ?? table.fields;
-    const value = readStructPayload(reader, fields, SLICE_CODEC, depth - 1, table.deny, type, structMemberOverrides(type));
+    const value = readStructPayload(reader, fields, SLICE_CODEC, depth - 1, table.deny, type, structMemberOverrides(type), tolerant && table.deny);
     // Rust parity: `InsertOp::deserialize` runs `validate_insert_record` on
     // every record BIN (`types.rs` line 295), so a non-literal, non-template
     // record is the serde `custom` error — the `decode` class.
@@ -984,7 +985,7 @@ export function writeSliceValue(writer: WireWriter, type: string, value: unknown
 export const SLICE_CODEC: SliceCodec = {
   owns: (type: string) =>
     isSliceEnum(type) || isSliceSparseEnum(type) || isSliceExtEnum(type) || isSliceNewtype(type) || isSliceStruct(type) || isSliceAdapter(type),
-  read: readSliceValue,
+  read: (reader: StrictReader, type: string, depth: number, tolerant = false) => readSliceValue(reader, type, depth, tolerant),
   write: writeSliceValue,
 };
 // Publish the codec to the adapters' deferred holder (see

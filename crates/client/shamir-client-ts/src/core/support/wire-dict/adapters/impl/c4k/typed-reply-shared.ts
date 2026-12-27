@@ -30,7 +30,7 @@ import { sliceCodec } from '../../slice-codec.js';
 // typed-reply-shared), so a registry import here is a load-time cycle that
 // leaves QUERY_RECORD_ADAPTER undefined; the FieldRuleDto chain reaches no
 // registry import.
-import { FIELD_RULE_DTO_ADAPTER } from './field-rule-dto.js';
+import { FIELD_RULE_DTO_ADAPTER, readFieldRuleReply } from './field-rule-dto.js';
 import { readWireFault, writeWireFault, type GrantWireFault } from './subscription/grant.js';
 
 /** The wire index → member spec of one typed reply payload struct. */
@@ -90,7 +90,8 @@ export type ReplyKind =
   | { readonly doubleStruct: readonly ReplyField[] } // Option<Option<struct>>
   | { readonly doubleVecStruct: readonly ReplyField[] } // Option<Option<Vec<struct>>>
   | { readonly custom: ReplyCustomCodec } // a tagged/payload sub-record codec
-  | { readonly slice: string }; // a nested slice type (ResourceRef) via the published codec
+  | { readonly slice: string } // a nested slice type via the published codec (strict)
+  | { readonly sliceReply: string } // lane #2618: the same, in the REPLY context — a `deny_unknown_fields` frame SKIPS unknown member ids
 
 /** Custom member codec for the tagged service-receipt sub-records. */
 export interface ReplyCustomCodec {
@@ -380,9 +381,11 @@ export function readMember(reader: StrictReader, field: ReplyField, depth: numbe
       );
     case 'fieldRuleVec': {
       const count = reader.readArrayHeader();
-      const adapter = FIELD_RULE_DTO_ADAPTER;
       const items: unknown[] = [];
-      for (let i = 0; i < count; i += 1) items.push(adapter.read(reader, depth - 1));
+      // Lane #2618: the typed receipts are the REPLY context — the
+      // FieldRuleDto records skip unknown member ids (duplicates refused,
+      // depth respected); the standalone adapter read stays strict.
+      for (let i = 0; i < count; i += 1) items.push(readFieldRuleReply(reader, depth - 1));
       return items;
     }
     case 'optStr':
@@ -462,6 +465,7 @@ export function readMember(reader: StrictReader, field: ReplyField, depth: numbe
         return field.kind.custom.read(reader, field.wire, depth);
       }
       if ('slice' in field.kind) return sliceCodec().read(reader, field.kind.slice, depth);
+      if ('sliceReply' in field.kind) return sliceCodec().read(reader, field.kind.sliceReply, depth, true);
       if ('struct' in field.kind) return readFieldMap(reader, field.kind.struct, field.wire, depth);
       const count = reader.readArrayHeader();
       const items: unknown[] = [];
@@ -740,6 +744,7 @@ export function writeMember(writer: WireWriter, field: ReplyField, raw: unknown,
         return;
       }
       if ('slice' in field.kind) { sliceCodec().write(writer, field.kind.slice, raw, depth); return; }
+      if ('sliceReply' in field.kind) { sliceCodec().write(writer, field.kind.sliceReply, raw, depth); return; }
       if ('struct' in field.kind) return writeFieldMap(writer, field.kind.struct, raw, depth);
       if (!Array.isArray(raw)) throw new TypeError(`QueryRecord member "${field.wire}" requires an array`);
       writer.writeArrayHeader(raw.length);

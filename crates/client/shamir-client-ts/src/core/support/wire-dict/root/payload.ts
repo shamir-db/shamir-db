@@ -29,7 +29,11 @@ import {
  */
 export interface SliceCodec {
   readonly owns: (type: string) => boolean;
-  readonly read: (reader: StrictReader, type: string, depth: number) => unknown;
+  /** Lane #2618: `tolerant` selects the REPLY-context read — a
+   * `deny_unknown_fields` struct/variant payload SKIPS an unknown member id
+   * (drained with the depth budget) instead of refusing it. Requests and
+   * the standalone sites keep the strict default. */
+  readonly read: (reader: StrictReader, type: string, depth: number, tolerant?: boolean) => unknown;
   readonly write: (writer: WireWriter, type: string, value: unknown, depth: number) => void;
 }
 
@@ -86,17 +90,17 @@ function ridesLiteralDvals(field: RootStructField): boolean {
  * The unwrapped base value of one member: a nested slice type (through the
  * slice codec, `Vec` as an array of slice values) or a terminal.
  */
-function readBaseValue(reader: StrictReader, field: RootStructField, codec: SliceCodec | undefined, depth: number): unknown {
+function readBaseValue(reader: StrictReader, field: RootStructField, codec: SliceCodec | undefined, depth: number, tolerant = false): unknown {
   if (codec !== undefined && codec.owns(field.type)) {
     if (field.vec === true) {
       const count = reader.readArrayHeader();
       const items: unknown[] = [];
       for (let i = 0; i < count; i += 1) {
-        items.push(codec.read(reader, field.type, depth));
+        items.push(codec.read(reader, field.type, depth, tolerant));
       }
       return items;
     }
-    return codec.read(reader, field.type, depth);
+    return codec.read(reader, field.type, depth, tolerant);
   }
   if (field.vec === true) {
     const count = reader.readArrayHeader();
@@ -177,7 +181,7 @@ const PINNED_VALUE_VALIDATORS: Readonly<Record<string, { readonly check: (value:
  * Exported for the NEWTYPE-variant payload engine of `./nested.ts` (round
  * C4c-1): a newtype variant's `{id: payload}` payload is exactly one such
  * field value. */
-export function readFieldValue(reader: StrictReader, field: RootStructField, codec: SliceCodec | undefined, depth: number): unknown {
+export function readFieldValue(reader: StrictReader, field: RootStructField, codec: SliceCodec | undefined, depth: number, tolerant = false): unknown {
   if (field.option && reader.peekByte() === NIL) {
     // Round C4j2 (task #2140): the `deserialize_aggregate_input` member
     // (`SelectItem.aggregate.input` / `SelectItem.aggregate_fn.input`,
@@ -211,7 +215,7 @@ export function readFieldValue(reader: StrictReader, field: RootStructField, cod
     }
     return readDVal(reader, field.wire);
   }
-  const value = readBaseValue(reader, field, codec, depth);
+  const value = readBaseValue(reader, field, codec, depth, tolerant);
   // The shared reader narrows every safe-range terminal integer exactly like
   // `readTerminalValue` (`normalizeInt`, `root/common.ts`); larger values stay `bigint`.
   if ((field.type === 'u64' || field.type === 'i64') && typeof value === 'bigint') return normalizeInt(value);
@@ -251,6 +255,10 @@ export function readStructPayload(
   /** Per-member read overrides keyed by wire name; routes numeric-grammar
    * overrides (see `./nested.ts`). */
   memberOverrides?: Readonly<Record<string, StructMemberReadOverride>>,
+  /** Lane #2618: the REPLY context of a `deny_unknown_fields` struct — an
+   * unknown member id is SKIPPED (drained with `depth - 1`, containers
+   * included) instead of refused; a repeated id stays the `decode` class. */
+  tolerateUnknown = false,
 ): Record<string, unknown> {
   let count: number;
   try {
@@ -280,14 +288,14 @@ export function readStructPayload(
     // unsigned member no field owns (its value is still fully parsed).
     const field = typeof key === 'number' ? fields.find((candidate) => candidate.index === key) : undefined;
     if (typeof key !== 'number' || field === undefined) {
-      if (denyUnknownFields) {
+      if (denyUnknownFields && !tolerateUnknown) {
         throw new WireStrictError('decode', `struct denies the unknown member index ${String(key)}`);
       }
-      reader.skipValue(MAX_SKIP_DEPTH, what);
+      reader.skipValue(denyUnknownFields ? depth - 1 : MAX_SKIP_DEPTH, what);
       continue;
     }
     const override = memberOverrides?.[field.wire];
-    const value = override !== undefined ? override(reader, field) : readFieldValue(reader, field, codec, depth);
+    const value = override !== undefined ? override(reader, field) : readFieldValue(reader, field, codec, depth, tolerateUnknown);
     values.set(key, value);
   }
   const out: Record<string, unknown> = {};

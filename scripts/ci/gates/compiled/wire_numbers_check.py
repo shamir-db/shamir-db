@@ -14,8 +14,12 @@ reused registered number.
 While the protocol major (``CURRENT_QUERY_LANG_VERSION`` in db_message.rs) is
 unchanged, every type reachable from ``TypedReplyDto`` that already existed at
 the base may only gain OPTIONAL numbered members (serde ``default``) — in its
-own fields and in every variant's fields. A new major, or an unknown base,
-may change anything.
+own fields and in every variant's fields.  Reachability includes generic
+wrappers (``Option<Retention>``) and, because the hand-written numeric
+receipts record their members in the register only in prose, the nested
+payload types harvested from the receipt sources under
+``RECEIPTS_DIR`` (``FieldRuleDto``, ``Retention``, ``BufferConfigDto``, ...).
+A new major, or an unknown base, may change anything.
 
 Exit codes: 0 pass, 1 findings, 2 usage or unreadable input.
 """
@@ -32,7 +36,13 @@ from typing import Optional
 
 DICTIONARY = "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json"
 RUST_MAJOR_FILE = "crates/query/shamir-query-types/src/wire/db_message.rs"
+# The hand-written numeric receipts record their members in the register only
+# in prose; their nested payload types are harvested from these sources.
+RECEIPTS_DIR = "crates/query/shamir-query-types/src/read/receipts"
 MAJOR_RE = re.compile(r"CURRENT_QUERY_LANG_VERSION\s*:\s*u32\s*=\s*(\d+)")
+TYPE_RE = re.compile(r"\b[A-Z][A-Za-z0-9_]*\b")
+STRUCT_FIELD_RE = re.compile(r"pub\s+\w+\s*:\s*([^\n,]+)")
+TUPLE_VARIANT_RE = re.compile(r"^\s*[A-Z][A-Za-z0-9_]*\(([^)]*)\)", re.M)
 
 
 def scopes(dictionary):
@@ -83,11 +93,43 @@ def query_major(text: str) -> Optional[int]:
     return int(found.group(1)) if found else None
 
 
-def reply_type_closure(types: dict) -> set:
+def type_refs(type_text):
+    """Every identifier in a field's ``type`` string that could name a
+    dictionary type (``Vec<FieldRuleDto>`` yields ``Vec`` and
+    ``FieldRuleDto``); the caller keeps the ones that are keys."""
+    if not type_text:
+        return []
+    return TYPE_RE.findall(type_text)
+
+
+def nested_reply_types(root, types):
+    """Dictionary type names nested in the hand-written numeric receipts.
+
+    The numeric receipts (``SchemaGetReceipt``, ``BufferConfigReceipt`` and
+    their siblings) carry strict payload types such as ``FieldRuleDto`` or
+    ``Retention`` inside success replies, but the register lists their
+    members only in prose.  This harvests every struct field and tuple
+    variant payload in the receipt sources; names that are dictionary keys
+    join the reply closure (a rare false positive only widens the check).
+    Missing sources yield nothing; the tests pin the real harvest.
+    """
+    found = set()
+    for path in (root / RECEIPTS_DIR).rglob("*.rs"):
+        text = path.read_text(encoding="utf-8")
+        fragments = STRUCT_FIELD_RE.findall(text)
+        fragments.extend(TUPLE_VARIANT_RE.findall(text))
+        for fragment in fragments:
+            found.update(n for n in TYPE_RE.findall(fragment) if n in types)
+    return sorted(found)
+
+
+def reply_type_closure(types, seeds=()):
     """Types reachable from ``TypedReplyDto`` through fields and variant
-    fields (only names that are dictionary keys; cycles are guarded)."""
+    fields, including generic wrappers (``Option<Retention>``) and the
+    nested types harvested from the receipt sources (cycles guarded)."""
     out = set()
     pending = ["TypedReplyDto"]
+    pending.extend(seeds)
     while pending:
         name = pending.pop()
         if name in out:
@@ -100,13 +142,13 @@ def reply_type_closure(types: dict) -> set:
         for variant in entry.get("variants", []):
             fields.extend(variant.get("fields", []))
         for field in fields:
-            ref = field.get("type")
-            if ref and ref not in out:
-                pending.append(ref)
+            for ref in type_refs(field.get("type")):
+                if ref not in out:
+                    pending.append(ref)
     return out
 
 
-def reply_optionality_findings(base, head, base_major, head_major):
+def reply_optionality_findings(base, head, base_major, head_major, seeds=()):
     """#2618: inside one query-version major a SUCCESS reply only gains
     OPTIONAL members. The dictionary marks optionality with `default` in the
     field's serde array; every type reachable from `TypedReplyDto` that
@@ -119,7 +161,7 @@ def reply_optionality_findings(base, head, base_major, head_major):
         return findings
     base_types = base.get("types", {})
     head_types = head.get("types", {})
-    for scope in sorted(reply_type_closure(head_types)):
+    for scope in sorted(reply_type_closure(head_types, seeds)):
         entry = head_types.get(scope)
         old = base_types.get(scope)
         if entry is None or old is None:
@@ -206,12 +248,12 @@ def removed_scope_findings(scope, entries, reserved, row):
     return findings
 
 
-def compare(base, head, base_major=None, head_major=None):
+def compare(base, head, base_major=None, head_major=None, seeds=()):
     findings = self_findings(head) + removal_findings(head)
     if "numbering" not in base:
         return findings
     findings.extend(
-        reply_optionality_findings(base, head, base_major, head_major)
+        reply_optionality_findings(base, head, base_major, head_major, seeds)
     )
     now = {scope: (numbers(e), set(r)) for scope, e, r in scopes(head)}
     registered = head.get("removed", {})
@@ -303,8 +345,9 @@ def main(argv=None):
         old = git_text(root, args.base, DICTIONARY)
         rust = git_text(root, args.base, RUST_MAJOR_FILE)
         base_major = query_major(rust) if rust is not None else None
+        seeds = nested_reply_types(root, head.get("types", {}))
         findings = compare(
-            json.loads(old) if old else {}, head, base_major, head_major
+            json.loads(old) if old else {}, head, base_major, head_major, seeds
         )
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         print("wire_numbers_check.py: %s" % exc, file=sys.stderr)

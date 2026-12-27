@@ -313,3 +313,122 @@ fn changes_since_response_named_form_skips_unknown_member_with_nested_value() {
         "a duplicated unknown key must be refused"
     );
 }
+
+// ── #2618 nested extension vectors ──────────────────────────────────────
+//
+// The shared rows named 'typed-reply-*-nested-unknown-member' carry an
+// unknown member INSIDE a nested value type of a success reply
+// (BufferConfigDto, Retention, FieldRuleDto, CompareDto, ForeignKeyDto,
+// SchemaMigrationMetadata, SchemaMigrationPredecessor, SchemaMigrationTarget,
+// ResourceRef): the tolerant reply decode skips it with everything nested
+// inside it and re-encodes the canonical form; the
+// '-nested-duplicate-member' twins repeat the unknown id with a nested map
+// and a nested array value under a header bumped by TWO and stay refused;
+// and the same nested bytes stay refused in a REQUEST dto.
+
+const NESTED_VECTORS: &str =
+    include_str!("../../../wire/tests/wire_dictionary/vectors/numeric_vectors.json");
+
+#[test]
+fn nested_unknown_member_reply_vectors_skip_and_refuse_duplicates() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(NESTED_VECTORS).expect("numeric_vectors.json must parse");
+    let mut accept = 0;
+    let mut reject = 0;
+    for row in vectors.as_array().expect("vector array") {
+        if row["type"].as_str() == Some("TypedReplyDto") {
+            let name = row["name"].as_str().unwrap_or_default();
+            if let Some(family) = name.strip_suffix("-nested-unknown-member") {
+                let decoded: TypedReplyDto = wire_decode(&hex(row["hex"]
+                    .as_str()
+                    .expect("accept hex")))
+                .unwrap_or_else(|e| panic!("{family}: nested unknown member must be skipped: {e}"));
+                assert_eq!(
+                    hex(row["canonicalHex"].as_str().expect("canonical hex")),
+                    wire_encode(&decoded).expect("re-encode"),
+                    "{family}: re-encode drops the skipped nested member"
+                );
+                accept += 1;
+            } else if let Some(family) = name.strip_suffix("-nested-duplicate-member") {
+                assert!(
+                    wire_decode::<TypedReplyDto>(&hex(row["hex"].as_str().expect("reject hex")))
+                        .is_err(),
+                    "{family}: the duplicated nested member id must be refused"
+                );
+                reject += 1;
+            }
+        }
+    }
+    assert!(accept >= 10, "nested accept rows missing: {accept}");
+    assert!(reject >= 10, "nested reject rows missing: {reject}");
+}
+
+/// One known buffer frame with the injected unknown member 03 carrying the
+/// injected value between the fixed prefix and suffix: at a shallow nesting
+/// the frame is accepted (the tolerant skip), one level past the actual
+/// MessagePack nesting budget (rmp-serde starts every decode with a
+/// 1024-slot budget) the same frame is refused - the skipped value's
+/// containers count.
+#[test]
+fn skipped_nested_value_counts_towards_the_depth_limit() {
+    const PREFIX: &str = "811484008300cd0400010203";
+    const SUFFIX: &str = "010102a17403a172";
+    let frame = |value: &[u8]| {
+        let mut bytes = hex(PREFIX);
+        bytes.extend_from_slice(value);
+        bytes.extend_from_slice(&hex(SUFFIX));
+        bytes
+    };
+    let shallow = frame(&hex("810191c0"));
+    let decoded: TypedReplyDto = wire_decode(&shallow)
+        .unwrap_or_else(|e| panic!("shallow nested unknown member must be skipped: {e}"));
+    assert_eq!(
+        wire_encode(&decoded).expect("re-encode"),
+        hex("811484008200cd04000102010102a17403a172"),
+        "re-encode drops the skipped nested member"
+    );
+    let mut over = vec![0x91; 1030];
+    over.push(0xc0);
+    assert!(
+        wire_decode::<TypedReplyDto>(&frame(&over)).is_err(),
+        "the deep nested unknown value must be refused"
+    );
+}
+/// The SAME nested numeric value stays refused in the strict request DTO:
+/// wire_decode of the nested type itself, control against unknown.
+#[test]
+fn nested_unknown_members_stay_refused_in_strict_request_dtos() {
+    fn strict<T: serde::de::DeserializeOwned>(control: &str, nested: &str) {
+        assert!(
+            wire_decode::<T>(&hex(control)).is_ok(),
+            "control must decode: {control}"
+        );
+        assert!(
+            wire_decode::<T>(&hex(nested)).is_err(),
+            "nested unknown member must be refused: {nested}"
+        );
+    }
+    strict::<crate::admin::BufferConfigDto>("8200cd04000102", "8300cd040001020900");
+    strict::<crate::admin::Retention>("810164", "8201640900");
+    // FieldRuleDto declares members 0..=20; the unknown nested member is 21.
+    strict::<crate::admin::FieldRuleDto>(
+        "8300910101a6737472696e6703c3",
+        "8400910101a6737472696e6703c315810191c0",
+    );
+    strict::<crate::admin::CompareDto>("8200910101a13e", "8300910101a13e0900");
+    strict::<crate::admin::ForeignKeyDto>("8200a170019105", "8300a1700191050900");
+    strict::<crate::admin::ResourceRef>("81008100a26462", "81008200a264620900");
+    strict::<crate::admin::types::schema_migration::SchemaMigrationMetadata>(
+        "8400a16d010102a16e0301",
+        "8500a16d010102a16e03010900",
+    );
+    let zeros = "0".repeat(64);
+    strict::<crate::admin::types::schema_migration::protocol::SchemaMigrationPredecessor>(
+        &format!("82010002dc0020{zeros}"),
+        &format!("83010002dc0020{zeros}0900"),
+    );
+    strict::<crate::admin::types::schema_migration::SchemaMigrationTarget>(
+        "8100b5384466626a584c7468374150767433715150677466",
+        "8200b5384466626a584c74683741507674337151506774660900",
+    );
+}
