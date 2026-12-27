@@ -22,6 +22,22 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   `server::rest_nonce` internally, and the shared-only API stays reachable
   through the existing `shamir-client` re-exports. No Rust API is removed;
   not a breaking change.
+- Query-version negotiation now works both ways. Previously a session grant
+  announced only the highest supported query-language major, so a client could
+  not know the server's floor, and a server that announced nothing at all was
+  accepted with unknown capabilities. Now every session grant (password login,
+  key login, activation, reconnect) and the REST session reply carry both
+  bounds of the supported major range. The Rust, TypeScript and Node clients
+  negotiate the highest common major at the connection and send it in every
+  request; an incompatible or unannounced peer fails at the connection with
+  one typed error that names both ranges, before the first request
+  (`ClientError::QueryVersionIncompatible` in Rust,
+  `query_version_incompatible` in TypeScript and Node).
+- Breaking: clients now refuse servers that do not announce a query-version
+  range; such servers can no longer be connected to.
+- Breaking: the REST `rest_session_opened` reply gained two required members,
+  `query_version_min` and `query_version_max`; older REST clients reading this
+  reply must be updated together with the server.
 
 ### Added
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist

@@ -136,6 +136,7 @@ fn sample_session_grant(fixed: &FixedInputs) -> SessionGrant {
         ),
         expires_at_ns: fixed.expires_at_ns,
         server_query_version: fixed.server_query_version,
+        server_min_query_version: None,
         dictionaries: vec![RepoDictionarySnapshot {
             database: fixed.dictionary_database.clone(),
             repo: fixed.dictionary_repo.clone(),

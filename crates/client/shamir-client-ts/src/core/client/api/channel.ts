@@ -51,6 +51,9 @@ export interface ChannelSession {
   generationNonce: Uint8Array;
   connectionNonce: Uint8Array;
   holder: HolderSigner;
+  /** Negotiated query-language major; stamped over every outgoing
+   * `query_version` the builder embedded. */
+  queryVersion: number;
 }
 
 type Reply = Record<string, unknown>;
@@ -183,8 +186,14 @@ export class RequestChannel {
   }
 
   /** Lowering attaches the `[repo, Inc]` scope table and turns field names into ids. */
-  private encode(req: object, absent: AbsentNames, ready?: { op: string }): Uint8Array {
-    return encodeDbRequest((ready ?? lowerForWire(this.dictionaries, req, absent)) as never);
+  private encode(req: object, absent: AbsentNames, ready?: { op: string }, stampQueryVersion?: true): Uint8Array {
+    const lowered = (ready ?? lowerForWire(this.dictionaries, req, absent)) as Record<string, unknown>;
+    // The negotiated major wins over whatever the builder embedded, so every
+    // request path (client, dictionary executor, visibility, cursors, admin)
+    // carries the session's agreed version. The REST carrier is exempt: it
+    // negotiates its own major from the `rest_session_opened` range.
+    if (stampQueryVersion && 'query_version' in req) lowered['query_version'] = this.session.queryVersion;
+    return encodeDbRequest(lowered as never);
   }
 
   private roundtrip(
@@ -231,7 +240,7 @@ export class RequestChannel {
 
       let body: Uint8Array;
       try {
-        body = this.encode(req, absent, ready);
+        body = this.encode(req, absent, ready, true);
       } catch (err) {
         this.takePending(rid);
         reject(err instanceof Error ? err : new Error(String(err)));

@@ -16,6 +16,7 @@ import { encodeDbResponse } from '../../../support/wire-dict/root/response.js';
 import type { WsFramer } from '../../framing.js';
 import type { Platform } from '../../../support/platform.js';
 import {
+  QueryVersionIncompatibleError,
   RestConfigError,
   RestNotSentError,
   RestUnknownOutcomeError,
@@ -47,6 +48,8 @@ function fakeHost(log: object[], refuseNonce = false): RestSessionHost {
           generation_nonce: new Uint8Array(32).fill(3),
           certificate_sha256: new Uint8Array(32).fill(4),
           expires_at_ns: 5n,
+          query_version_min: 2,
+          query_version_max: 7,
         };
       }
       if (refuseNonce) return { kind: 'error', code: 'server_busy' };
@@ -145,6 +148,32 @@ describe('RestSession', () => {
     };
     const rest = await RestSession.open(fakeHost([]), AUTHORITY, { fetch: unreachable });
     await expect(rest.request({ op: 'ping' })).rejects.toBeInstanceOf(RestNotSentError);
+  });
+
+  it('negotiates the query-version major from the rest_session_opened range', async () => {
+    const log: object[] = [];
+    const rest = await RestSession.open(fakeHost(log), AUTHORITY, { fetch: replying([]) });
+    expect(rest.queryVersion).toBe(5);
+  });
+
+  it('refuses an unannounced REST query-version range with the typed error', async () => {
+    const host = fakeHost([]);
+    const opened = host as unknown as { control(r: object): Promise<Record<string, unknown>> };
+    const rawControl = opened.control.bind(host);
+    opened.control = async (r: object) => {
+      const reply = await rawControl(r);
+      const { query_version_min: _min, query_version_max: _max, ...legacy } = reply;
+      return legacy;
+    };
+    let threw: unknown;
+    try {
+      await RestSession.open(host, AUTHORITY, { fetch: replying([]) });
+    } catch (err) {
+      threw = err;
+    }
+    expect(threw).toBeInstanceOf(QueryVersionIncompatibleError);
+    expect((threw as { code: string }).code).toBe('query_version_incompatible');
+    expect((threw as { serverMin: number | null }).serverMin).toBe(null);
   });
 
   it('surfaces a refused nonce as the server error and sends nothing', async () => {

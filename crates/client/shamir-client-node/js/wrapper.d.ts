@@ -267,6 +267,23 @@ export declare class RestConfigError extends Error {
   readonly retryable: false;
 }
 
+/**
+ * This client and the server share no query-language major, or the server
+ * announced none: the connection failed before the first request.
+ */
+export declare class QueryVersionIncompatibleError extends Error {
+  readonly code: 'query_version_incompatible';
+  readonly retryable: false;
+  /** Lowest major this client speaks. */
+  readonly clientMin: number;
+  /** Highest major this client speaks. */
+  readonly clientMax: number;
+  /** Lowest major the server announced; `null` where it announced none. */
+  readonly serverMin: number | null;
+  /** Highest major the server announced; `null` where it announced none. */
+  readonly serverMax: number | null;
+}
+
 /** The names `@shamir/client` gives conditions this package also names. */
 export declare const ConnectionLostError: typeof ConnectionClosedError;
 export type ConnectionLostError = ConnectionClosedError;

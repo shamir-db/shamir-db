@@ -93,6 +93,7 @@ export function sampleGrant(overrides: Partial<SessionGrant> = {}): SessionGrant
     connectionNonce: CONNECTION_NONCE,
     expiresAtNs: 1_000_000_000_000n,
     serverQueryVersion: 5,
+    serverQueryVersionMin: null,
     dictionaries: [
       {
         database: 'default',

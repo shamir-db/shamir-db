@@ -62,7 +62,17 @@ fn session_grant(now: u64) -> SessionGrant {
         connection_nonce: ConnectionNonce::from_bytes([0x51; 32]),
         expires_at_ns: now.saturating_add(3600 * 1_000_000_000),
         server_query_version: 5,
+        server_min_query_version: Some(5),
         dictionaries: Vec::new(),
+    }
+}
+
+/// Pre-#2618 peer: the old scalar slot with no announced range.
+fn legacy_session_grant(now: u64) -> SessionGrant {
+    SessionGrant {
+        server_query_version: 2,
+        server_min_query_version: None,
+        ..session_grant(now)
     }
 }
 
@@ -210,6 +220,92 @@ async fn key_login_succeeds_and_verifies_the_pinned_server_identity() {
         verifier.verify(b"probe", &proof),
         "the holder must be the ephemeral session signing key"
     );
+}
+
+/// A pre-#2618 peer answers with the legacy SCALAR grant (no announced
+/// range): the key login fails with the typed error instead of storing the
+/// scalar. The harness cannot observe the wire after the refusal, so only
+/// the error is asserted.
+#[tokio::test]
+async fn legacy_scalar_grant_fails_the_key_login_with_the_typed_error() {
+    let identity = Ed25519Keypair::from_seed(&[0x31; 32]);
+    let credential = CredentialKey::from_seed([0x41; 32]);
+    let trusted_pin = sha256(&identity.public_bytes());
+
+    let (client_io, server_io) = duplex(64 * 1024);
+    let (mut client_r, mut client_w) = split(client_io);
+    let (mut server_r, mut server_w) = split(server_io);
+
+    let client = async {
+        let request = KeyLoginRequest {
+            username: "alice".to_owned(),
+            kid: "kid-1".to_owned(),
+            credential: &credential,
+            binding: ChannelBinding::tcp_plain(),
+            trusted_pin,
+            canonical_authority: CANONICAL_AUTHORITY.to_owned(),
+            origin: None,
+            phase: None,
+        };
+        run_key_login(&mut client_r, &mut client_w, request).await
+    };
+
+    let server = async {
+        let hello = read_hello(&mut server_r).await;
+        let ctx = context(&identity, SERVER_VERSION);
+        let mut state = KeyLoginServer::new();
+        let now = now_ns();
+        let challenge = state
+            .begin(hello.clone(), &ctx, &identity, now)
+            .expect("begin");
+        let bytes = KeyLoginChallengeFrame::new(CONNECTION_NONCE, challenge)
+            .encode()
+            .expect("challenge encode");
+        write_frame(&mut server_w, &bytes)
+            .await
+            .expect("write challenge");
+
+        let bytes = read_frame(&mut server_r, MAX_PRE_AUTH_FRAME)
+            .await
+            .expect("proofs read");
+        let proofs = KeyLoginProofsFrame::decode(&bytes).expect("proofs decode");
+        let grant = state
+            .verify(
+                &proofs.challenge_id,
+                &CONNECTION_NONCE,
+                &credential.public_key(),
+                &proofs.proofs.credential_proof,
+                &proofs.proofs.session_key_proof,
+                now,
+            )
+            .expect("verify proofs");
+        let session = legacy_session_grant(now);
+        let receipt = sign_key_login_receipt(
+            &identity,
+            &grant,
+            &session.handle,
+            &session.internal_identity,
+            session.generation.as_u64(),
+            session.generation_nonce.as_bytes(),
+        );
+        let bytes = KeyLoginGrantFrame::from_grant(&grant, receipt, session.clone())
+            .encode()
+            .expect("grant encode");
+        write_frame(&mut server_w, &bytes)
+            .await
+            .expect("write grant");
+    };
+
+    let (result, ()) = tokio::join!(client, server);
+    match result {
+        Err(ClientError::QueryVersionIncompatible {
+            client_min: 5,
+            client_max: 5,
+            server_min: None,
+            server_max: Some(2),
+        }) => {}
+        other => panic!("expected QueryVersionIncompatible, got {other:?}"),
+    }
 }
 
 /// A wrong pinned identity must be refused BEFORE any proof is disclosed.

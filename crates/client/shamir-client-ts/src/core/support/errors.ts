@@ -693,6 +693,35 @@ export class ReconnectRequiredError extends Error {
 }
 
 /**
+ * The session grant (or the `rest_session_opened` reply) announces no query
+ * version range, or none both sides support. Raised BEFORE the first request,
+ * so nothing was sent and nothing can have run. `clientMin`/`clientMax` name
+ * this client's range, `serverMin`/`serverMax` the peer's (`null` = legacy
+ * scalar or fully absent announcement). Not retryable against the same peer.
+ */
+export class QueryVersionIncompatibleError extends Error {
+  readonly code = 'query_version_incompatible';
+  readonly retryable = false;
+  readonly clientMin: number;
+  readonly clientMax: number;
+  readonly serverMin: number | null;
+  readonly serverMax: number | null;
+
+  constructor(clientMin: number, clientMax: number, serverMin: number | null, serverMax: number | null) {
+    super(
+      `query version negotiation failed: client supports [${clientMin}, ${clientMax}], `
+        + `server announces [${serverMin === null ? 'none' : serverMin}, ${serverMax === null ? 'none' : serverMax}]`,
+    );
+    this.name = 'QueryVersionIncompatibleError';
+    this.clientMin = clientMin;
+    this.clientMax = clientMax;
+    this.serverMin = serverMin;
+    this.serverMax = serverMax;
+    Object.setPrototypeOf(this, QueryVersionIncompatibleError.prototype);
+  }
+}
+
+/**
  * Invalid REST client/transport configuration (authority, audience, nonce,
  * fetch availability). Mirrors `RestConfigError` from the HTTP transport
  * (`crates/net/shamir-transport-http`). Not retryable.

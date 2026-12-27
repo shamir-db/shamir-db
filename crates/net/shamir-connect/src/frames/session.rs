@@ -80,7 +80,13 @@ impl SessionGrant {
             Value::Binary(self.generation_nonce.as_bytes().to_vec()),
             Value::Binary(self.connection_nonce.as_bytes().to_vec()),
             Value::from(self.expires_at_ns),
-            Value::from(u64::from(self.server_query_version)),
+            match self.server_min_query_version {
+                Some(min) => Value::Array(vec![
+                    Value::from(u64::from(min)),
+                    Value::from(u64::from(self.server_query_version)),
+                ]),
+                None => Value::from(u64::from(self.server_query_version)),
+            },
             dictionaries,
         ])
     }
@@ -133,6 +139,9 @@ impl SessionGrant {
 /// The shared query-version slot of the grant: the legacy scalar (the single
 /// supported version, unannounced range) or the announced `[min, max]` pair.
 fn parse_version_slot(raw: &[u8], context: &str) -> Result<(u8, Option<u8>)> {
+    if matches!(raw, [0xc0]) {
+        return Ok((0, None));
+    }
     let announced = matches!(raw.first(), Some(0x90..=0x93 | 0xdc | 0xdd));
     if !announced {
         let scalar = field_u64(raw, context, "server_query_version")?;
@@ -142,9 +151,9 @@ fn parse_version_slot(raw: &[u8], context: &str) -> Result<(u8, Option<u8>)> {
         return Ok((scalar, None));
     }
     let mut reader = MsgpackReader::new(raw);
-    let len = reader.array_len().ok_or_else(|| {
-        Error::Encoding(format!("{context}: server_query_version malformed"))
-    })?;
+    let len = reader
+        .array_len()
+        .ok_or_else(|| Error::Encoding(format!("{context}: server_query_version malformed")))?;
     if len != 2 {
         return Err(Error::Encoding(format!(
             "{context}: server_query_version range must be [min, max]"
@@ -155,12 +164,15 @@ fn parse_version_slot(raw: &[u8], context: &str) -> Result<(u8, Option<u8>)> {
             Error::Encoding(format!("{context}: server_query_version {name} malformed"))
         })?;
         u8::try_from(v).map_err(|_| {
-            Error::Encoding(format!("{context}: server_query_version {name} out of range"))
+            Error::Encoding(format!(
+                "{context}: server_query_version {name} out of range"
+            ))
         })
     };
     let min = read_bound("min")?;
     let max = read_bound("max")?;
     Ok((max, Some(min)))
+}
 
 /// Any post-handshake session frame (proof-request, response, or error).
 #[derive(Debug)]

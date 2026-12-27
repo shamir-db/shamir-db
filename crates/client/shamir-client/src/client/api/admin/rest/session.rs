@@ -21,7 +21,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::wire::admin::{issue_rest_nonces, open_rest_session};
 use shamir_query_types::batch::{BatchRequest, BatchResponse};
 use shamir_query_types::read::ScopeTable;
-use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
+use shamir_query_types::wire::{DbRequest, DbResponse};
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
@@ -59,6 +59,9 @@ pub struct RestSession {
     /// is the server, not a proxy.
     pinned: bool,
     expires_at_ns: u64,
+    /// Query-language major negotiated on the connection that opened this
+    /// session (#2618); carried in every request body of the session.
+    server_query_version: u8,
     next_request_id: AtomicU32,
     request_timeout: Option<Duration>,
 }
@@ -130,6 +133,10 @@ impl Client {
             generation_nonce,
             certificate_sha256,
             expires_at_ns,
+            // The REST grant's OWN announced range is negotiated in a later
+            // step; the session carries the connection's negotiated major.
+            query_version_min: _,
+            query_version_max: _,
         } = reply
         else {
             return Err(ClientError::Protocol(
@@ -146,6 +153,7 @@ impl Client {
             connector: pinned_connector(exact32(&certificate_sha256, "certificate hash")?)?,
             pinned: true,
             expires_at_ns,
+            server_query_version: self.server_query_version(),
             next_request_id: AtomicU32::new(1),
             request_timeout: self.request_timeout,
         })
@@ -367,7 +375,7 @@ impl RestSession {
     ) -> Result<(BatchResponse, Vec<ScopeTable>), ClientError> {
         let op_count = batch.queries.len();
         let declaration = client.declare_cached(db, &mut batch);
-        let mut request = execute_request(db, batch);
+        let mut request = execute_request(self.server_query_version, db, batch);
         let reply = self
             .exchange_declaring(client, db, &mut request, &declaration)
             .await?;
@@ -406,7 +414,7 @@ impl RestSession {
         batch: BatchRequest,
     ) -> Result<BatchResponse, ClientError> {
         let op_count = batch.queries.len();
-        let request = execute_request(db, batch);
+        let request = execute_request(self.server_query_version, db, batch);
         let reply = self.exchange_request(client, &request).await?;
         batch_of(reply, op_count)
     }
@@ -430,9 +438,9 @@ impl RestSession {
     }
 }
 
-fn execute_request(db: &str, batch: BatchRequest) -> DbRequest {
+fn execute_request(query_version: u8, db: &str, batch: BatchRequest) -> DbRequest {
     DbRequest::Execute {
-        query_version: CURRENT_QUERY_LANG_VERSION,
+        query_version: u32::from(query_version),
         db: db.to_owned(),
         batch,
     }

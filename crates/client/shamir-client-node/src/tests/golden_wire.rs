@@ -183,7 +183,10 @@ fn newer_buffer_receipt_survives_native_reply_encoding() {
     else {
         panic!("fixture must be a typed reply record")
     };
-    assert!(matches!(&*reply, TypedReplyDto::BufferConfig(_)), "{reply:?}");
+    assert!(
+        matches!(&*reply, TypedReplyDto::BufferConfig(_)),
+        "{reply:?}"
+    );
     let record = QueryRecord::TypedReply(reply);
 
     let baseline = wire_encode(&DbResponse::Batch {

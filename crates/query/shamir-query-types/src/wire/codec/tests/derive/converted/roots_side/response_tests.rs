@@ -375,6 +375,8 @@ fn samples() -> Vec<(&'static str, u8, DbResponse)> {
                 generation_nonce: vec![3; 32],
                 certificate_sha256: vec![4; 32],
                 expires_at_ns: 5000,
+                query_version_min: 5,
+                query_version_max: 5,
             },
         ),
         (

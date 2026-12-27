@@ -23,6 +23,7 @@ import { decodeDbRequest } from '../../support/wire-dict/root/request.js';
 import { encodeDbResponse } from '../../support/wire-dict/root/response.js';
 import {
   PasswordChangedError,
+  QueryVersionIncompatibleError,
   ShamirDbError,
   ShamirTimeoutError,
   ConnectionLostError,
@@ -130,21 +131,31 @@ describe('ShamirClient.reconnect (unit, fake WS peer)', () => {
     expect(Array.from(state.trustedPin)).toEqual(Array.from(client.trustedPin()));
   });
 
-  it('propagates server_query_version from the grant into the new client', async () => {
-    const session = await openSession({ serverQueryVersion: 4 });
-    expect(session.client.serverQueryVersion()).toBe(4);
-    expect(session.grant.serverQueryVersion).toBe(4);
+  it('negotiates the highest common major from the grant range into the new client', async () => {
+    const session = await openSession({ serverQueryVersionMin: 1, serverQueryVersionMax: 8 });
+    expect(session.client.serverQueryVersion()).toBe(5);
+    expect(session.grant.serverQueryVersion).toBe(8);
+    expect(session.grant.serverQueryVersionMin).toBe(1);
   });
 
-  it('preserves an unsupported server query version without client-side negotiation gating', async () => {
-    const session = await openSession({ serverQueryVersion: 3 });
-    expect(session.client.serverQueryVersion()).toBe(3);
+  it('a disjoint grant range fails the connection with the typed error', async () => {
+    const err = await openSession({ serverQueryVersionMin: 1, serverQueryVersionMax: 4 })
+      .then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(QueryVersionIncompatibleError);
+    const typed = err as InstanceType<typeof QueryVersionIncompatibleError>;
+    expect(typed.code).toBe('query_version_incompatible');
+    expect([typed.clientMin, typed.clientMax]).toEqual([5, 5]);
+    expect([typed.serverMin, typed.serverMax]).toEqual([1, 4]);
   });
 
-  it('adopts exactly the grant value whatever it is', async () => {
-    const session = await openSession({ serverQueryVersion: 7 });
-    expect(session.client.serverQueryVersion()).toBe(session.grant.serverQueryVersion);
-    expect(session.client.serverQueryVersion()).toBe(7);
+  it('a legacy scalar grant (unannounced) fails the connection with the typed error', async () => {
+    const err = await openSession({ serverQueryVersionMin: null, serverQueryVersion: 4 })
+      .then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(QueryVersionIncompatibleError);
+    const typed = err as InstanceType<typeof QueryVersionIncompatibleError>;
+    expect(typed.code).toBe('query_version_incompatible');
+    expect([typed.clientMin, typed.clientMax]).toEqual([5, 5]);
+    expect([typed.serverMin, typed.serverMax]).toEqual([null, 4]);
   });
 });
 

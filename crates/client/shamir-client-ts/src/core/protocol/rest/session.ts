@@ -19,7 +19,8 @@ import {
   TRANSIENT_STATUSES,
 } from '../../support/errors.js';
 import { responseError } from '../../visibility/errors.js';
-import { CURRENT_QUERY_LANG_VERSION } from '../scram.js';
+import { CURRENT_QUERY_LANG_VERSION, negotiateQueryVersion } from '../scram.js';
+import { QueryVersionIncompatibleError } from '../../support/errors.js';
 import { RestClient, type RestFetch } from './client.js';
 import { requestDeadline } from '../../client/api/deadline.js';
 import { isRepeatable, refusedRequest } from '../../client/api/repeatable.js';
@@ -97,6 +98,8 @@ export class RestSession {
   readonly authority: string;
   /** Absolute session expiry (unix nanoseconds). */
   readonly expiresAtNs: bigint;
+  /** Query-language major negotiated from the `rest_session_opened` range. */
+  readonly queryVersion: number;
 
   private constructor(
     host: RestSessionHost,
@@ -105,6 +108,7 @@ export class RestSession {
     authority: string,
     expiresAtNs: bigint,
     pinned: boolean,
+    queryVersion: number,
   ) {
     this.#pinned = pinned;
     this.#host = host;
@@ -112,6 +116,7 @@ export class RestSession {
     this.#requestTimeoutMs = requestTimeoutMs;
     this.authority = authority;
     this.expiresAtNs = expiresAtNs;
+    this.queryVersion = queryVersion;
   }
 
   static async open(
@@ -143,7 +148,24 @@ export class RestSession {
       ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
     });
     const expiresAtNs = u64(opened['expires_at_ns'], 'expiry');
-    return new RestSession(host, client, requestTimeoutMs, authority, expiresAtNs, pinnedFetch !== undefined);
+    // The REST reply announces the listener's query-version range (appended
+    // u8 members of `RestSessionOpened`); without a common major the session
+    // fails here, before the first request.
+    const serverMin = opened['query_version_min'];
+    const serverMax = opened['query_version_max'];
+    if (typeof serverMin !== 'number' || typeof serverMax !== 'number') {
+      throw new QueryVersionIncompatibleError(
+        CURRENT_QUERY_LANG_VERSION,
+        CURRENT_QUERY_LANG_VERSION,
+        typeof serverMin === 'number' ? serverMin : null,
+        typeof serverMax === 'number' ? serverMax : null,
+      );
+    }
+    const queryVersion = negotiateQueryVersion(serverMin, serverMax);
+    return new RestSession(
+      host, client, requestTimeoutMs, authority, expiresAtNs,
+      pinnedFetch !== undefined, queryVersion,
+    );
   }
 
   /** `GET /shamir/v1/ping`. */
@@ -188,7 +210,7 @@ export class RestSession {
   /** A stateless batch, as `ShamirClient.execute`. */
   async execute(db: string, batch: object): Promise<BatchResponse> {
     const reply = expectKind(
-      await this.request({ op: 'execute', query_version: CURRENT_QUERY_LANG_VERSION, db, batch }),
+      await this.request({ op: 'execute', query_version: this.queryVersion, db, batch }),
       'batch',
     );
     return reply['response'] as BatchResponse;

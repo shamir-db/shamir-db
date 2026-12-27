@@ -281,6 +281,18 @@ fn infra_error(e: core::ClientError) -> Error {
         }
         timeout @ core::ClientError::ConnectTimeout(_) => format!("connect_timeout:{timeout}"),
         timeout @ core::ClientError::HandshakeTimeout(..) => format!("handshake_timeout:{timeout}"),
+        core::ClientError::QueryVersionIncompatible {
+            client_min,
+            client_max,
+            server_min,
+            server_max,
+        } => format!(
+            "query_version_incompatible:{}:{}:{}:{}",
+            client_min,
+            client_max,
+            server_min.map_or_else(|| String::from("none"), |v| v.to_string()),
+            server_max.map_or_else(|| String::from("none"), |v| v.to_string()),
+        ),
         other => other.to_string(),
     };
     Error::from_reason(reason)

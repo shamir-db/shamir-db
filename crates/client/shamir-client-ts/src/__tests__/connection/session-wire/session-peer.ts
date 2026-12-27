@@ -197,6 +197,10 @@ export interface FakeClientOptions {
   holderKind?: 'mac' | 'ed25519';
   holder?: HolderSigner;
   serverQueryVersion?: number;
+  /** Smallest announced major; `null` writes a legacy scalar slot. Default 1. */
+  serverQueryVersionMin?: number | null;
+  /** Largest announced major; default `max(serverQueryVersion, 5)`. */
+  serverQueryVersionMax?: number;
   expiresAtNs?: bigint;
   dictionaries?: DictionarySnapshot[];
   requestTimeoutMs?: number;
@@ -230,7 +234,8 @@ export async function openFakeSessionClient(opts: FakeClientOptions = {}): Promi
   const internalIdentity = opts.internalIdentity ?? new Uint8Array(32).fill(0x63);
   const initialHandle = opts.initialHandle ?? SessionHandle.fromBytes(new Uint8Array(32).fill(0x62));
   const initialGeneration = opts.initialGeneration ?? 1n;
-  const serverQueryVersion = opts.serverQueryVersion ?? 4;
+  const serverQueryVersion = opts.serverQueryVersionMax ?? Math.max(opts.serverQueryVersion ?? 5, 5);
+  const serverQueryVersionMin = 'serverQueryVersionMin' in opts ? opts.serverQueryVersionMin ?? null : 1;
   const expiresAtNs = opts.expiresAtNs ?? BigInt(Date.now()) * 1_000_000n + 3600n * 1_000_000_000n;
   const dictionaries = opts.dictionaries ?? [];
   const transport = opts.transport ?? 'ws-browser';
@@ -294,6 +299,7 @@ export async function openFakeSessionClient(opts: FakeClientOptions = {}): Promi
         connectionNonce: challenge!.newConnectionNonce,
         expiresAtNs,
         serverQueryVersion,
+        serverQueryVersionMin,
         dictionaries,
       };
       grant = g;

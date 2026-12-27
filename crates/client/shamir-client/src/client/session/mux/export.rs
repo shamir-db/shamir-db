@@ -29,7 +29,7 @@ use shamir_query_builder::ddl::migration::{
 use shamir_query_types::admin::{ExportCancelReceipt, ExportStartReceipt, ExportStatusReceipt};
 use shamir_query_types::batch::{BatchOp, BatchResponse};
 use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
-use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
+use shamir_query_types::wire::{DbRequest, DbResponse};
 
 use crate::client::Client;
 use crate::error::ClientError;
@@ -144,7 +144,7 @@ impl Client {
             .map_err(crate::error::client_batch_error)?;
         let response = self
             .roundtrip(&DbRequest::Execute {
-                query_version: CURRENT_QUERY_LANG_VERSION,
+                query_version: u32::from(self.server_query_version()),
                 db: db.to_string(),
                 batch,
             })

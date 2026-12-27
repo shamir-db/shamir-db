@@ -375,7 +375,7 @@ describe('root codec slice: exhaustive unit variants', () => {
       { wire: 'auth_key_enrollment_challenge', id: 29, value: { kind: 'auth_key_enrollment_challenge', challenge_id: 'ch-1', nonce: new Uint8Array([7, 8, 9]), expires_at_ns: 5000 } },
       { wire: 'auth_key_added', id: 30, value: { kind: 'auth_key_added', key: { ...authKeyView, revoked_at_ns: 42 } } },
       { wire: 'auth_key_revoked', id: 31, value: { kind: 'auth_key_revoked', kid: 'k-1' } },
-      { wire: 'rest_session_opened', id: 33, value: { kind: 'rest_session_opened', handle: new Uint8Array(32).fill(1), generation: 2, generation_nonce: new Uint8Array(32).fill(3), certificate_sha256: new Uint8Array(32).fill(4), expires_at_ns: 5000 } },
+      { wire: 'rest_session_opened', id: 33, value: { kind: 'rest_session_opened', handle: new Uint8Array(32).fill(1), generation: 2, generation_nonce: new Uint8Array(32).fill(3), certificate_sha256: new Uint8Array(32).fill(4), expires_at_ns: 5000, query_version_min: 2, query_version_max: 7 } },
       { wire: 'rest_nonces_issued', id: 34, value: { kind: 'rest_nonces_issued', nonces: new Uint8Array(64).fill(9), ttl_ms: 30000 } },
     ];
     for (const sample of [...requests, ...responses]) {
