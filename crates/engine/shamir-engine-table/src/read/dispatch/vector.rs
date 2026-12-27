@@ -131,7 +131,13 @@ impl TableManager {
             // The adapter sorts with partial_cmp before truncation. Request
             // every candidate in bounded chunks so no nonfinite distance or
             // equal-distance id tie is lost before our total-order ranking.
-            for chunk in vectors.chunks(MAX_TOPK as usize) {
+            // #2693: consume `vectors` by value and hand each chunk to the
+            // owned scorer so the blocking-pool path does not copy the
+            // staged matrix again.
+            let mut iter = vectors.into_iter();
+            while !iter.as_slice().is_empty() {
+                let chunk: Vec<(RecordId, Vec<f32>)> =
+                    iter.by_ref().take(MAX_TOPK as usize).collect();
                 #[expect(
                     clippy::expect_used,
                     reason = "guard: each score chunk is bounded by MAX_TOPK, which fits u32"
@@ -139,7 +145,7 @@ impl TableManager {
                 let chunk_len =
                     u32::try_from(chunk.len()).expect("scoring chunks are bounded by MAX_TOPK");
                 let scores = hnsw
-                    .score_staged_candidates(&fvq.query, chunk_len, chunk)
+                    .score_staged_candidates_owned(&fvq.query, chunk_len, chunk)
                     .await
                     .map_err(|e| DbError::Internal(e.to_string()))?;
                 for (id, distance) in scores {
@@ -714,7 +720,9 @@ impl TableManager {
         }
 
         // Score the residual-matching staged vectors brute-force and merge.
-        let scored = match hnsw.score_staged_candidates(query, k, &passing).await {
+        // #2693: `passing` is owned here — use the owned fast path so the
+        // blocking-pool scorer does not copy the staged matrix again.
+        let scored = match hnsw.score_staged_candidates_owned(query, k, passing).await {
             Ok(s) => s,
             Err(_) => return ranked,
         };

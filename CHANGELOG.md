@@ -59,6 +59,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   Rust, TypeScript and Node clients refuse such a grant with the typed
   `query_version_incompatible` error before the first REST request.
 
+### Fixed
+- Exact HNSW prefilter and staged scoring run on the blocking pool (#2693).
+- Dictionary snapshots copy only names above the requested cursor (#2694).
+- Clarified that field resolution can allocate and return build-local ids. Repeated probes borrow the repository key (#2746, #2747).
+
 ### Clients: closed subscriptions, early events, server text
 - Events arriving for a closed subscription were held until the connection
   ended and used up the room for early events, so later subscriptions lost
