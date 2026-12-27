@@ -139,12 +139,17 @@ const QUERY_RECORD_PINNED_NAMES = ['queryrecord-full-map-absent-id', 'queryrecor
   'queryrecord-result-scalar-absent-id', 'queryrecord-result-scalar-present-id',
   'queryrecord-result-nested-reflective-key', 'queryrecord-result-binary-scalar',
 ] as const;
-// The wn8 typed reply vectors: adapter-controlled in vectors.test (the
-// QueryRecord adapter's typed reply readers, ids 5/6/7) — NOT standalone
-// table rows, but part of the exact QueryRecord inventory below.
+// The wn8 typed reply vectors plus the lane #2618(b) flipped
+// `queryrecord-reject-*-unknown-member` rows (canonical re-encode drops the
+// skipped unknown member): adapter-controlled in vectors.test (the
+// QueryRecord adapter's typed reply readers and numeric row readers) — NOT
+// standalone table rows, but part of the exact QueryRecord inventory below.
 const QUERY_RECORD_ADAPTER_CONTROL_NAMES = [
   'queryrecord-typed-apply-result', 'queryrecord-typed-plan-result', 'queryrecord-typed-status-result',
   'typed-reply-status-error',
+  'queryrecord-reject-full-unknown-member',
+  'queryrecord-reject-projection-unknown-member',
+  'queryrecord-reject-result-unknown-member',
 ] as const;
 const QUERY_RECORD_UNPINNED_FORMS = [
   'QueryRecord::Direct(Big)', 'QueryRecord::Direct(Dec)', 'QueryRecord::Direct(Set)',
@@ -158,10 +163,10 @@ const QUERY_RECORD_REJECT_NAMES = ['queryrecord-direct-int-seven', 'queryrecord-
   'queryrecord-inserted-map-b-seven', 'queryrecord-inserted-id-map-b-seven', 'queryrecord-bin-idbytes',
   'queryrecord-reject-nan', 'queryrecord-reject-infinity', 'queryrecord-reject-negative-infinity',
   'queryrecord-reject-reserved-id-3', 'queryrecord-reject-unknown-id-8',
-  'queryrecord-reject-typed-plan-empty-map', 'queryrecord-reject-full-unknown-member',
-  'queryrecord-reject-full-duplicate-member', 'queryrecord-reject-full-named-slot',
-  'queryrecord-reject-projection-unknown-member', 'queryrecord-reject-projection-duplicate-member',
-  'queryrecord-reject-result-unknown-member', 'queryrecord-reject-result-duplicate-member',
+  'queryrecord-reject-typed-plan-empty-map', 'queryrecord-reject-full-duplicate-member',
+  'queryrecord-reject-full-named-slot',
+  'queryrecord-reject-projection-duplicate-member',
+  'queryrecord-reject-result-duplicate-member',
   'queryrecord-reject-result-trailing', 'queryrecord-reject-tag24-binary-map-row',
   'queryrecord-reject-tag22-raw-bin-value', 'queryrecord-reject-tag23-bin-value',
   'queryrecord-reject-named-tag22', 'queryrecord-reject-named-tag23', 'queryrecord-reject-named-tag24',
@@ -186,12 +191,9 @@ const QUERY_RECORD_REJECT_HEX: Readonly<Record<(typeof QUERY_RECORD_REJECT_NAMES
   'queryrecord-inserted-map-b-seven': '81a16207',
   'queryrecord-inserted-id-map-b-seven': '82a35f6964b031313131313131313131313131313131a16207',
   'queryrecord-bin-idbytes': 'c4020102',
-  'queryrecord-reject-full-unknown-member': '8116820000c40481c4010102c0',
   'queryrecord-reject-full-duplicate-member': '8116820000c40481c4010100c40481c40101',
   'queryrecord-reject-full-named-slot': '81168100c40481a17801',
-  'queryrecord-reject-projection-unknown-member': '81168200008002c0',
   'queryrecord-reject-projection-duplicate-member': '8116820000800080',
-  'queryrecord-reject-result-unknown-member': '811882000702c0',
   'queryrecord-reject-result-duplicate-member': '81188200070008',
   'queryrecord-reject-result-trailing': '811881000707',
   'queryrecord-reject-tag24-binary-map-row': '8118810081c4010101',

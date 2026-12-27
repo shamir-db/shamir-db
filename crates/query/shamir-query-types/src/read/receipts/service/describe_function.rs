@@ -134,11 +134,21 @@ impl<'de> Visitor<'de> for DescribeFunctionStateVisitor {
         let mut kind: Option<u8> = None;
         let mut first: Option<String> = None;
         let mut second: Option<String> = None;
+        // Unconditional seen-set (#2618): a repeated member id is refused,
+        // known or unknown; an UNKNOWN id's whole value is drained with
+        // IgnoredAny and skipped (success replies only gain optional members).
+        let mut seen: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
         while let Some(key) = map.next_key::<StrictU8>()? {
             match key.0 {
                 0 if kind.is_none() => kind = Some(map.next_value::<StrictU8>()?.0),
                 1 if first.is_none() => first = Some(map.next_value::<String>()?),
                 2 if second.is_none() => second = Some(map.next_value::<String>()?),
+                other if other != 0 && other != 1 && other != 2 && seen.insert(other) => {
+                    // Old code refused any id outside {0, 1, 2}; the
+                    // compatibility contract now skips an unknown member's
+                    // value while still refusing a repeated id.
+                    let _: de::IgnoredAny = map.next_value()?;
+                }
                 _ => {
                     return Err(de::Error::custom(
                         "invalid or duplicate describe function state member",
@@ -208,7 +218,6 @@ mod numeric {
     };
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorDescribeFunction {
         pub name: String,
         pub lang: String,
@@ -247,7 +256,6 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorDescribeFunctionTier {
         pub tier: FunctionTierKind,
         pub mode: FunctionTierMode,
@@ -304,6 +312,10 @@ impl<'de> Visitor<'de> for FunctionValidatorReceiptVisitor {
     fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut op_kind: Option<u8> = None;
         let mut payload: Option<FunctionValidatorPayload> = None;
+        // Unconditional seen-set (#2618): a repeated member id is refused,
+        // known or unknown; an UNKNOWN id's whole value is drained with
+        // IgnoredAny and skipped (success replies only gain optional members).
+        let mut seen: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
         while let Some(key) = map.next_key::<StrictU8>()? {
             match key.0 {
                 0 if op_kind.is_none() => op_kind = Some(map.next_value::<StrictU8>()?.0),
@@ -316,6 +328,12 @@ impl<'de> Visitor<'de> for FunctionValidatorReceiptVisitor {
                         1 => FunctionValidatorPayload::ListValidators(map.next_value()?),
                         _ => return Err(de::Error::custom("unknown function receipt op-kind")),
                     });
+                }
+                other if other != 0 && other != 1 && seen.insert(other) => {
+                    // Old code refused any id outside {0, 1}; the
+                    // compatibility contract now skips an unknown member's
+                    // value while still refusing a repeated id.
+                    let _: de::IgnoredAny = map.next_value()?;
                 }
                 _ => {
                     return Err(de::Error::custom(

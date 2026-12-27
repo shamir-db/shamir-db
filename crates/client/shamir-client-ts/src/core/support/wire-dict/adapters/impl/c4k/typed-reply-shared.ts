@@ -451,7 +451,10 @@ export function readMember(reader: StrictReader, field: ReplyField, depth: numbe
         const count = reader.readArrayHeader();
         const items: unknown[] = [];
         for (let i = 0; i < count; i += 1) {
-          items.push(readFieldMap(reader, field.kind.doubleVecStruct, `${field.wire}[${i}]`, depth));
+          // Lane #2618(b): the array is a physical container — each
+          // element struct costs one budget level (the `fieldRuleVec`
+          // precedent).
+          items.push(readFieldMap(reader, field.kind.doubleVecStruct, `${field.wire}[${i}]`, depth - 1));
         }
         return items;
       }
@@ -462,7 +465,9 @@ export function readMember(reader: StrictReader, field: ReplyField, depth: numbe
       if ('struct' in field.kind) return readFieldMap(reader, field.kind.struct, field.wire, depth);
       const count = reader.readArrayHeader();
       const items: unknown[] = [];
-      for (let i = 0; i < count; i += 1) items.push(readFieldMap(reader, field.kind.vec, `${field.wire}[${i}]`, depth));
+      // Lane #2618(b): the array is a physical container — each element
+      // struct costs one budget level (the `fieldRuleVec` precedent).
+      for (let i = 0; i < count; i += 1) items.push(readFieldMap(reader, field.kind.vec, `${field.wire}[${i}]`, depth - 1));
       return items;
     }
   }
@@ -725,7 +730,9 @@ export function writeMember(writer: WireWriter, field: ReplyField, raw: unknown,
         if (raw === null || raw === undefined) { writer.writeNil(); return; }
         if (!Array.isArray(raw)) throw new TypeError(`QueryRecord member "${field.wire}" requires an array`);
         writer.writeArrayHeader(raw.length);
-        for (const item of raw) writeFieldMap(writer, field.kind.doubleVecStruct, item, depth);
+        // Lane #2618(b): the array is a physical container on the write
+        // side too (mirror of the read-side budget).
+        for (const item of raw) writeFieldMap(writer, field.kind.doubleVecStruct, item, depth - 1);
         return;
       }
       if ('custom' in field.kind) {
@@ -736,7 +743,9 @@ export function writeMember(writer: WireWriter, field: ReplyField, raw: unknown,
       if ('struct' in field.kind) return writeFieldMap(writer, field.kind.struct, raw, depth);
       if (!Array.isArray(raw)) throw new TypeError(`QueryRecord member "${field.wire}" requires an array`);
       writer.writeArrayHeader(raw.length);
-      for (const item of raw) writeFieldMap(writer, field.kind.vec, item, depth);
+      // Lane #2618(b): the array is a physical container on the write side
+      // too (mirror of the read-side budget).
+      for (const item of raw) writeFieldMap(writer, field.kind.vec, item, depth - 1);
       return;
     }
   }

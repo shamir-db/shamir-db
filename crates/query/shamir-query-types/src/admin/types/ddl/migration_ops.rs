@@ -208,15 +208,19 @@ pub enum ExportFailure {
 }
 
 /// Receipt for a successful `StartExport`.
+///
+/// Reply DTO under the #2618 compatibility contract: an unknown member is
+/// skipped (never echoed back); a duplicate member is still refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExportStartReceipt {
     pub export_id: String,
 }
 
 /// Receipt for `ExportStatus`: phase, progress counters, and outcome.
+///
+/// Reply DTO under the #2618 compatibility contract: an unknown member is
+/// skipped (never echoed back); a duplicate member is still refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExportStatusReceipt {
     pub export_id: String,
     pub phase: ExportPhase,
@@ -233,8 +237,10 @@ pub struct ExportStatusReceipt {
 }
 
 /// Receipt for `CancelExport`.
+///
+/// Reply DTO under the #2618 compatibility contract: an unknown member is
+/// skipped (never echoed back); a duplicate member is still refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExportCancelReceipt {
     pub cancelled: bool,
 }
