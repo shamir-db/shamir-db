@@ -4,7 +4,7 @@ name: trial-check
 # Lives only on the trial branch, never merged.
 on:
   push:
-    branches: [check-j]
+    branches: [check-k]
 
 permissions:
   contents: read
