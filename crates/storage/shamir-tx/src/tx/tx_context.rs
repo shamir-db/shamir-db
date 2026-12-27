@@ -676,29 +676,12 @@ impl TxContext {
             .is_some_and(|bound| Arc::ptr_eq(bound, mvcc))
     }
 
-    /// Release every Level-3 lock through the origin binding — works even
-    /// when the origin repository no longer resolves by its old name, since
-    /// the binding's `Arc`s keep the stores alive. `false` = no binding.
-    /// Idempotent: released keys are a no-op in `release_locks`.
-    pub async fn release_locked_keys_via_binding(&self) -> bool {
-        if self.locked_keys.is_empty() {
-            return true;
-        }
-        let Some(stores) = self.lock_stores.as_ref() else {
-            return false;
-        };
-        let mut by_table: TFxMap<u64, Vec<shamir_storage::types::RecordKey>> =
-            TFxMap::with_hasher(THasher::default());
-        self.locked_keys.iter_sync(|(token, key), _| {
-            by_table.entry(*token).or_default().push(key.clone());
-            true
-        });
-        for (token, keys) in &by_table {
-            if let Some(mvcc) = stores.read_sync(token, |_, mvcc| Arc::clone(mvcc)) {
-                mvcc.release_locks(self.tx_id.0, keys).await;
-            }
-        }
-        true
+    /// The origin store binding captured at `begin_tx` (`None` = no binding).
+    /// The binding's `Arc`s keep the stores alive even after the origin
+    /// repository no longer resolves by its old name, so cleanup through it
+    /// can neither strand the locks nor divert them into a re-created repo.
+    pub fn lock_stores(&self) -> Option<&RepoMvccStores> {
+        self.lock_stores.as_ref()
     }
 
     /// Record a unique-index guard for commit-time re-validation.

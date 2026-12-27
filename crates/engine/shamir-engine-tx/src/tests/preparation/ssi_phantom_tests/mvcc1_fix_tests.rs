@@ -440,3 +440,164 @@ async fn mvcc1_direct_insert_many_outside_range_does_not_abort_serializable_tx()
         result.err()
     );
 }
+
+/// #2665 — deferred batch completion on the direct `insert_many` path.
+///
+/// OLD ordering (bug): `set_versioned_many_append_only_no_wait` committed the
+/// batch's version guards INSIDE `MvccStore`, and the SSI footprint was
+/// recorded only AFTER the counter / index awaits. Inside that window the
+/// contiguous watermark already covered the batch maximum, so a Serializable
+/// snapshot could open AT the batch maximum (or between two versions of the
+/// batch) with NO footprint in the commit-write log: the tx's later commit
+/// window `(snapshot, last_committed]` excluded the batch, and a phantom
+/// conflict went undetected.
+///
+/// NEW ordering: the footprint is recorded and `last_committed` raised to the
+/// batch maximum BEFORE any of the batch's version guards commits; the
+/// sorted postings land and only then `DeferredBatchWrite::complete`
+/// publishes the versions. This test parks a writer at the
+/// `TEST_SSI_PRE_COMPLETION_HOOK` seam (strictly after footprint +
+/// publication, strictly before completion) and proves the window: footprint
+/// present, contiguous watermark still below the batch, a Serializable
+/// snapshot opened inside the window registering below the whole batch and
+/// already conflicting with the recorded footprint — and that tx later
+/// committing with a TableScan predicate aborts with `PhantomConflict`.
+///
+/// The `TEST_SSI_POST_POSTINGS_PRE_LAST_COMMIT_HOOK` seam then parks the
+/// writer again after the postings have settled every guard except the last:
+/// a second Serializable snapshot registers strictly BETWEEN two versions of
+/// the batch, still below `last_committed`, and conflicts too.
+#[tokio::test]
+async fn mvcc1_deferred_batch_footprint_visible_before_versions_snapshot_below_batch() {
+    let repo = make_repo();
+    repo.add_table_for_test(TableConfig::new("t"));
+    let tbl = repo.get_table("t").await.unwrap();
+    let table_token = table_token_for("t");
+    let gate = repo.tx_gate().await.unwrap();
+    let before = gate.last_committed();
+
+    let hook = std::sync::Arc::new(shamir_engine_table::PostBarrierPreWriteHook {
+        reached: std::sync::atomic::AtomicUsize::new(0),
+        resume: tokio::sync::Notify::new(),
+        armed: std::sync::atomic::AtomicBool::new(true),
+    });
+    shamir_engine_table::TEST_SSI_PRE_COMPLETION_HOOK
+        .set(std::sync::Arc::clone(&hook))
+        .expect("hook installed once per test process");
+
+    // Two-row batch: the OLD code could park a snapshot strictly BETWEEN the
+    // two versions (the watermark moved per guard.commit inside the store);
+    // the NEW code moves it once, at token completion.
+    let tbl_w = tbl.clone();
+    let writer = tokio::spawn(async move {
+        tbl_w
+            .insert_many(&[
+                InnerValue::Str("batch_row_1".into()),
+                InnerValue::Str("batch_row_2".into()),
+            ])
+            .await
+    });
+    while hook.reached.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    // Inside the window: the footprint (and its eager publication of the
+    // batch maximum) is visible BEFORE any version guard has committed.
+    assert!(
+        gate.commit_log_len() >= 1,
+        "footprint must be visible no later than the versions (#2665)"
+    );
+    assert!(
+        gate.last_committed() > before,
+        "footprint publication must have raised last_committed to the batch \
+         maximum before the guards commit"
+    );
+    // The contiguous watermark — what snapshot REGISTRATION reads — is
+    // still below the batch: no snapshot can open at the batch maximum,
+    // and the batch's versions are not yet visible.
+    assert_eq!(
+        gate.visible_floor(),
+        before,
+        "batch versions must not be settled while the writer is parked at \
+         the pre-completion seam"
+    );
+
+    // Serializable tx A opens its snapshot INSIDE the window: strictly below
+    // the whole batch — no snapshot at the batch maximum.
+    let (mut tx_a, snapshot) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
+    assert!(
+        snapshot.version() <= before,
+        "snapshot opened inside the pending window must register below the \
+         batch: got {} (batch starts above {before})",
+        snapshot.version()
+    );
+    tx_a.record_predicate_shared(PredicateDep::TableScan { table_token });
+    assert!(
+        gate.predicate_conflicts(&PredicateDep::TableScan { table_token }, snapshot.version()),
+        "footprint already conflicts with the snapshot below the batch"
+    );
+
+    // Second seam: install the hook BEFORE resuming the first so the writer
+    // parks again once the postings settled every guard except the last.
+    let second = std::sync::Arc::new(shamir_engine_table::PostBarrierPreWriteHook {
+        reached: std::sync::atomic::AtomicUsize::new(0),
+        resume: tokio::sync::Notify::new(),
+        armed: std::sync::atomic::AtomicBool::new(true),
+    });
+    shamir_engine_table::TEST_SSI_POST_POSTINGS_PRE_LAST_COMMIT_HOOK
+        .set(std::sync::Arc::clone(&second))
+        .expect("hook installed once per test process");
+
+    // Release the writer; it lands the postings and parks at the second seam.
+    hook.resume.notify_one();
+    while second.reached.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    // A Serializable tx opened now registers strictly BETWEEN two versions of
+    // the batch: above the watermark floor, below `last_committed` — and the
+    // already-recorded footprint still conflicts with it.
+    let (_tx_b, mid) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
+    assert!(
+        before < mid.version() && mid.version() < gate.last_committed(),
+        "mid-batch snapshot must register strictly between the batch's \
+         versions: {} vs window ({before}, {})",
+        mid.version(),
+        gate.last_committed()
+    );
+    assert!(
+        gate.predicate_conflicts(&PredicateDep::TableScan { table_token }, mid.version()),
+        "footprint must conflict with the snapshot registered inside the batch"
+    );
+
+    // Finish the batch; the token completion publishes the versions.
+    second.resume.notify_one();
+    let ids = writer.await.unwrap().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(
+        gate.last_committed() > before,
+        "token completion must advance the visible floor past the batch"
+    );
+
+    // The tx staged inside the window now commits: its commit window
+    // (snapshot, last_committed] contains the batch → phantom detected.
+    tbl.insert_tx(&InnerValue::Str("own_write".into()), Some(&mut tx_a))
+        .await
+        .unwrap();
+    let result = repo.commit_tx(tx_a).await;
+    match result {
+        Err(CommitError::PhantomConflict { dep }) => {
+            assert!(
+                dep.contains("TableScan"),
+                "dep summary should name TableScan: {dep}"
+            );
+        }
+        other => panic!(
+            "#2665: expected PhantomConflict(TableScan) for the snapshot taken \
+             inside the pending batch window, but got {:?}",
+            other
+                .map(|o| format!("Ok({:?})", o.commit_version))
+                .unwrap_or_else(|e| format!("Err({e})"))
+        ),
+    }
+}

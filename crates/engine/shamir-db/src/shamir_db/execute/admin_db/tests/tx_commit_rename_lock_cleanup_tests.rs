@@ -9,7 +9,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::dict::FieldResolver;
 use shamir_query_builder::filter::eq;
 use shamir_query_builder::query::Query;
-use shamir_query_builder::write::{doc, insert, update, UpdateReturnMode};
+use shamir_query_builder::write::{doc, Insert, Update, UpdateReturnMode};
 use shamir_query_types::read::{OpSlot, OutputSlot, QueryRecord};
 use shamir_query_types::write::DVal;
 
@@ -58,7 +58,7 @@ async fn seed(home: &ShamirDb, repo: &str, marker: &str) -> RepoScope {
     batch
         .try_insert(
             "ins",
-            insert("rows").row(doc().set("marker", marker).unwrap()),
+            Insert::with_repo(repo, "rows").row(doc().set("marker", marker).unwrap()),
             scope.resolver.as_ref(),
         )
         .unwrap();
@@ -70,6 +70,7 @@ async fn seed(home: &ShamirDb, repo: &str, marker: &str) -> RepoScope {
 
 /// One update batch: `marker: from -> to` in `repo`.
 fn update_batch(
+    repo: &str,
     scope: &RepoScope,
     from: &str,
     to: &str,
@@ -79,7 +80,7 @@ fn update_batch(
     batch
         .try_update(
             "upd",
-            update("rows")
+            Update::with_repo(repo, "rows")
                 .scoped(Rc::clone(&scope.resolver))
                 .where_(eq(scope.resolver.as_ref(), "marker", from).unwrap())
                 .set(doc().set("marker", to).unwrap())
@@ -93,7 +94,7 @@ async fn markers(home: &ShamirDb, repo: &str) -> Vec<String> {
     let scope = field_scope(home, "app", repo, &["marker"]).await;
     let mut read = Batch::new();
     read.scopes([scope.scope.clone()]);
-    read.try_query("q", Query::from("rows")).unwrap();
+    read.try_query("q", Query::with_repo(repo, "rows")).unwrap();
     let response = home
         .execute("app", &read.try_build().expect("read"))
         .await
@@ -121,7 +122,7 @@ async fn staged_update_tx(
         .tx_begin("app", repo, "pessimistic")
         .await
         .expect("begin");
-    let request = update_batch(&scope, from, to);
+    let request = update_batch(repo, &scope, from, to);
     home.tx_execute("app", &request, &mut tx)
         .await
         .expect("stage update");
@@ -139,7 +140,7 @@ async fn younger_takes_key(home: &ShamirDb, repo: &str, from: &str, to: &str) {
             .expect("younger begin");
         (tx, guard, scope)
     };
-    let request = update_batch(&scope, from, to);
+    let request = update_batch(repo, &scope, from, to);
     tokio::time::timeout(AWAIT_CAP, home.tx_execute("app", &request, &mut young))
         .await
         .expect("the stranded lock was released: the younger tx acquires the key")
@@ -168,6 +169,9 @@ async fn commit_after_rename_releases_locks_and_refuses() {
         .await
         .expect_err("refused");
     drop(guard);
+
+    // The aborted commit wrote nothing: the intended row still holds `v1`.
+    assert_eq!(markers(&home, "renamed").await, vec!["v1".to_string()]);
 
     younger_takes_key(&home, "renamed", "v1", "v3").await;
     assert_eq!(markers(&home, "renamed").await, vec!["v3".to_string()]);
@@ -216,6 +220,54 @@ async fn commit_into_recreated_name_is_refused_and_releases() {
     // The re-created repository is empty: nothing was committed into it.
     assert!(markers(&home, "main").await.is_empty());
     // The stranded lock was released: a younger pessimistic tx takes the key.
+    younger_takes_key(&home, "renamed", "v1", "v3").await;
+    assert_eq!(markers(&home, "renamed").await, vec!["v3".to_string()]);
+}
+
+/// Cancellation regression (#2665 item 3): dropping the commit future while
+/// its missing-repo cleanup release is SUSPENDED (the key's lock-state mutex
+/// held by the `test_hold_key_state_while` seam) must still free the lock —
+/// the armed [`crate::engine::tx::TxLockGuard`] finishes the release on a
+/// detached task. A younger pessimistic tx contending for the key acquires
+/// it within the cap.
+#[tokio::test]
+async fn dropped_commit_future_releases_locks_on_missing_repo() {
+    let home = fixture().await;
+    seed(&home, "main", "v1").await;
+
+    let (tx, guard, _scope) = staged_update_tx(&home, "main", "v1", "v2").await;
+    drop(guard);
+
+    // The first (only) locked record, routed through the tx's ORIGINAL
+    // store binding.
+    let mut first: Option<(u64, shamir_storage::types::RecordKey)> = None;
+    tx.locked_keys.iter_sync(|(token, key), _| {
+        first = Some((*token, key.clone()));
+        false
+    });
+    let (token, key) = first.expect("the staged update locked a record");
+    let store = tx
+        .lock_stores()
+        .and_then(|stores| stores.read_sync(&token, |_, mvcc| mvcc.clone()))
+        .expect("the tx keeps its origin store binding");
+
+    home.rename_repo_as("app", "main", "renamed", Actor::System)
+        .await
+        .expect("rename");
+
+    // Poll the commit future ONCE while the key's state mutex is held by the
+    // seam: it must suspend inside the release, then be dropped there — the
+    // deterministic cancellation point.
+    let mut commit = Box::pin(home.tx_commit("app", "main", tx));
+    store
+        .test_hold_key_state_while(key, async {
+            assert!(futures::poll!(commit.as_mut()).is_pending());
+            drop(commit);
+        })
+        .await;
+
+    // The cancelled commit's cleanup finished: the younger tx takes the key,
+    // and the aborted commit's write never landed.
     younger_takes_key(&home, "renamed", "v1", "v3").await;
     assert_eq!(markers(&home, "renamed").await, vec!["v3".to_string()]);
 }

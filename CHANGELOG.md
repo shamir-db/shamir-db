@@ -144,6 +144,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   from the `backup` block are unaffected (#2630).
 
 ### Fixed
+- A batched non-transactional insert (`insert_many`) could let a Serializable
+  transaction miss a phantom conflict: the batch's MVCC versions became
+  visible inside the storage layer before the write's predicate footprint was
+  recorded, so a Serializable snapshot could open at the batch maximum (or
+  between two versions of the batch) without the batch in its conflict
+  window — the transaction then serialized as if the rows were written after
+  it read them. The batch's versions are now published only after its index
+  postings and its serializability footprint have landed, and the footprint
+  is visible no later than the versions (#2665).
 - `DROP USER` no longer deletes from the directory when the target's
   ownership cannot be resolved. Previously, with a user-administration port
   installed but no principal resolver (or a resolver that did not know the

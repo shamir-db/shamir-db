@@ -85,18 +85,40 @@ fn fsync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
         // Empty / missing parent component: the entry lives in the cwd.
         _ => std::path::Path::new("."),
     };
-    // Test-only path-specific fault seam: a remaining budget for THIS path
-    // injects a failure at the syscall sites. Path-keyed, so tests that use
-    // distinct temp dirs never steal each other's faults; nothing arms it
-    // outside tests (no local / production use).
+    // Test-only path-specific fault seams live INSIDE the two helpers below:
+    // each returns the result of the real syscall, or of an injected
+    // io::Error, so both flow through the SAME `?` propagation — no cfg(test)
+    // branches here. Path-keyed, so tests that use distinct temp dirs never
+    // steal each other's faults; nothing arms them outside tests (no local /
+    // production use).
+    let dir_f = open_parent_dir(parent, path)?;
+    sync_parent_dir(&dir_f, path)
+}
+
+/// Open the directory holding the barrier target. Test-only seam: a
+/// remaining budget for THIS path injects `PermissionDenied` instead of the
+/// real `File::open` result — same `io::Result<File>` shape, same caller.
+#[cfg(unix)]
+fn open_parent_dir(parent: &std::path::Path, _path: &std::path::Path) -> std::io::Result<File> {
     #[cfg(test)]
-    if take_dir_sync_fault_for_test(path) {
+    if take_dir_open_fault_for_test(_path) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "injected WAL dir sync failure",
+            "injected WAL dir open failure",
         ));
     }
-    let dir_f = std::fs::File::open(parent)?;
+    std::fs::File::open(parent)
+}
+
+/// fsync an already-opened directory handle. Test-only seam: a remaining
+/// budget for THIS path injects `ErrorKind::Other` instead of the real
+/// `sync_all` result — same `io::Result<()>` shape, same caller.
+#[cfg(unix)]
+fn sync_parent_dir(dir_f: &File, _path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if take_dir_sync_fault_for_test(_path) {
+        return Err(std::io::Error::other("injected WAL dir sync failure"));
+    }
     dir_f.sync_all()
 }
 
@@ -107,17 +129,41 @@ fn fsync_parent_dir(_path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Remaining injected dir-sync failure budget per segment path (test-only;
-/// unix tests only — the barrier itself is unix-only). BTreeMap: a static
-/// needs a const initializer.
+/// Remaining injected dir-OPEN failure budget per segment path (test-only;
+/// unix tests only — the barrier itself is unix-only). Fails the directory
+/// `File::open` inside [`open_parent_dir`] with `PermissionDenied`.
+/// BTreeMap: a static needs a const initializer.
+#[cfg(all(test, unix))]
+static DIR_OPEN_FAILURES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Remaining injected dir-SYNC failure budget per segment path (test-only;
+/// unix tests only). Fails the `sync_all()` of the directory handle inside
+/// [`sync_parent_dir`] — AFTER the directory `File::open` has succeeded —
+/// with `ErrorKind::Other`, distinct from the open seam's kind.
 #[cfg(all(test, unix))]
 static DIR_SYNC_FAILURES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u32>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Consume one armed failure for `path` if any remains.
+/// Consume one armed dir-OPEN failure for `path` if any remains.
+#[cfg(all(test, unix))]
+fn take_dir_open_fault_for_test(path: &std::path::Path) -> bool {
+    take_dir_fault_for_test(&DIR_OPEN_FAILURES, path)
+}
+
+/// Consume one armed dir-SYNC failure for `path` if any remains.
 #[cfg(all(test, unix))]
 fn take_dir_sync_fault_for_test(path: &std::path::Path) -> bool {
-    let mut map = DIR_SYNC_FAILURES.lock().unwrap();
+    take_dir_fault_for_test(&DIR_SYNC_FAILURES, path)
+}
+
+/// Shared budget consumer for the two dir-barrier fault maps.
+#[cfg(all(test, unix))]
+fn take_dir_fault_for_test(
+    map: &std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u32>>,
+    path: &std::path::Path,
+) -> bool {
+    let mut map = map.lock().unwrap();
     match map.get_mut(path) {
         Some(budget) if *budget > 0 => {
             *budget -= 1;
@@ -127,7 +173,16 @@ fn take_dir_sync_fault_for_test(path: &std::path::Path) -> bool {
     }
 }
 
-/// Arm `times` dir-sync failures for the EXACT segment `path` (test-only).
+/// Arm `times` dir-OPEN failures for the EXACT segment `path` (test-only).
+#[cfg(all(test, unix))]
+pub(crate) fn arm_dir_open_failure_for_test(path: &std::path::Path, times: u32) {
+    DIR_OPEN_FAILURES
+        .lock()
+        .unwrap()
+        .insert(path.to_path_buf(), times);
+}
+
+/// Arm `times` dir-SYNC failures for the EXACT segment `path` (test-only).
 #[cfg(all(test, unix))]
 pub(crate) fn arm_dir_sync_failure_for_test(path: &std::path::Path, times: u32) {
     DIR_SYNC_FAILURES

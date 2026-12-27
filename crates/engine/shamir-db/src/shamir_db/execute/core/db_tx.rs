@@ -480,15 +480,18 @@ impl ShamirDb {
         // Resolve the store BEFORE the authorization gate: the caller has
         // already taken the context out of the parked transaction, so an early
         // return must release this transaction's Level-3 record locks itself —
-        // `InteractiveTx::drop` cannot (its context is gone). The release goes
-        // through the tx's ORIGINAL store binding (`begin_tx` captured the
-        // repo's per-table MVCC map): a rename re-keys the repo but shares the
-        // map, so the locks stay releasable even when the old name no longer
-        // resolves (B4).
+        // `InteractiveTx::drop` cannot (its context is gone). The release is
+        // armed over the tx's ORIGINAL store binding (`begin_tx` captured the
+        // repo's per-table MVCC map) via a [`TxLockGuard`]: a rename re-keys
+        // the repo but shares the map, so the locks stay releasable even when
+        // the old name no longer resolves (B4). The guard's own `release`
+        // await is cancellation-safe: if the future is dropped mid-release,
+        // the guard is still armed and its `Drop` finishes the release on a
+        // detached task instead of stranding the locks.
         let db = self.get_db(db_name);
         let repo = db.as_ref().and_then(|db| db.get_repo(repo_name));
         let Some(repo) = repo else {
-            tx.release_locked_keys_via_binding().await;
+            TxLockGuard::from_binding(&mut tx).release().await;
             let missing = if db.is_none() {
                 format!("Database '{}' not found", db_name)
             } else {
@@ -504,7 +507,7 @@ impl ShamirDb {
         // (fresh MVCC map). Refuse, releasing through the original binding —
         // the same identity rule the parked path enforces via `tx_gate`.
         if !tx.bound_to(repo.per_table_mvcc()) {
-            tx.release_locked_keys_via_binding().await;
+            TxLockGuard::from_binding(&mut tx).release().await;
             return Err(BatchError::QueryError {
                 alias: String::new(),
                 message: format!(

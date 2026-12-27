@@ -419,7 +419,10 @@ is no per-engine `cargo test test_<backend>` list anymore.
 | **Bounded RAM write-back cache with background flush** | `MemBufferStore` wrapper — opt-in via `BoxRepoFactory::membuffer` (the default disk stack is `ReadCached(Fjall)`) |
 
 The wrapper layers compose: `BoxRepoFactory::cached(fjall(path), mode)`
-yields `Cached → Fjall`; the default disk stack is `ReadCached → Fjall`
+yields `Cached → ReadCached → Fjall` — `fjall(path)` already includes the
+default read cache (`ReadCached`), so only `cached(fjall_raw(path), mode)`
+gives the two-layer `Cached → Fjall` stack. The default disk stack is
+`ReadCached → Fjall`
 (`MemBuffer → Fjall` only when `membuffer` is chosen explicitly).
 
 ### Memory Usage

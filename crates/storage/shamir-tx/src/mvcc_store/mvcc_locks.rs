@@ -265,6 +265,25 @@ impl MvccStore {
             }
         }
     }
+
+    /// Test seam (cancellation regressions): hold ONE key's lock-state mutex
+    /// (the same registry lease `release_locks` takes) while `done` runs, so
+    /// a test can suspend `release_locks` at a deterministic point and drop
+    /// the future that owns the release mid-await.
+    #[doc(hidden)]
+    pub async fn test_hold_key_state_while(
+        &self,
+        key: RecordKey,
+        done: impl std::future::Future<Output = ()>,
+    ) {
+        let Some(lease) = LockLease::acquire(&self.locks, key, false) else {
+            done.await;
+            return;
+        };
+        let state = lease.lock.state.lock().await;
+        done.await;
+        drop(state);
+    }
 }
 
 impl MvccStore {
