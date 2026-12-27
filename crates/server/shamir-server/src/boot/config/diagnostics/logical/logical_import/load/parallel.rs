@@ -83,8 +83,16 @@ pub(super) struct RunCounters {
     pub(super) active_names_peak: AtomicU64,
     /// Non-empty buffers visited by shared-budget flushes.
     pub(super) flush_visits: AtomicU64,
-    /// Peak unprocessed chunks of one repository during the run.
+    /// Peak live chunks of one repository during the run, counted by the
+    /// independent per-repository lifecycle counters (never from the
+    /// run-ahead semaphore, which cannot see a released permit held by a
+    /// still-processing chunk).
     pub(super) in_flight_peak: AtomicU64,
+    /// Chunks actually sent into a closed worker queue.
+    pub(super) closed_sends: AtomicU64,
+    /// `(projected bytes, row count)` of every chunk actually dispatched,
+    /// in dispatch order.
+    pub(super) chunk_trace: std::sync::Mutex<Vec<(usize, usize)>>,
 }
 
 #[cfg(not(test))]
@@ -143,10 +151,14 @@ pub(super) struct ParallelLoad {
 /// items of the dump), so a worker's typed refusal reports where in the
 /// whole artifact the record sits, not where it sits inside one worker. The
 /// permit is the chunk's slot of the repository's run-ahead bound; dropping
-/// the chunk releases it.
+/// the chunk releases it. The test-only lifecycle guard is declared BEFORE
+/// the permit so the counted slot drops first, and it counts the chunk from
+/// its dispatch until the worker drops it — including every early return.
 struct Chunk {
     repository: String,
     items: Vec<(u64, RecordItem)>,
+    #[cfg(test)]
+    _lifecycle: ChunkGuard,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -158,6 +170,10 @@ struct RepoChannel {
     pending_bytes: usize,
     /// Run-ahead slots of the repository: one acquired per sent chunk.
     permits: std::sync::Arc<Semaphore>,
+    /// Test-only per-repository live-chunk counter driving the independent
+    /// in-flight peak; production never touches it.
+    #[cfg(test)]
+    lifecycle: std::sync::Arc<AtomicU64>,
 }
 
 /// Read the artifact serially, demultiplex the record items to the fixed
@@ -306,6 +322,8 @@ async fn run_inner(
                 pending: Vec::new(),
                 pending_bytes: 0,
                 permits: std::sync::Arc::new(Semaphore::new(CHUNKS_IN_FLIGHT)),
+                #[cfg(test)]
+                lifecycle: std::sync::Arc::new(AtomicU64::new(0)),
             });
             // Preflush BEFORE the projected byte threshold: the buffer leaves
             // as a full chunk and the incoming row starts a fresh one, so a
@@ -475,24 +493,79 @@ impl Demux<'_> {
                 }
             }
         };
+        // Dispatch: the lifecycle guard counts this chunk from here until
+        // the worker drops it — including every early return — and feeds
+        // the per-run peak. It is independent of the semaphore above, so a
+        // released permit under a still-processing chunk stays counted.
         #[cfg(test)]
-        counters_in_flight(self._counters, slot);
-        match send_pending_chunk(repository, slot, self.worker_txs, unsent_bytes, permit).await {
-            Ok(()) => true,
-            Err(message) => {
-                outcome.queue_closed.get_or_insert(message);
+        let lifecycle = ChunkGuard::acquire(&slot.lifecycle, self._counters);
+        let chunk_bytes = slot.pending_bytes;
+        #[cfg(test)]
+        let chunk_rows = slot.pending.len();
+        let chunk = std::mem::take(&mut slot.pending);
+        slot.pending_bytes = 0;
+        // A full worker queue only backpressures the demultiplexer — the
+        // worker keeps draining its own queue, so this await cannot deadlock.
+        match self.worker_txs[slot.worker]
+            .send(Chunk {
+                repository: repository.to_owned(),
+                items: chunk,
+                #[cfg(test)]
+                _lifecycle: lifecycle,
+                _permit: permit,
+            })
+            .await
+        {
+            Ok(()) => {
+                *unsent_bytes = unsent_bytes.saturating_sub(chunk_bytes);
+                #[cfg(test)]
+                self._counters
+                    .chunk_trace
+                    .lock()
+                    .expect("chunk trace poisoned")
+                    .push((chunk_bytes, chunk_rows));
+                true
+            }
+            Err(_) => {
+                // The undeliverable chunk is dropped here, releasing the
+                // lifecycle guard and the run-ahead permit with it.
+                #[cfg(test)]
+                self._counters.closed_sends.fetch_add(1, Ordering::Relaxed);
+                outcome.queue_closed.get_or_insert(format!(
+                    "record loader for '{repository}' stopped accepting chunks"
+                ));
                 false
             }
         }
     }
 }
 
+/// Test-only RAII guard carried inside a [`Chunk`]: it holds one unit of the
+/// repository's independent live-chunk counter from dispatch until the
+/// chunk is dropped by the worker (or by a failed send), whatever the
+/// worker's control flow. Declared before the permit field so it drops
+/// first. Never compiled into production.
 #[cfg(test)]
-fn counters_in_flight(counters: &RunCounters, slot: &RepoChannel) {
-    let unprocessed = CHUNKS_IN_FLIGHT - slot.permits.available_permits();
-    counters
-        .in_flight_peak
-        .fetch_max(unprocessed as u64, Ordering::Relaxed);
+struct ChunkGuard {
+    live: std::sync::Arc<AtomicU64>,
+}
+
+#[cfg(test)]
+impl ChunkGuard {
+    fn acquire(live: &std::sync::Arc<AtomicU64>, counters: &RunCounters) -> Self {
+        let now = live.fetch_add(1, Ordering::Relaxed) + 1;
+        counters.in_flight_peak.fetch_max(now, Ordering::Relaxed);
+        Self {
+            live: std::sync::Arc::clone(live),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ChunkGuard {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Flush every non-empty active buffer once, under the demultiplexer's
@@ -528,30 +601,6 @@ async fn flush_active(
     for name in remaining {
         active.mark(&name);
     }
-}
-
-async fn send_pending_chunk(
-    repository: &str,
-    slot: &mut RepoChannel,
-    worker_txs: &[mpsc::Sender<Chunk>],
-    unsent_bytes: &mut usize,
-    permit: OwnedSemaphorePermit,
-) -> Result<(), String> {
-    let chunk_bytes = slot.pending_bytes;
-    let chunk = std::mem::take(&mut slot.pending);
-    slot.pending_bytes = 0;
-    // A full worker queue only backpressures the demultiplexer — the worker
-    // keeps draining its own queue, so this await cannot deadlock.
-    worker_txs[slot.worker]
-        .send(Chunk {
-            repository: repository.to_owned(),
-            items: chunk,
-            _permit: permit,
-        })
-        .await
-        .map_err(|_| format!("record loader for '{repository}' stopped accepting chunks"))?;
-    *unsent_bytes = unsent_bytes.saturating_sub(chunk_bytes);
-    Ok(())
 }
 
 /// One repository's completed load: its interner (final persist runs in the

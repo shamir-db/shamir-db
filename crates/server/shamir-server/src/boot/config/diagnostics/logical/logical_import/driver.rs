@@ -394,7 +394,7 @@ async fn import_into_stage(
         return Err(LogicalImportError::InputChanged);
     }
     let receipt = Receipt {
-        artifact_sha256: artifact_digest,
+        artifact_sha256: hex(&artifact_digest),
         source_db: preflight.database.name.clone(),
         imported_db: loaded.db_name.clone(),
         schema_only: args.schema_only,
@@ -496,7 +496,7 @@ async fn retry_existing(
         late_replace();
     }
     if !receipt.matches(
-        &preflight.artifact_sha256,
+        &hex(&preflight.artifact_sha256),
         &preflight.database.name,
         &db_name,
         args.schema_only,
@@ -608,9 +608,13 @@ fn target_owner_ids(
     Ok(owners)
 }
 
-/// Lowercase hex SHA-256 over the whole artifact file (streamed, bounded by
-/// the cancellation reader).
-fn artifact_sha256(input: &Path, cancel: &CancellationToken) -> Result<String, LogicalImportError> {
+/// Raw 32-byte SHA-256 over the whole artifact file (streamed, bounded by
+/// the cancellation reader); hex is applied only where a digest is stored
+/// or matched against a receipt.
+fn artifact_sha256(
+    input: &Path,
+    cancel: &CancellationToken,
+) -> Result<[u8; 32], LogicalImportError> {
     let file = open_source_file(input)?;
     let mut hasher = sha2::Sha256::new();
     let mut reader = CancelledRead::new(file, cancel.clone());
@@ -622,10 +626,10 @@ fn artifact_sha256(input: &Path, cancel: &CancellationToken) -> Result<String, L
         }
         hasher.update(&chunk[..read]);
     }
-    Ok(hex(&hasher.finalize()))
+    Ok(hasher.finalize().into())
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
+fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

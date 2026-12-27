@@ -346,6 +346,29 @@ async fn oversized_row_forms_its_own_chunk_and_valid_inputs_load() {
     .await
     .unwrap();
     assert_eq!(loaded.records, 3, "all rows, including the oversized one");
+    // RED (#2758): every dispatched chunk's actual projected size and row
+    // count, from the per-run trace. The old append-then-flush chunking
+    // would have joined the two 3 MiB rows into one ~6 MiB chunk (2 rows,
+    // above the 4 MiB chunk budget) and still passed a records-only check.
+    let projected = |value_bytes: usize| {
+        record_item_bytes_for_test(&RecordItem {
+            repository: "main".into(),
+            table: "rows".into(),
+            raw_key: vec![0; 16],
+            value: LogicalValue::Bin(vec![0; value_bytes]),
+        })
+    };
+    let trace = counters.chunk_trace.lock().unwrap().clone();
+    let expected: [(usize, usize); 3] = [
+        (projected(3 * 1024 * 1024), 1),
+        (projected(3 * 1024 * 1024), 1),
+        (projected(10 * 1024 * 1024), 1),
+    ];
+    assert_eq!(
+        trace, expected,
+        "each dispatched chunk must carry exactly its own rows at their \
+         projected size"
+    );
     let unprocessed_peak = counters.in_flight_peak.load(Ordering::Relaxed);
     assert!(
         unprocessed_peak <= chunks_in_flight_for_test() as u64,
@@ -369,13 +392,16 @@ async fn oversized_row_forms_its_own_chunk_and_valid_inputs_load() {
 /// RED (#2758): with the run-ahead bound enforced, one repository streamed
 /// across several full chunks completes — the demultiplexer waits on the
 /// repository's permits instead of flooding the worker queue, and nothing
-/// deadlocks.
+/// deadlocks. The peak of unprocessed chunks is taken from the independent
+/// per-chunk lifecycle counters (a chunk counts from dispatch until the
+/// worker drops it), so the assertion is deterministic and not derived from
+/// the semaphore that enforces the same bound.
 #[tokio::test]
 async fn one_repository_streams_many_full_chunks_without_deadlock() {
     let root = tempfile::tempdir().unwrap();
     let repositories = vec!["main".to_owned()];
     let home = import_home(root.path(), &repositories).await;
-    let artifact = write_round_robin(root.path(), &[vec![("main", 600, 16 * 1024)]]);
+    let artifact = write_ordered(root.path(), &[("main", 600, 16 * 1024)]);
     let counters = RunCounters::default();
     let loaded = run_inner_for_test(
         &home,
@@ -394,14 +420,14 @@ async fn one_repository_streams_many_full_chunks_without_deadlock() {
         1,
         "one repository must hold exactly one active-name entry"
     );
-    let unprocessed_peak = counters.in_flight_peak.load(Ordering::Relaxed);
-    assert!(
-        unprocessed_peak >= 1,
-        "chunks must actually have been queued for the repository"
-    );
-    assert!(
-        unprocessed_peak <= chunks_in_flight_for_test() as u64,
-        "one repository held {unprocessed_peak} unprocessed chunks, above the permit bound"
+    // 600 records of ~16 KiB form three chunks; the demultiplexer dispatches
+    // the first two without ever yielding to the worker, so both are
+    // unprocessed when the third blocks on the run-ahead bound: exactly 2,
+    // never 1 (a too-early release) and never more (the permit bound).
+    let in_flight_peak = counters.in_flight_peak.load(Ordering::Relaxed);
+    assert_eq!(
+        in_flight_peak, 2,
+        "the lifecycle counter must see both dispatched chunks unprocessed"
     );
     let db = home.get_db("app").unwrap();
     let table = db.get_table("main", "rows").await.unwrap();
@@ -410,18 +436,20 @@ async fn one_repository_streams_many_full_chunks_without_deadlock() {
 
 /// RED-guard (#2760): when a worker dies on its typed refusal, later sends
 /// into its closed queue must not mask the typed cause — the worker failure
-/// found at join wins over the closed-queue message — and a second
-/// repository keeps the demultiplexer producing across the death.
+/// found at join wins over the closed-queue message. The fixture is
+/// canonically ordered (all of 'main', then all of 'second') because the dump writer refuses a descending `(repository, table, key)`
+/// stream; 'main' gets well more than four chunks (150 records of 160 KiB
+/// against the 4 MiB chunk budget ≈ 26 records per chunk), so the
+/// demultiplexer is still holding chunks for the dead worker's repository
+/// and actually sends into the closed queue.
 #[tokio::test]
 async fn worker_failure_beats_a_closed_queue_send_across_two_repositories() {
     let root = tempfile::tempdir().unwrap();
     let repositories = vec!["main".to_owned(), "second".to_owned()];
     let home = import_home(root.path(), &repositories).await;
-    // 'main' rows exceed the 128 KiB cap on their own; interleaved with
-    // 'second' rows so chunks of both repositories are in flight.
-    let artifact = write_round_robin(
+    let artifact = write_ordered(
         root.path(),
-        &[vec![("main", 60, 160 * 1024), ("second", 40, 16 * 1024)]],
+        &[("main", 150, 160 * 1024), ("second", 40, 16 * 1024)],
     );
     let counters = RunCounters::default();
     let error = run_inner_for_test(
@@ -440,6 +468,12 @@ async fn worker_failure_beats_a_closed_queue_send_across_two_repositories() {
         matches!(error, LogicalImportError::RecordTooLarge { .. }),
         "worker typed failure must win over the closed-queue message, got {error:?}"
     );
+    let closed_sends = counters.closed_sends.load(Ordering::Relaxed);
+    assert!(
+        closed_sends >= 1,
+        "at least one chunk must actually have been sent into the closed \
+         queue, got {closed_sends}"
+    );
 }
 
 /// RED (#2759): r1's first record is the SECOND record item of the artifact;
@@ -450,10 +484,7 @@ async fn record_too_large_reports_the_global_artifact_position() {
     let root = tempfile::tempdir().unwrap();
     let repositories = vec!["r0".to_owned(), "r1".to_owned()];
     let home = import_home(root.path(), &repositories).await;
-    let artifact = write_round_robin(
-        root.path(),
-        &[vec![("r0", 1, 150 * 1024), ("r1", 1, 400 * 1024)]],
-    );
+    let artifact = write_ordered(root.path(), &[("r0", 1, 150 * 1024), ("r1", 1, 400 * 1024)]);
     let error = run_inner_for_test(
         &home,
         "app",
@@ -646,39 +677,32 @@ fn write_records(
     })
 }
 
-/// Phases of `(repository, record count, value bytes)` written strictly
-/// round-robin within each phase, so several repositories accumulate unsent
-/// bytes at the same time — the shape the shared budget flush reacts to.
-fn write_round_robin(root: &Path, phases: &[Vec<(&str, usize, usize)>]) -> PathBuf {
+/// Canonical fixture: for each `(repository, record count, value bytes)`
+/// spec, all of that repository's records (ascending keys) before the next
+/// repository's — the stream the dump writer accepts (it refuses a
+/// descending `(repository, table, key)`).
+fn write_ordered(root: &Path, specs: &[(&str, usize, usize)]) -> PathBuf {
     let mut repositories: Vec<String> = Vec::new();
     let mut record_count = 0u64;
-    for phase in phases {
-        for (repository, count, _) in phase {
-            if !repositories.iter().any(|name| name == repository) {
-                repositories.push((*repository).to_owned());
-            }
-            record_count += *count as u64;
+    for (repository, count, _) in specs {
+        if !repositories.iter().any(|name| name == repository) {
+            repositories.push((*repository).to_owned());
         }
+        record_count += *count as u64;
     }
     write_dump(root, &repositories, record_count, |writer| {
-        for phase in phases {
-            let rounds = phase.iter().map(|(_, count, _)| *count).max().unwrap_or(0);
-            for round in 0..rounds {
-                for (repository, count, value_bytes) in phase {
-                    if round >= *count {
-                        continue;
-                    }
-                    let mut raw_key = vec![0; 16];
-                    raw_key[8..].copy_from_slice(&(round as u64).to_be_bytes());
-                    writer
-                        .write_item(&PortableItem::Record(RecordItem {
-                            repository: (*repository).to_owned(),
-                            table: "rows".into(),
-                            raw_key,
-                            value: LogicalValue::Bin(vec![0; *value_bytes]),
-                        }))
-                        .unwrap();
-                }
+        for (repository, count, value_bytes) in specs {
+            for ordinal in 0..*count {
+                let mut raw_key = vec![0; 16];
+                raw_key[8..].copy_from_slice(&(ordinal as u64).to_be_bytes());
+                writer
+                    .write_item(&PortableItem::Record(RecordItem {
+                        repository: (*repository).to_owned(),
+                        table: "rows".into(),
+                        raw_key,
+                        value: LogicalValue::Bin(vec![0; *value_bytes]),
+                    }))
+                    .unwrap();
             }
         }
     })

@@ -44,10 +44,11 @@ pub(crate) struct Preflight {
     /// `verify_input_unchanged`; idempotent retry: the receipt digest).
     pub(crate) records: BTreeMap<String, RecordSummary>,
     /// Whole-artifact SHA-256 over exactly the bytes the inventory stream
-    /// consumed. The driver rereads the artifact after validation and
+    /// consumed (raw digest; the driver hexes it where a receipt is written
+    /// or matched). The driver rereads the artifact after validation and
     /// refuses on a difference: an artifact swapped in after the load's
     /// input re-verification must never be receipted or published.
-    pub(crate) artifact_sha256: String,
+    pub(crate) artifact_sha256: [u8; 32],
 }
 
 /// Streaming per-table summary of one side of the validate comparison:
@@ -172,7 +173,7 @@ impl Preflight {
         }
         // The hashing borrow ends with the reader (dropped with the loop's
         // last item); the digest covers exactly the bytes the stream read.
-        let artifact_sha256 = super::super::driver::hex(&hasher.finalize());
+        let artifact_sha256: [u8; 32] = hasher.finalize().into();
         let preflight = inventory.finish(report, record_summaries, artifact_sha256)?;
         Ok(preflight)
     }
@@ -322,7 +323,7 @@ impl Inventory {
         self,
         report: DumpReport,
         records: BTreeMap<String, RecordSummary>,
-        artifact_sha256: String,
+        artifact_sha256: [u8; 32],
     ) -> Result<Preflight, LogicalImportError> {
         let database = self
             .database
