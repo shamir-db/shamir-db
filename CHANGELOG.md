@@ -160,8 +160,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   exactly, the way `SUM` already does, and the float total is scaled by a
   power of two when an addition would overflow, so the average of finite
   inputs stays finite whenever the quotient is representable. Mixed integer
-  and float inputs and grouped averages behave the same; `AVG` over no rows
-  is still `Null` (#2667).
+  and float inputs combine their integer digits before the single division —
+  a large integer beside a cancelling float no longer loses the offset (the
+  float subtotal's fractional remainder keeps ordinary float precision) —
+  and grouped averages behave the same; `AVG` over no rows is still `Null`
+  (#2667).
 - Full-text search now finds words written with a titlecase letter. A letter
   such as `ǅ` (U+01C5) is not an uppercase letter, so the tokenizer's fast
   path left a word containing only such letters unfolded: a document written

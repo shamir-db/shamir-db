@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 use num_bigint::BigInt;
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 
 use crate::query::filter::eval::compare_values;
 use crate::query::filter::numeric_cmp::cmp_i64_f64;
@@ -75,9 +75,14 @@ pub(in crate::query::read) enum AggState {
     /// averaged to Null). An exact integer subtotal DOES matter before the
     /// final division: 9_007_199_254_740_993 + (-9_007_199_254_740_992) = 1
     /// is exact in i64 but collapses to 0.0 in f64 accumulation. `finish`
-    /// divides each subtotal by the count separately and adds the two
-    /// quotients, so no intermediate ever re-overflows a representable
-    /// average.
+    /// combines the integer digits of both subtotals into one numerator
+    /// before the single division (the float total's integer part joins
+    /// the `BigInt` subtotal via `BigInt::from_f64(sum_f)` shifted by
+    /// the scale exponent) — so rounding cannot eat a cross-subtotal
+    /// cancellation. The float subtotal's fractional remainder is
+    /// folded in with ordinary f64 precision, and pure-integer /
+    /// pure-float aggregates take fast paths that keep a representable
+    /// average finite.
     Avg {
         sum_i: i64,
         sum_big: Option<BigInt>,
@@ -476,17 +481,41 @@ impl AggAccum {
                 if count == 0 {
                     QueryValue::Null
                 } else {
-                    // §B26: divide EACH subtotal by the count separately
-                    // before re-applying its scale, so no intermediate can
-                    // re-overflow a representable average, then add the
-                    // two quotients (exact subtotal first).
-                    let (ef, esc) = match sum_big {
-                        Some(big) => exact_to_scaled_f64(&big),
-                        None => (sum_i as f64, 1.0),
+                    let count_f = count as f64;
+                    // §B26: combine the integer digits of BOTH subtotals
+                    // exactly before the ONE division, so rounding cannot
+                    // eat a cancellation (e.g. Int(9_007_199_254_740_993)
+                    // and F64(-9_007_199_254_740_992.0) total exactly 1;
+                    // per-part division would round the integer subtotal
+                    // to f64 first and lose the offset).
+                    let avg = if sum_f == 0.0 {
+                        // Pure-integer fast path (exact i64/BigInt lane).
+                        let (f, sc) = match sum_big {
+                            Some(big) => exact_to_scaled_f64(&big),
+                            None => (sum_i as f64, 1.0),
+                        };
+                        (f / count_f) * sc
+                    } else if sum_i == 0 && sum_big.is_none() {
+                        // Pure-float fast path (nothing to combine); the
+                        // scaled subtotal keeps overflow away.
+                        (sum_f / count_f) * scale
+                    } else {
+                        // Mixed: the float total's integer digits join the
+                        // exact integer subtotal — `BigInt::from_f64(sum_f)`
+                        // (truncating) shifted by the scale exponent, never
+                        // an f64 `sum_f * scale` product that could
+                        // overflow. A non-finite float total (NaN/±inf) has
+                        // no representable integer part: Null. The
+                        // fractional remainder is folded back with float
+                        // precision relative to the scaled numerator.
+                        let Some(int_part) = BigInt::from_f64(sum_f) else {
+                            return QueryValue::Null;
+                        };
+                        let total = sum_big.unwrap_or_else(|| BigInt::from(sum_i))
+                            + (int_part << ((scale.to_bits() >> 52) - 1023));
+                        let (f, sc) = exact_to_scaled_f64(&total);
+                        ((f + sum_f.fract() * (scale / sc)) / count_f) * sc
                     };
-                    let exact_part = (ef / count as f64) * esc;
-                    let float_part = (sum_f / count as f64) * scale;
-                    let avg = exact_part + float_part;
                     if avg.is_finite() {
                         QueryValue::F64(avg)
                     } else {

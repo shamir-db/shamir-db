@@ -262,10 +262,6 @@ fn eviction_of_one_repository_leaves_and_reaches_the_others() {
 // replay below the eviction mark must not refill them.
 // ===========================================================================
 
-/// Each `cache_insert(.., None)` allocates a fresh `Arc<Option<..>>`, so
-/// `Arc::ptr_eq` already distinguishes the cached value from a duplicate
-/// insert's own Arc — no interner fixture is needed for identity checks.
-
 /// B10-2: an insert at or below the instance's eviction mark is refused —
 /// a resumed subscription replaying already-evicted history must not park
 /// the evicted versions back into either cache. Insert above the mark
@@ -339,15 +335,28 @@ fn b10_last_guard_drop_purges_instance_entries_and_mark() {
     deliver_cache_evict_up_to(db, 1);
     cache_insert(other, 1, 0, None);
 
+    // Before the drop: the deliver mark (1) blocks version 1 in the deliver
+    // cache, while the never-evicted version 2 stays live in both caches.
+    deliver_cache_insert(db, 1, 0, 0, 0, vec![0xDE, 0xAD]);
+    assert!(deliver_cache_get(db, 1, 0, 0, 0).is_none());
+    assert!(cache_get(db, 2, 0).is_some());
+    deliver_cache_insert(db, 2, 0, 0, 0, vec![2]);
+    assert!(deliver_cache_get(db, 2, 0, 0, 0).is_some());
+
     drop(guard);
     assert!(cache_get(db, 1, 0).is_none());
     assert!(cache_get(db, 2, 0).is_none());
     assert!(deliver_cache_get(db, 1, 0, 0, 0).is_none());
+    // The live version 2 is purged with the instance as well.
+    assert!(deliver_cache_get(db, 2, 0, 0, 0).is_none());
     // The neighbour instance is untouched.
     assert!(cache_get(other, 1, 0).is_some());
 
     // The mark was removed with the entries: an insert at the formerly
-    // evicted version caches again.
+    // evicted version caches again, with its own distinctive bytes.
+    deliver_cache_insert(db, 1, 0, 0, 0, vec![0xBE, 0xEF]);
+    let got = deliver_cache_get(db, 1, 0, 0, 0).expect("mark gone: version 1 caches again");
+    assert_eq!(got.as_slice(), &[0xBE, 0xEF]);
     cache_insert(db, 1, 0, None);
     assert!(cache_get(db, 1, 0).is_some());
 }

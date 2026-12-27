@@ -33,7 +33,7 @@ pub(crate) struct InstanceGuard {
 
 /// Register the calling bridge as an active handler of `repo_instance`.
 pub(crate) fn acquire_instance_guard(repo_instance: u64) -> InstanceGuard {
-    let mut entry = LIVE.entry_sync(repo_instance).or_insert(Weak::new());
+    let mut entry = LIVE.entry_sync(repo_instance).or_default();
     let live = entry.get().upgrade().unwrap_or_else(|| {
         let fresh = Arc::new(InstanceLive);
         *entry.get_mut() = Arc::downgrade(&fresh);

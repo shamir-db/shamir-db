@@ -165,10 +165,11 @@ fn avg_infinite_input_still_null() {
 }
 
 /// Floats FIRST, then integers that collapse in f64: the float lane is
-/// already active, but the integer subtotal must stay exact and be combined
-/// only at `finish`. Exact subtotal = 1, float subtotal = 1.5 → avg
-/// `1/3 + 1/2`. Red on the old code: the integers were rounded into the
-/// f64 sum (to `2^53` and `-2^53` → net 0), giving `0.5`.
+/// already active, but `finish` combines the subtotals EXACTLY before the
+/// single division. Exact subtotal = 1, float subtotal = 1.5 → total 2.5,
+/// avg `2.5/3` (one rounding, not a per-part sum that rounds twice). Red on
+/// the old code: the integers were rounded into the f64 sum (to `2^53` and
+/// `-2^53` → net 0), giving `0.5`.
 #[test]
 fn avg_float_first_then_cancelling_integers_keeps_exact_subtotal() {
     let interner = Interner::default();
@@ -177,10 +178,42 @@ fn avg_float_first_then_cancelling_integers_keeps_exact_subtotal() {
         make_int_record(&interner, 9_007_199_254_740_993),
         make_int_record(&interner, -9_007_199_254_740_992),
     ];
-    assert_eq!(
-        avg_over(&interner, &records),
-        QueryValue::F64(1.0 / 3.0 + 0.5)
-    );
+    assert_eq!(avg_over(&interner, &records), QueryValue::F64(2.5 / 3.0));
+}
+
+/// A mixed pair whose exact total (1) is NOT representable as the
+/// difference of the f64-rounded parts: the integer `9_007_199_254_740_993`
+/// rounds to `9_007_199_254_740_992.0` in f64, so combining after per-part
+/// division yields 0.0. Exact combination before the division yields
+/// `F64(0.5)`. Both row orders.
+#[test]
+fn avg_mixed_pair_totals_exactly_before_dividing() {
+    let interner = Interner::default();
+    let fwd = vec![
+        make_int_record(&interner, 9_007_199_254_740_993),
+        make_f64_record(&interner, -9_007_199_254_740_992.0),
+    ];
+    let rev = vec![
+        make_f64_record(&interner, -9_007_199_254_740_992.0),
+        make_int_record(&interner, 9_007_199_254_740_993),
+    ];
+    assert_eq!(avg_over(&interner, &fwd), QueryValue::F64(0.5));
+    assert_eq!(avg_over(&interner, &rev), QueryValue::F64(0.5));
+}
+
+/// Float cancellation BESIDE large integers: the float subtotal cancels to
+/// exactly 0 while the integer subtotal stays exact (`…993 + (…-992) = 1`);
+/// the combined numerator divides once. Four rows → `F64(0.25)`.
+#[test]
+fn avg_float_cancellation_beside_large_integers() {
+    let interner = Interner::default();
+    let records = vec![
+        make_f64_record(&interner, 9_007_199_254_740_992.0),
+        make_f64_record(&interner, -9_007_199_254_740_992.0),
+        make_int_record(&interner, 9_007_199_254_740_993),
+        make_int_record(&interner, -9_007_199_254_740_992),
+    ];
+    assert_eq!(avg_over(&interner, &records), QueryValue::F64(0.25));
 }
 
 /// Four finite `F64(1e308)` rows: the true total (4e308) overflows f64,
@@ -215,8 +248,9 @@ fn avg_empty_null_and_single_row_identity() {
 /// Grouped AVG over mixed Int/F64 values per group: integer inputs keep
 /// their exact subtotal even with floats present, and an overflowing float
 /// group must not become Null. Group `a` rows: two integers (exact sum 1)
-/// plus `F64(1.5)` → avg `1/3 + 1/2`; group `b` rows are two finite 1e308
-/// values (avg 1e308).
+/// plus `F64(1.5)` → total exactly 2.5, avg `2.5/3`; group `b` rows are two
+/// finite 1e308 values (avg 1e308); group `c` is the mixed pair whose exact
+/// total is 1 (avg 0.5) — rounding per part would give 0.0.
 #[test]
 fn grouped_avg_mixed_exact_and_overflow_groups() {
     let interner = Interner::default();
@@ -236,6 +270,8 @@ fn grouped_avg_mixed_exact_and_overflow_groups() {
         make("a", InnerValue::F64(1.5)),
         make("b", InnerValue::F64(1e308)),
         make("b", InnerValue::F64(1e308)),
+        make("c", InnerValue::Int(9_007_199_254_740_993)),
+        make("c", InnerValue::F64(-9_007_199_254_740_992.0)),
     ];
     let group_by = GroupBy {
         fields: vec![field_path(&interner, &["city"])],
@@ -258,16 +294,21 @@ fn grouped_avg_mixed_exact_and_overflow_groups() {
         &ctx,
     )
     .unwrap();
-    assert_eq!(result.len(), 2);
+    assert_eq!(result.len(), 3);
     assert_eq!(
         result[0]["avg_v"],
-        QueryValue::F64(1.0 / 3.0 + 0.5),
-        "group a avg must combine the exact integer subtotal with the float one"
+        QueryValue::F64(2.5 / 3.0),
+        "group a avg must combine the subtotals exactly before dividing"
     );
     assert_eq!(
         result[1]["avg_v"],
         QueryValue::F64(1e308),
         "group b avg must survive intermediate overflow"
+    );
+    assert_eq!(
+        result[2]["avg_v"],
+        QueryValue::F64(0.5),
+        "group c mixed pair must total exactly 1 before the division"
     );
 }
 
