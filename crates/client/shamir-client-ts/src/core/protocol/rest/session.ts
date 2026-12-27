@@ -19,8 +19,7 @@ import {
   TRANSIENT_STATUSES,
 } from '../../support/errors.js';
 import { responseError } from '../../visibility/errors.js';
-import { CURRENT_QUERY_LANG_VERSION, negotiateQueryVersion } from '../scram.js';
-import { QueryVersionIncompatibleError } from '../../support/errors.js';
+import { negotiateQueryVersion } from '../scram.js';
 import { RestClient, type RestFetch } from './client.js';
 import { requestDeadline } from '../../client/api/deadline.js';
 import { isRepeatable, refusedRequest } from '../../client/api/repeatable.js';
@@ -38,9 +37,14 @@ export interface RestSessionHost {
   control(request: object): Promise<Reply>;
   /**
    * Lower names to ids, encode, hand the bytes to `transport`, and decode and
-   * name the reply bytes.
+   * name the reply bytes. The REST session's negotiated major is stamped over
+   * the builder-embedded `query_version` constant.
    */
-  carry(request: object, transport: (body: Uint8Array) => Promise<Uint8Array>): Promise<Reply>;
+  carry(
+    request: object,
+    transport: (body: Uint8Array) => Promise<Uint8Array>,
+    queryVersion: number,
+  ): Promise<Reply>;
 }
 
 /** Options of `ShamirClient.openRestSession`. */
@@ -148,19 +152,12 @@ export class RestSession {
       ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
     });
     const expiresAtNs = u64(opened['expires_at_ns'], 'expiry');
-    // The REST reply announces the listener's query-version range (appended
-    // u8 members of `RestSessionOpened`); without a common major the session
-    // fails here, before the first request.
-    const serverMin = opened['query_version_min'];
-    const serverMax = opened['query_version_max'];
-    if (typeof serverMin !== 'number' || typeof serverMax !== 'number') {
-      throw new QueryVersionIncompatibleError(
-        CURRENT_QUERY_LANG_VERSION,
-        CURRENT_QUERY_LANG_VERSION,
-        typeof serverMin === 'number' ? serverMin : null,
-        typeof serverMax === 'number' ? serverMax : null,
-      );
-    }
+    // The REST reply announces the listener's query-version range (the two
+    // appended members of `RestSessionOpened`). They are decoder-optional
+    // `Option<u8>` — a grant without them decodes both members as `null`, and
+    // the open refuses with the typed error here, before the first request.
+    const serverMin = typeof opened['query_version_min'] === 'number' ? opened['query_version_min'] : null;
+    const serverMax = typeof opened['query_version_max'] === 'number' ? opened['query_version_max'] : null;
     const queryVersion = negotiateQueryVersion(serverMin, serverMax);
     return new RestSession(
       host, client, requestTimeoutMs, authority, expiresAtNs,
@@ -192,7 +189,7 @@ export class RestSession {
         requestNonce: nonces.slice(0, REST_NONCE_BYTES),
         requestTimeoutMs: requestDeadline(this.#requestTimeoutMs, request),
       });
-    });
+    }, this.queryVersion);
     const reply = await carried.catch((error: unknown) => {
       const refused = this.#pinned && error instanceof RestHttpError && TRANSIENT_STATUSES.has(error.status);
       if ((error instanceof RestUnknownOutcomeError || error instanceof RestHttpError)

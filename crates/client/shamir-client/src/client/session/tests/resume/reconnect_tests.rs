@@ -314,8 +314,8 @@ async fn legacy_scalar_grant_fails_the_reconnect_with_the_typed_error() {
         SERVER_VERSION,
         None,
     );
-    let (c2s_client, c2s_server) = duplex(64 * 1024);
-    let (s2c_client, s2c_server) = duplex(64 * 1024);
+    let (mut c2s_client, c2s_server) = duplex(64 * 1024);
+    let (mut s2c_client, s2c_server) = duplex(64 * 1024);
 
     let server_task = tokio::spawn(async move {
         let mut server_r = c2s_server;
@@ -366,13 +366,16 @@ async fn legacy_scalar_grant_fails_the_reconnect_with_the_typed_error() {
             None,
         )
         .await;
-    match result {
-        Err(ClientError::QueryVersionIncompatible {
+    let Err(error) = result else {
+        panic!("legacy scalar grant must fail the reconnect");
+    };
+    match error {
+        ClientError::QueryVersionIncompatible {
             client_min: 5,
             client_max: 5,
             server_min: None,
             server_max: Some(2),
-        }) => {}
+        } => {}
         other => panic!("expected QueryVersionIncompatible, got {other:?}"),
     }
     server_task.await.expect("server task");

@@ -1405,13 +1405,13 @@
       {
        "name": "query_version_min",
        "wire": "query_version_min",
-       "type": "u8",
+       "type": "Option<u8>",
        "serde": []
       },
       {
        "name": "query_version_max",
        "wire": "query_version_max",
-       "type": "u8",
+       "type": "Option<u8>",
        "serde": []
       }
      ]

@@ -164,8 +164,9 @@ mod unix_tests {
             .confirm(&confirm.challenge, &confirm.mac, now_ns)
             .expect("activation confirm");
         // The "legacy-grant" mode emulates a pre-#2618 peer: the shared slot
-        // is the old scalar with no announced range. Every other mode
-        // announces the range this client can accept.
+        // is the old scalar (no announced range), decoded by the client as
+        // `(scalar, None)`. Every other mode announces the range this client
+        // can accept.
         let legacy_grant = mode == "legacy-grant";
         let grant = SessionGrant {
             internal_identity: SessionIdentity::try_generate().expect("internal identity"),
@@ -174,8 +175,8 @@ mod unix_tests {
             generation_nonce: GenerationNonce::try_generate().expect("generation nonce"),
             connection_nonce: ConnectionNonce::try_generate().expect("connection nonce"),
             expires_at_ns: now_ns.saturating_add(3_600_000_000_000),
-            server_query_version: if legacy_grant { 0 } else { 5 },
-            server_min_query_version: legacy_grant.then_some(5),
+            server_query_version: 5,
+            server_min_query_version: (!legacy_grant).then_some(5),
             dictionaries: Vec::new(),
         };
         write_frame(
@@ -559,8 +560,9 @@ mod unix_tests {
 
     /// A pre-#2618 peer sends the legacy SCALAR grant (no announced range):
     /// the login must fail with the typed error instead of silently storing
-    /// the scalar. The harness cannot observe the wire afterwards, so only
-    /// the error is asserted here.
+    /// the scalar. The scalar decodes to `(scalar, None)`, so the refused
+    /// range is `None`/`Some(5)`. The harness cannot observe the wire
+    /// afterwards, so only the error is asserted here.
     #[tokio::test]
     async fn legacy_scalar_grant_fails_the_login_with_the_typed_error() {
         let temp = tempfile::TempDir::new().expect("temp dir");
@@ -577,7 +579,7 @@ mod unix_tests {
                 client_min: 5,
                 client_max: 5,
                 server_min: None,
-                server_max: Some(0),
+                server_max: Some(5),
             }) => {}
             other => panic!(
                 "expected QueryVersionIncompatible, got {:?}",

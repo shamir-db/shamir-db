@@ -351,7 +351,7 @@ export class ShamirClient {
       holder: this._holder,
       requestTimeoutMs: this.channel.requestTimeoutMs,
       control: (req) => this.channel.send(req),
-      carry: (req, transport) => this.channel.carry(req, transport),
+      carry: (req, transport, queryVersion) => this.channel.carry(req, transport, queryVersion),
     }, authority, options);
   }
 

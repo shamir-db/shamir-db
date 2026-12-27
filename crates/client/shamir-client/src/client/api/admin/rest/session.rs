@@ -31,6 +31,7 @@ use super::trust::pinned_connector;
 use crate::client::api::codec::decode_reply_of_any_version;
 use crate::client::api::request::execute_slot_check::check_batch_reply_slots;
 use crate::client::api::{encode_request_into, validate_records_for_ops};
+use crate::client::handshake::negotiate_query_version;
 use crate::client::transport::{build_connector, WssTrust};
 use crate::client::{effective_timeout, request_deadline, Client, DEFAULT_REQUEST_TIMEOUT};
 use crate::error::ClientError;
@@ -59,8 +60,8 @@ pub struct RestSession {
     /// is the server, not a proxy.
     pinned: bool,
     expires_at_ns: u64,
-    /// Query-language major negotiated on the connection that opened this
-    /// session (#2618); carried in every request body of the session.
+    /// Query-language major negotiated from the REST grant's OWN announced
+    /// range (#2618); stamped into every request body of this session.
     server_query_version: u8,
     next_request_id: AtomicU32,
     request_timeout: Option<Duration>,
@@ -133,16 +134,18 @@ impl Client {
             generation_nonce,
             certificate_sha256,
             expires_at_ns,
-            // The REST grant's OWN announced range is negotiated in a later
-            // step; the session carries the connection's negotiated major.
-            query_version_min: _,
-            query_version_max: _,
+            query_version_min,
+            query_version_max,
         } = reply
         else {
             return Err(ClientError::Protocol(
                 "expected RestSessionOpened response".into(),
             ));
         };
+        // The REST grant's OWN announced range is negotiated HERE, before the
+        // session is handed out, so an incompatible grant fails before the
+        // first REST request (#2618).
+        let server_query_version = negotiate_query_version(query_version_min, query_version_max)?;
         Ok(RestSession {
             authority: authority.to_owned(),
             audience,
@@ -153,7 +156,7 @@ impl Client {
             connector: pinned_connector(exact32(&certificate_sha256, "certificate hash")?)?,
             pinned: true,
             expires_at_ns,
-            server_query_version: self.server_query_version(),
+            server_query_version,
             next_request_id: AtomicU32::new(1),
             request_timeout: self.request_timeout,
         })
@@ -185,6 +188,12 @@ impl RestSession {
     /// Absolute session expiry (unix nanoseconds).
     pub fn expires_at_ns(&self) -> u64 {
         self.expires_at_ns
+    }
+
+    /// The query-language major negotiated from the REST grant's announced
+    /// range (#2618); stamped into every request body of this session.
+    pub fn query_version(&self) -> u8 {
+        self.server_query_version
     }
 
     /// `GET /shamir/v1/ping`. Unauthenticated: it only shows the listener

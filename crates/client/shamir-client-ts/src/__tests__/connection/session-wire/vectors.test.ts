@@ -262,9 +262,10 @@ function sampleSessionGrant(v: typeof framesVector): SessionGrant {
     generationNonce: array32(fixedStr('generation_nonce_hex', v)),
     connectionNonce: array32(fixedStr('connection_nonce_hex', v)),
     expiresAtNs: BigInt(fixedNum('expires_at_ns', v)),
-    // The frozen frame vectors carry the LEGACY scalar slot at position 7.
+    // The frozen frame vectors announce the range: the slot is the fixarray
+    // `[server_query_version_min, server_query_version]`.
     serverQueryVersion: fixedNum('server_query_version', v),
-    serverQueryVersionMin: null,
+    serverQueryVersionMin: fixedNum('server_query_version_min', v),
     dictionaries: [
       {
         database: fixedStr('dictionary_database', v),

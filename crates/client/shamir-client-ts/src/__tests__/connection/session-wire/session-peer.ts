@@ -199,7 +199,7 @@ export interface FakeClientOptions {
   serverQueryVersion?: number;
   /** Smallest announced major; `null` writes a legacy scalar slot. Default 1. */
   serverQueryVersionMin?: number | null;
-  /** Largest announced major; default `max(serverQueryVersion, 5)`. */
+  /** Largest announced major; default `serverQueryVersion ?? 5`. */
   serverQueryVersionMax?: number;
   expiresAtNs?: bigint;
   dictionaries?: DictionarySnapshot[];
@@ -234,7 +234,10 @@ export async function openFakeSessionClient(opts: FakeClientOptions = {}): Promi
   const internalIdentity = opts.internalIdentity ?? new Uint8Array(32).fill(0x63);
   const initialHandle = opts.initialHandle ?? SessionHandle.fromBytes(new Uint8Array(32).fill(0x62));
   const initialGeneration = opts.initialGeneration ?? 1n;
-  const serverQueryVersion = opts.serverQueryVersionMax ?? Math.max(opts.serverQueryVersion ?? 5, 5);
+  // The supplied scalar is announced as-is: clamping it here would rewrite a
+  // legacy test peer into a modern one (a supplied 4 must stay a 4 so a
+  // scalar-only grant refuses, and `serverQueryVersionMax` still wins).
+  const serverQueryVersion = opts.serverQueryVersionMax ?? opts.serverQueryVersion ?? 5;
   const serverQueryVersionMin = 'serverQueryVersionMin' in opts ? opts.serverQueryVersionMin ?? null : 1;
   const expiresAtNs = opts.expiresAtNs ?? BigInt(Date.now()) * 1_000_000n + 3600n * 1_000_000_000n;
   const dictionaries = opts.dictionaries ?? [];

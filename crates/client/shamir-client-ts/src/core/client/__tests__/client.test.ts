@@ -161,13 +161,14 @@ describe('ShamirClient.reconnect (unit, fake WS peer)', () => {
 
 describe('ShamirClient request bodies carry CURRENT_QUERY_LANG_VERSION', () => {
   /**
-   * Reconnect a client (v4 server) to obtain a real instance with a working
-   * readLoop, then exercise the request path under test.
+   * Reconnect a client whose peer announces the range `[1, 5]` (the common
+   * major 5 negotiates) to obtain a real instance with a working readLoop,
+   * then exercise the request path under test.
    */
   // No request deadline: these tests read the frame before they answer it, and
   // the peer's 250 ms default expires first on a loaded machine.
   async function resumeV2Client(): Promise<FakeClientSession> {
-    return openSession({ serverQueryVersion: 4, requestTimeoutMs: 0 });
+    return openSession({ serverQueryVersion: 5, requestTimeoutMs: 0 });
   }
 
   it('execute() sends query_version = CURRENT_QUERY_LANG_VERSION (not the stale 1)', async () => {
@@ -291,9 +292,10 @@ describe('ShamirClient request bodies carry CURRENT_QUERY_LANG_VERSION', () => {
 
 describe('ShamirClient — typed DbResponse::Error surface (Finding 2.1)', () => {
   // No request deadline: these tests read the frame before they answer it, and
-  // the peer's 250 ms default expires first on a loaded machine.
+  // the peer's 250 ms default expires first on a loaded machine. The announced
+  // range `[1, 5]` negotiates 5.
   async function resumeV2Client(): Promise<FakeClientSession> {
-    return openSession({ serverQueryVersion: 4, requestTimeoutMs: 0 });
+    return openSession({ serverQueryVersion: 5, requestTimeoutMs: 0 });
   }
 
   it('rejects with a typed ShamirDbError carrying code + retryable=false for a fatal code', async () => {
@@ -416,7 +418,7 @@ describe('ShamirClient — request/connect timeouts (Finding 2.2)', () => {
   it('rejects a never-answered request with a retryable ShamirTimeoutError', async () => {
     vi.useFakeTimers();
     try {
-      const session = await openSession({ requestTimeoutMs: 50, serverQueryVersion: 4 });
+      const session = await openSession({ requestTimeoutMs: 50, serverQueryVersion: 5 });
       const { client } = session;
 
       // ping() never gets a response — the client-side deadline must fire.

@@ -88,10 +88,12 @@ async fn logout_drops_the_rest_session_and_its_nonces() {
     else {
         panic!("expected RestSessionOpened, got {reply:?}");
     };
-    // The reply carries the range passed through `RestControl`.
+    // The reply carries the range passed through `RestControl`; the
+    // server ALWAYS sends both members.
+    let (expected_min, expected_max) = shamir_sync::version::query_version_range();
     assert_eq!(
         (query_version_min, query_version_max),
-        shamir_sync::version::query_version_range()
+        (Some(expected_min), Some(expected_max))
     );
     let reply = handler.rest_reply(&row, &issue_rest_nonces(3));
     assert!(

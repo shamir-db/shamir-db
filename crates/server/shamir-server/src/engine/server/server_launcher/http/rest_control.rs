@@ -83,8 +83,8 @@ impl RestControl {
             generation_nonce: grant.generation_nonce.as_bytes().to_vec(),
             certificate_sha256: self.certificate_sha256.to_vec(),
             expires_at_ns: grant.created_at_ns.saturating_add(SESSION_ABSOLUTE_TTL_NS),
-            query_version_min: grant.query_version_min,
-            query_version_max: grant.query_version_max,
+            query_version_min: Some(grant.query_version_min),
+            query_version_max: Some(grant.query_version_max),
         }
     }
 

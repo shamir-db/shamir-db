@@ -36,10 +36,16 @@ A variant or field has the number in its `id` (or `numeric_id`) where the dictio
 
 ## Success replies within one query-version major (compatibility contract)
 
-This is the normative compatibility contract for one query-version major; the
-observed coverage in the code today is the reply id 20 records (buffer
-configuration GET/SET/ALTER), one instance of the skip rule below, until the
-contract lands for the remaining replies.
+This is the normative compatibility contract for one query-version major. The
+observed coverage in the code today is broader than a single reply: both
+implementations already read the numeric root reply payloads this way — the
+TypeScript typed-reply reader skips unknown member ids within the depth
+budget and refuses duplicate ones
+(`crates/client/shamir-client-ts/src/core/support/wire-dict/adapters/impl/c4k/typed-reply-shared.ts`),
+and the Rust numeric payload structs ignore unknown map keys, while serde's
+derived decode refuses a duplicated member. The two `query_version_*` members
+the reply id 33 `RestSessionOpened` gained are concrete instances of the
+optional-addition rule below.
 
 A success reply is read leniently toward additions and strictly toward
 corruption. Leniently: an unknown optional member is skipped — including

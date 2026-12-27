@@ -522,7 +522,8 @@ test('session, envelope and deadline reasons are typed; only a refusal before ex
   }
 });
 
-test('a query-version mismatch parses with both ranges; a missing bound is null', async () => {
+test('a query-version mismatch is refused at connect with both ranges; a missing bound is null', async () => {
+  const options = { host: '127.0.0.1', port: 1, username: 'u', password: SECRET };
   const cases = [
     ['query_version_incompatible:2:4:1:3', 2, 4, 1, 3],
     ['query_version_incompatible:2:4:none:3', 2, 4, null, 3],
@@ -531,7 +532,7 @@ test('a query-version mismatch parses with both ranges; a missing bound is null'
   try {
     for (const [reason, clientMin, clientMax, serverMin, serverMax] of cases) {
       nativeFailure = reason;
-      await assert.rejects(() => new wrapper.ShamirClient().ping(), error => {
+      await assert.rejects(() => wrapper.ShamirClient.connectPlain(options), error => {
         assert.ok(error instanceof wrapper.QueryVersionIncompatibleError);
         assert.equal(error.name, 'QueryVersionIncompatibleError');
         assert.equal(error.code, 'query_version_incompatible');

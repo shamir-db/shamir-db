@@ -17,8 +17,9 @@ fn pin_hex(pin: &[u8; 32]) -> String {
 }
 
 /// The server's announced query-version slot rendered for the message:
-/// the `[min,max]` range, or the fact that none was announced.
-fn server_slot(min: Option<u8>, max: Option<u8>) -> String {
+/// the `[min,max]` range, or the fact that none was announced. Takes the
+/// `&Option<u8>` bindings the `#[error(...)]` match arms hold.
+fn server_slot(min: &Option<u8>, max: &Option<u8>) -> String {
     match (min, max) {
         (Some(min), Some(max)) => format!("[{min},{max}]"),
         _ => "no query-version range".to_owned(),

@@ -13,6 +13,7 @@ import type { SubscriptionRouter } from '../../../client/subscription-router.js'
 import { MacHolderSigner } from '../../../../session-wire/credential.js';
 import { DictionaryCache } from '../../../support/dictionary/dictionary-cache.js';
 import { encodeDbResponse } from '../../../support/wire-dict/root/response.js';
+import { decodeDbReply } from '../../../support/wire-dict/adapters/impl/c4d/bridge/db-bridge.js';
 import type { WsFramer } from '../../framing.js';
 import type { Platform } from '../../../support/platform.js';
 import {
@@ -162,8 +163,19 @@ describe('RestSession', () => {
     const rawControl = opened.control.bind(host);
     opened.control = async (r: object) => {
       const reply = await rawControl(r);
+      if ((reply as { kind?: string }).kind !== 'rest_session_opened') return reply;
+      // A grant that announces no range: the reply LACKS the two optional
+      // members. The REAL reply path is exercised — the five-member value is
+      // encoded and decoded again through the production reply decoder the
+      // channel uses (`decodeDbReply`), so the decoded object is what the
+      // host hands to `RestSession.open`.
       const { query_version_min: _min, query_version_max: _max, ...legacy } = reply;
-      return legacy;
+      const decoded = decodeDbReply(encodeDbResponse(legacy as { kind: string }));
+      // The members are decoder-optional `Option<u8>`: absent decodes as
+      // `null`, never the `missing struct field` decode error.
+      expect(decoded['query_version_min']).toBe(null);
+      expect(decoded['query_version_max']).toBe(null);
+      return decoded;
     };
     let threw: unknown;
     try {
@@ -174,6 +186,25 @@ describe('RestSession', () => {
     expect(threw).toBeInstanceOf(QueryVersionIncompatibleError);
     expect((threw as { code: string }).code).toBe('query_version_incompatible');
     expect((threw as { serverMin: number | null }).serverMin).toBe(null);
+  });
+
+  it('stamps the REST major on a generically carried request', async () => {
+    // `RestSessionHost.carry` is the seam: `RestSession.request` passes the
+    // session's negotiated major so the carrier stamps it over whatever the
+    // builder embedded (`execute` embeds it explicitly; every other carried
+    // request relies on the stamp).
+    let carriedVersion: number | undefined;
+    const host: RestSessionHost = {
+      ...fakeHost([]),
+      async carry(request, transport, queryVersion) {
+        carriedVersion = queryVersion;
+        const reply = await transport(new TextEncoder().encode((request as { op: string }).op));
+        return { kind: 'pong', bytes: reply };
+      },
+    };
+    const rest = await RestSession.open(host, AUTHORITY, { fetch: replying([]) });
+    await rest.request({ op: 'execute', query_version: 1, db: 'app', batch: {} });
+    expect(carriedVersion).toBe(5);
   });
 
   it('surfaces a refused nonce as the server error and sends nothing', async () => {

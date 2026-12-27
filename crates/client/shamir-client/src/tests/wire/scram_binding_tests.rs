@@ -4,8 +4,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use crate::client::handshake::{run_scram, ScramOutcome, ScramRequest};
 use crate::client::transport::{ChannelBinding, WireAuthInit, WireChallenge, WireClientProof};
+use crate::client::{run_scram, ScramOutcome, ScramRequest};
 use crate::error::{ClientError, IdentityFailure};
 use shamir_connect::common::credential::HolderKind;
 use shamir_connect::common::crypto::{sha256, Ed25519Keypair};
@@ -649,18 +649,22 @@ async fn scram_completes_with_ws_browser_binding() {
 
 // ── #2618 regressions: the grant slot is a negotiated range ────────────────
 
-const PLAIN_BINDING: (TransportKind, BindingMode, [u8; 32], ChannelBinding) = (
-    TransportKind::Unix,
-    BindingMode::None,
-    [0u8; 32],
-    ChannelBinding::ipc(),
-);
+/// `ChannelBinding::ipc()` is not a `const fn`, so the plain shape is built
+/// by this helper instead of a `const`.
+fn plain_binding() -> (TransportKind, BindingMode, [u8; 32], ChannelBinding) {
+    (
+        TransportKind::Unix,
+        BindingMode::None,
+        [0u8; 32],
+        ChannelBinding::ipc(),
+    )
+}
 
 /// A server with a HIGHER ceiling still logs in: the negotiated major is the
 /// highest common version, here the client's own max.
 #[tokio::test]
 async fn scram_with_a_higher_server_ceiling_negotiates_the_client_max() {
-    let (kind, mode, exporter, binding) = PLAIN_BINDING;
+    let (kind, mode, exporter, binding) = plain_binding();
     let outcome = run_binding_slot(kind, mode, exporter, binding, GrantSlot::Range(5, 9))
         .await
         .expect("overlapping range must log in");
@@ -671,7 +675,7 @@ async fn scram_with_a_higher_server_ceiling_negotiates_the_client_max() {
 /// server [2,7] negotiates 5.
 #[tokio::test]
 async fn scram_with_overlapping_ranges_negotiates_the_highest_common() {
-    let (kind, mode, exporter, binding) = PLAIN_BINDING;
+    let (kind, mode, exporter, binding) = plain_binding();
     let outcome = run_binding_slot(kind, mode, exporter, binding, GrantSlot::Range(2, 7))
         .await
         .expect("overlapping range must log in");
@@ -682,10 +686,11 @@ async fn scram_with_overlapping_ranges_negotiates_the_highest_common() {
 /// ranges — before any request could be sent.
 #[tokio::test]
 async fn scram_with_disjoint_ranges_fails_with_the_typed_error() {
-    let (kind, mode, exporter, binding) = PLAIN_BINDING;
-    let error = run_binding_slot(kind, mode, exporter, binding, GrantSlot::Range(2, 4))
-        .await
-        .expect_err("disjoint range must refuse the login");
+    let (kind, mode, exporter, binding) = plain_binding();
+    let outcome = run_binding_slot(kind, mode, exporter, binding, GrantSlot::Range(2, 4)).await;
+    let Err(error) = outcome else {
+        panic!("disjoint range must refuse the login");
+    };
     assert!(matches!(
         error,
         ClientError::QueryVersionIncompatible {
@@ -702,10 +707,11 @@ async fn scram_with_disjoint_ranges_fails_with_the_typed_error() {
 /// decodes to the same `min = None` shape the nil slot produces).
 #[tokio::test]
 async fn scram_with_a_legacy_scalar_grant_fails_with_the_typed_error() {
-    let (kind, mode, exporter, binding) = PLAIN_BINDING;
-    let error = run_binding_slot(kind, mode, exporter, binding, GrantSlot::Scalar(2))
-        .await
-        .expect_err("legacy scalar grant must refuse the login");
+    let (kind, mode, exporter, binding) = plain_binding();
+    let outcome = run_binding_slot(kind, mode, exporter, binding, GrantSlot::Scalar(2)).await;
+    let Err(error) = outcome else {
+        panic!("legacy scalar grant must refuse the login");
+    };
     assert!(matches!(
         error,
         ClientError::QueryVersionIncompatible {

@@ -35,9 +35,12 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   `query_version_incompatible` in TypeScript and Node).
 - Breaking: clients now refuse servers that do not announce a query-version
   range; such servers can no longer be connected to.
-- Breaking: the REST `rest_session_opened` reply gained two required members,
-  `query_version_min` and `query_version_max`; older REST clients reading this
-  reply must be updated together with the server.
+- Breaking: the REST `rest_session_opened` reply gained two members carrying
+  the announced supported query-language range, `query_version_min` and
+  `query_version_max`. A server conforming to this release always sends both;
+  as additions to a success reply, a reply without them still decodes, and the
+  Rust, TypeScript and Node clients refuse such a grant with the typed
+  `query_version_incompatible` error before the first REST request.
 
 ### Added
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist

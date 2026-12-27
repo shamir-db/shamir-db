@@ -388,6 +388,30 @@ describe('root codec slice: exhaustive unit variants', () => {
       expect(hexOf(encodeOf(type)(decoded))).toBe(hexOf(bytes));
     }
   });
+
+  it('the optional query-version members of rest_session_opened are not required on decode', () => {
+    // A grant WITHOUT the two range members (a peer that announces nothing):
+    // the members are decoder-optional `Option<u8>`, so encoding the
+    // five-member value must succeed and the REAL decoder must yield both
+    // members `null` — never the `missing struct field` decode error.
+    const fiveMembers: Record<string, unknown> = {
+      kind: 'rest_session_opened',
+      handle: new Uint8Array(32).fill(1),
+      generation: 2,
+      generation_nonce: new Uint8Array(32).fill(3),
+      certificate_sha256: new Uint8Array(32).fill(4),
+      expires_at_ns: 5000,
+    };
+    const bytes = encodeOf('DbResponse')(fiveMembers);
+    const decoded = decodeOf('DbResponse')(bytes);
+    expect(decoded['query_version_min']).toBe(null);
+    expect(decoded['query_version_max']).toBe(null);
+    // The production encoder writes every member its `skip_serializing_if`
+    // does not skip (`root/payload.ts`): a plain `Option` `None` is written
+    // as nil, so the decoded value re-encodes byte for byte to the canonical
+    // seven-member form of the `dbresponse-rest-session-opened` vector row.
+    expect(hexOf(encodeOf('DbResponse')(decoded))).toBe(hexOf(bytes));
+  });
 });
 
 describe('root codec slice: unknown map identifier', () => {
