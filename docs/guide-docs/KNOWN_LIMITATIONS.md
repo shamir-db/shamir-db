@@ -404,13 +404,28 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   earlier build keeps its split entries until it is dropped and created again.
   Tokens are compared as written, without Unicode normalisation: composed and
   decomposed forms of the same word are different tokens.
-- **Vector tombstones are never compacted and vectors are stored twice.** A
-  non-quantized vector index holds each live vector both in the HNSW graph and
-  in a lookup map — roughly 8 × `dim` bytes per live vector plus 4 × `dim`
-  bytes per tombstone, excluding graph, map and allocator overhead. The
-  compaction that would drop tombstones is not wired into any production path,
-  and the rebuild at a restart that drops them is not a guaranteed or
-  scheduled cleanup mechanism (see `docs/guide-docs/guide/06-search.md` §11).
+- **A vector index with SQ8 compression skips online compaction: deleted and
+  replaced nodes are invisible to search but keep occupying graph memory.**
+  A restart does not reclaim those nodes if it restores a valid snapshot; an
+  actual rebuild clears them. On churn-heavy workloads plan to drop and
+  recreate the index during a maintenance window (index builds block
+  writers), or use plain HNSW, which can compact automatically.
+  Vectors are stored twice: each live vector is held both in the HNSW
+  graph and in a lookup map — roughly 8 × `dim` bytes per live vector
+  plus 4 × `dim` bytes per tombstone, excluding graph, map and allocator
+  overhead (see `docs/guide-docs/guide/06-search.md` §11). This accounting
+  applies to the non-quantized f32 graph, not the fitted SQ8 payload.
+- **The online HNSW graph and metadata snapshot is collected without
+  stopping writers, so a restored snapshot can disagree with the records.**
+  After a restore the graph may lag the last committed writes: searches
+  can miss recently inserted rows or, when the graph is inconsistent,
+  miss candidates or return wrong nearest-neighbour results.
+  Some of the missing writes are repaired by delta replay; no permanent
+  loss of a committed row has been confirmed, but a snapshot alone is not
+  a durability guarantee. If searches after a restart disagree with what the
+  table holds, check the records themselves, then drop and recreate the vector
+  index: it is rebuilt from the records. See
+  `docs/dev-artifacts/design/vector-snapshot-consistency.md`.
 - **Ranked search reads every entry of each query word.** The entries are not
   counted in the rows a request examined and have no limit of their own; a query
   holds at most 1024 different words.

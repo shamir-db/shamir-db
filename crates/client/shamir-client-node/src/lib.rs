@@ -13,7 +13,7 @@
 //! JavaScript sees:
 //!
 //! ```js
-//! const { ShamirClient } = require('shamir-client');
+//! const { ShamirClient } = require('@shamir/client-node');
 //!
 //! const client = await ShamirClient.connect({
 //!   host: '127.0.0.1',
