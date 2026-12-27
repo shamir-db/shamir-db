@@ -469,6 +469,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             &change.op,
                         ) {
                             tracing::trace!(
+                                sub_id,
                                 repo = %repo,
                                 commit_version = event.commit_version,
                                 table = ?change.table,
@@ -555,6 +556,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             bytes_ref,
                         ) {
                             tracing::debug!(
+                                sub_id,
                                 repo = %repo,
                                 commit_version = event.commit_version,
                                 table = ?change.table,
@@ -589,6 +591,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                         }
                         if !try_push_event_gated(gate, push, sub_id, seq, &data).await {
                             tracing::warn!(
+                                sub_id,
                                 repo = %repo,
                                 commit_version = event.commit_version,
                                 "event push failed; closing the subscription",
@@ -596,6 +599,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             return false;
                         }
                         tracing::debug!(
+                            sub_id,
                             repo = %repo,
                             commit_version = event.commit_version,
                             table = ?change.table,

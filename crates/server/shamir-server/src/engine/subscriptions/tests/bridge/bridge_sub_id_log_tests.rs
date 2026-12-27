@@ -24,6 +24,39 @@ impl Write for LogCapture {
     }
 }
 
+/// Static regression for report #2702 across EVERY event site in
+/// `bridge.rs`: after a `warn → debug` raise the `sub_bridge` span stays
+/// disabled, so a span-only record loses its correlation — each event macro
+/// must carry `sub_id` as its own first EVENT field.
+#[test]
+fn every_bridge_event_macro_opens_with_sub_id() {
+    let source = include_str!("../../core/bridge.rs");
+    let mut sites = 0;
+    for level in ["trace", "debug", "info", "warn", "error", "event"] {
+        for chunk in source.split(format!("tracing::{level}!(").as_str()).skip(1) {
+            sites += 1;
+            // The generic `event!` takes the level as its first argument.
+            let rest = if level == "event" {
+                chunk
+                    .split_once(',')
+                    .expect("event! carries a level argument")
+                    .1
+            } else {
+                chunk
+            };
+            let first = rest.split(',').next().unwrap().trim();
+            assert_eq!(
+                first, "sub_id",
+                "tracing::{level}! does not start with the sub_id field (first field: `{first}`)"
+            );
+        }
+    }
+    assert!(
+        sites >= 25,
+        "guard must cover every event site, got {sites}"
+    );
+}
+
 /// The span is created under a WARN-only filter (INFO disabled), the level
 /// is raised to DEBUG through the SAME subscriber, and both shared lines are
 /// emitted through the cloned (still disabled) span: the explicit `sub_id`

@@ -153,8 +153,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Scheduled-backup adoption bookkeeping: `retire_adopted` no longer clones
   two strings per adopted provenance record under the record lock; it
   compares the recorded fields by reference (#2737).
-- Subscription log correlation: the shared `delivering journal event` and
-  `bridge exited` lines carry `sub_id` as an explicit event field, so a
+- Subscription log correlation: every bridge event line (`delivering journal
+  event`, `bridge exited`, the four change-delivery sites, and the snapshot
+  and teardown paths) carries `sub_id` as an explicit event field, so a
   bridge task started before a `warn → debug` level raise still logs a
   correct `sub_id` without a reconnect (#2702).
 - `DROP USER` no longer deletes from the directory when the target's
