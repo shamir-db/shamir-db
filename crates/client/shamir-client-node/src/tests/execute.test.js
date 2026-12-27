@@ -874,6 +874,7 @@ test('unsubscribe after close or stop sends the server op', async () => {
 
 test('the stop function of on() before unsubscribe() sends the op', async () => {
   const { subscribe } = await builders();
+  const { decodeBatch } = await codec();
   const client = start('ack');
   const subscription = await client.subscription('shop', subscribe({ table: 'items' }), 7);
   // The callback loop's first `next()` waits on this push until released, so
@@ -888,12 +889,18 @@ test('the stop function of on() before unsubscribe() sends the op', async () => 
   const stop = subscription.on(() => {});
   await parked;
   stop();
+  // The null releases the parked pull of the callback loop; draining the
+  // serialized `#pull` BEFORE `unsubscribe` proves it is a local end, not a
+  // server one, so the unsubscribe still has to go out afterwards.
+  release(null);
+  assert.deepEqual(await subscription.next(), { done: true, value: undefined });
   const before = sent.length;
   await subscription.unsubscribe();
+  // Exactly one server op, targeting this subscription's id.
+  const ops = Object.values(decodeBatch(sent[before].bytes).queries);
   assert.equal(sent.length, before + 1);
-  // The pending `next()` of the callback loop drains to the local null.
-  release(null);
-  await subscription.next();
+  assert.equal(ops.length, 1);
+  assert.equal(BigInt(ops[0].op.unsubscribe), 7n);
   assert.deepEqual(subscriptionCalls, [['open', 7n], ['close', 7n]]);
 });
 

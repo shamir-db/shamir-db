@@ -326,18 +326,33 @@ impl SubscriptionRegistry {
                 });
             }
             scc::hash_map::Entry::Occupied(mut entry) => {
+                let mut evicted = None;
                 let live = RouteState::Live {
                     sender: sender.clone(),
                     terminal,
                 };
                 // The flush runs under the entry guard: a concurrent `route`
                 // for this id waits for the guard, so buffered pushes always
-                // precede later live pushes.
+                // precede later live pushes. A buffered `closed` frame (one
+                // that arrived before registration) retires the route here
+                // exactly like `send_live` does for a live route; the frames
+                // buffered behind it are discarded.
                 if let RouteState::Early(buffered) = std::mem::replace(entry.get_mut(), live) {
                     self.release(&buffered);
                     for env in buffered {
-                        self.send(sender, env);
+                        if let Some((slot, displaced)) = self.send_live(id, entry.get_mut(), env) {
+                            *entry.get_mut() = RouteState::Closed(slot);
+                            evicted = Some((slot, displaced));
+                            break;
+                        }
                     }
+                }
+                drop(entry);
+                if let Some((slot, displaced)) = evicted {
+                    // The entry guard must be released before the ring
+                    // eviction touches the map again (same ordering as
+                    // `route` and `remove_owned`).
+                    self.evict_displaced(slot, displaced);
                 }
             }
         }

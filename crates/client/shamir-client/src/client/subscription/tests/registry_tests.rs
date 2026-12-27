@@ -555,6 +555,55 @@ async fn closed_frame_on_full_queue_ends_the_stream_after_the_drain() {
     assert_eq!(first.next().await, None);
 }
 
+/// A `closed` frame that arrives before registration must not leave the
+/// route live for ever: the registration flushes the buffered frames in
+/// FIFO order, then retires the route like `send_live`, so the stream ends
+/// (`next()` → `None`) with the budget fully released. Old code kept the
+/// route live after the flush, so the final `next()` waited for ever.
+#[tokio::test]
+async fn an_early_closed_frame_ends_the_stream_right_after_registration() {
+    let state = Lifecycle::new();
+    state.subs.route(envelope(7, 0));
+    state.subs.route(closed_envelope(7));
+    state.subs.route(envelope(7, 1));
+    // The frame after the Closed one is buffered too, but discarded at the
+    // flush (the route ends behind the terminal frame).
+    assert_eq!(state.subs.early_total(), 3);
+    let mut handle = register(&state, 7);
+    assert_eq!(
+        state.subs.early_total(),
+        0,
+        "flush releases the full budget"
+    );
+    assert_eq!(handle.next().await, Some(envelope(7, 0)));
+    assert_eq!(handle.next().await, Some(closed_envelope(7)));
+    assert_eq!(handle.termination(), None);
+    // Old code hung here: the registry held the sender for ever.
+    assert_eq!(handle.next().await, None);
+    assert_eq!(state.subs.marks_held(), 1, "the route was retired");
+    state.subs.route(envelope(7, 2));
+    assert_eq!(state.subs.early_total(), 0, "closed mark buffers nothing");
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
+/// A lone early `closed` frame (no data frames buffered before it) ends the
+/// stream right behind itself.
+#[tokio::test]
+async fn a_lone_early_closed_frame_ends_the_stream_after_registration() {
+    let state = Lifecycle::new();
+    state.subs.route(closed_envelope(8));
+    assert_eq!(state.subs.early_total(), 1);
+    let mut handle = register(&state, 8);
+    assert_eq!(state.subs.early_total(), 0);
+    assert_eq!(handle.next().await, Some(closed_envelope(8)));
+    assert_eq!(handle.termination(), None);
+    // Old code hung here: the registry held the sender for ever.
+    assert_eq!(handle.next().await, None);
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
 /// The neighbouring path must not change: with room in the queue the
 /// `closed` frame still flows through the channel like any push, and the
 /// stream ends right behind it without touching the terminal channel.

@@ -89,6 +89,14 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   like an ordinary event. Now the terminal frame is kept separately and
   delivered after the buffered events, exactly once, while the shared
   connection reader never waits for a slow subscriber.
+- The Rust client (and the Node package on it) could wait for ever on a
+  subscription whose `closed` frame arrived before the application
+  registered it: the frame was buffered like an event, and after the flush
+  the route stayed live, so the stream never ended. Now the registration
+  flushes the buffered frames in order and then retires the route exactly
+  like a `closed` frame on a live route; frames buffered behind the
+  `closed` one are discarded at the flush and the early budget is fully
+  released.
 - Rust client: `CursorStream::close()` could report success while the server
   cursor was still open (closed before the first page arrived). An explicit
   close of an opening stream now finishes the opening request, cancels the
