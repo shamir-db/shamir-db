@@ -132,7 +132,7 @@ fn db(code: &str) -> ClientError {
 
 #[test]
 fn every_wire_code_follows_the_typescript_tables() {
-    assert!(WireFaultCode::all().count() >= 112, "closed code space");
+    assert_eq!(WireFaultCode::all().count(), 110, "closed code space");
     for code in WireFaultCode::all() {
         let label = code.label();
         let error = db(label);

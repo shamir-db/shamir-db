@@ -172,11 +172,10 @@ fn assert_golden(name: &str, response: BatchResponse) {
 #[test]
 fn newer_buffer_receipt_survives_native_reply_encoding() {
     // Typed reply id 20 (`BufferConfig`): `{0: config, 1: op_kind, 2: table,
-    // 3: repo}` with `{0: max_bytes, 1: max_entries, 3: flush_interval_ms,
-    // 4: flush_batch_size}` config (no ttl).
-    let canonical: [u8; 23] = [
-        0x81, 0x14, 0x84, 0x00, 0x84, 0x00, 0xcd, 0x04, 0x00, 0x01, 0x02, 0x03, 0x03, 0x04, 0x04,
-        0x01, 0x01, 0x02, 0xa1, 0x74, 0x03, 0xa1, 0x72,
+    // 3: repo}` with `{0: max_bytes, 1: max_entries}` config (no ttl).
+    let canonical: [u8; 19] = [
+        0x81, 0x14, 0x84, 0x00, 0x82, 0x00, 0xcd, 0x04, 0x00, 0x01, 0x02, 0x01, 0x01, 0x02, 0xa1,
+        0x74, 0x03, 0xa1, 0x72,
     ];
     let QueryRecord::TypedReply(reply) = wire_decode::<QueryRecord>(&canonical)
         .unwrap_or_else(|error| panic!("fixture record must decode: {error}"))

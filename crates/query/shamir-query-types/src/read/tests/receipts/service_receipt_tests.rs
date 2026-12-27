@@ -439,27 +439,28 @@ fn repo_receipt_durability() -> RepoDurability {
 
 #[test]
 fn buffer_config_receipt_reads_members_after_an_unknown_value() {
-    let frame = hex("8114850981a17891c0008400cd0400010203030404010102a17403a172");
+    let frame = hex("8114850981a17891c0008200cd04000102010102a17403a172");
     assert_eq!(
         wire_decode::<TypedReplyDto>(&frame).unwrap(),
         TypedReplyDto::BufferConfig(buffer_config())
     );
     assert!(wire_decode::<TypedReplyDto>(&hex(
-        "8114860981a17891c0cc09c0008400cd0400010203030404010102a17403a172"
+        "8114860981a17891c0cc09c0008200cd04000102010102a17403a172"
     ))
     .is_err());
 }
 
 #[test]
 fn set_buffer_config_still_rejects_unknown_request_member() {
+    assert!(wire_decode::<crate::admin::SetBufferConfigOp>(&hex("8200a174028200010101")).is_ok());
+    // Members 3 and 4 are retired: a request carrying them is refused.
     assert!(
         wire_decode::<crate::admin::SetBufferConfigOp>(&hex("8200a17402840001010103010401"))
-            .is_ok()
+            .is_err()
     );
-    assert!(wire_decode::<crate::admin::SetBufferConfigOp>(&hex(
-        "8300a1740284000101010301040109c0"
-    ))
-    .is_err());
+    assert!(
+        wire_decode::<crate::admin::SetBufferConfigOp>(&hex("8300a17402820001010109c0")).is_err()
+    );
 }
 
 #[test]
@@ -507,7 +508,7 @@ fn service_receipt_strict_member_refusals() {
         ),
         (
             "buffer-config-duplicate",
-            "811485008400cd0400010203030404010102a17403a172008400cd0400010203030404",
+            "811485008200cd04000102010102a17403a172008200cd04000102",
         ),
         (
             "buffer-config-wrong-role",
