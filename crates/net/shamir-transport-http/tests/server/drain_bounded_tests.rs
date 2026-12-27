@@ -15,7 +15,7 @@ async fn drain_bounded_stops_exactly_at_limit() {
 
     drain_bounded(&mut stream, LINGER_DISCARD_LIMIT).await;
 
-    // 65 559 bytes offered, 65 536 discarded: exactly the limit.
+    // 66 559 bytes offered, 65 536 discarded: exactly the limit.
     let (first, second) = stream.into_inner();
     assert!(first.is_empty());
     assert_eq!(second.len(), 1023);
