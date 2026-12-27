@@ -32,8 +32,6 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ### Changed
 - Breaking: the native Node.js package is now `@shamir/client-node` instead of `shamir-client`. Update imports; release tarballs remain private artifacts (#2658). The compatibility promise made in 0.1.0 covers `@shamir/client` only, not the experimental `@shamir/client-node`.
-
-### Changed
 - CI: dropped `shamir-connect` from the semver gate's public-API crate list.
   The crate is `publish = false`, the native Rust client consumes
   `server::rest_nonce` internally, and the shared-only API stays reachable
