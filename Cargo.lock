@@ -3484,7 +3484,6 @@ name = "shamir-client"
 version = "0.1.0-alpha.1"
 dependencies = [
  "bench-scale-tool",
- "bytes",
  "futures",
  "rmp-serde",
  "rmpv",
@@ -4211,7 +4210,6 @@ dependencies = [
  "parking_lot 0.13.0",
  "rmp-serde",
  "rmpv",
- "rustls",
  "scc",
  "serde",
  "serde_bytes",
@@ -4233,7 +4231,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
@@ -4318,7 +4315,6 @@ dependencies = [
  "shamir-transport-tcp",
  "thiserror 2.0.21",
  "tokio",
- "tokio-rustls",
  "tokio-tungstenite",
 ]
 
@@ -4415,7 +4411,6 @@ dependencies = [
  "bench-scale-tool",
  "bytes",
  "crc32fast",
- "futures",
  "log",
  "postcard",
  "serde",

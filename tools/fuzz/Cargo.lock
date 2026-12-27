@@ -2307,7 +2307,6 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
  "crc32fast",
- "futures",
  "log",
  "postcard",
  "serde",

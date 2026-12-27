@@ -19,7 +19,9 @@ $ErrorActionPreference = 'Stop'
 # Paths: `%` and spaces everywhere; the data dir holds neither the program
 # nor the configuration (`service/mod.rs windows_grants` refuses that), and
 # the config lives OUTSIDE the data dir.
-$root = Join-Path $env:RUNNER_TEMP 'svc 100% smoke'
+# The installer refuses folders others can change, as the runner's work drive
+# is: only a folder of administrators will do.
+$root = Join-Path $env:ProgramFiles 'svc 100% smoke'
 $prog = Join-Path $root 'prog'
 $conf = Join-Path $root 'conf'
 $data = Join-Path $root 'd% dir'
