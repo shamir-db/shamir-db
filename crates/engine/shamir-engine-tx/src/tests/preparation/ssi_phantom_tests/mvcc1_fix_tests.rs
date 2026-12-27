@@ -271,10 +271,9 @@ async fn mvcc1_serializable_aborts_on_conflicting_direct_insert_many_index_range
     let age_ind = interner.touch_ind("age").unwrap().into_key();
     let idx_id = age_ind.id();
     tbl.sorted_indexes()
-        .register(crate::index::sorted_index_manager::SortedIndexDefinition::new(
-            idx_id,
-            vec![idx_id],
-        ))
+        .register(
+            crate::index::sorted_index_manager::SortedIndexDefinition::new(idx_id, vec![idx_id]),
+        )
         .await
         .unwrap();
 
@@ -340,10 +339,9 @@ async fn mvcc1_serializable_aborts_when_only_first_batch_row_conflicts() {
     let age_ind = interner.touch_ind("age").unwrap().into_key();
     let idx_id = age_ind.id();
     tbl.sorted_indexes()
-        .register(crate::index::sorted_index_manager::SortedIndexDefinition::new(
-            idx_id,
-            vec![idx_id],
-        ))
+        .register(
+            crate::index::sorted_index_manager::SortedIndexDefinition::new(idx_id, vec![idx_id]),
+        )
         .await
         .unwrap();
 
@@ -404,10 +402,9 @@ async fn mvcc1_direct_insert_many_outside_range_does_not_abort_serializable_tx()
     let age_ind = interner.touch_ind("age").unwrap().into_key();
     let idx_id = age_ind.id();
     tbl.sorted_indexes()
-        .register(crate::index::sorted_index_manager::SortedIndexDefinition::new(
-            idx_id,
-            vec![idx_id],
-        ))
+        .register(
+            crate::index::sorted_index_manager::SortedIndexDefinition::new(idx_id, vec![idx_id]),
+        )
         .await
         .unwrap();
 
@@ -465,10 +462,9 @@ async fn mvcc1_deferred_batch_footprint_visible_before_versions_snapshot_below_b
     let age_ind = interner.touch_ind("age").unwrap().into_key();
     let idx_id = age_ind.id();
     tbl.sorted_indexes()
-        .register(crate::index::sorted_index_manager::SortedIndexDefinition::new(
-            idx_id,
-            vec![idx_id],
-        ))
+        .register(
+            crate::index::sorted_index_manager::SortedIndexDefinition::new(idx_id, vec![idx_id]),
+        )
         .await
         .unwrap();
 
