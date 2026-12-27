@@ -469,9 +469,11 @@ export function readMember(reader: StrictReader, field: ReplyField, depth: numbe
   }
 }
 
-/** The member-id keyed payload struct: required holes and unknown or
- * duplicate member ids are the `decode` class (`deny_unknown_fields`). */
-export function readFieldMap(reader: StrictReader, fields: readonly ReplyField[], what: string, depth: number): Record<string, unknown> {
+/** The member-id keyed payload struct: required holes and duplicate member
+ * ids are the `decode` class (`deny_unknown_fields`). Unknown member ids are
+ * rejected unless the reader opts in via `allowUnknown` for extensible
+ * replies. */
+export function readFieldMap(reader: StrictReader, fields: readonly ReplyField[], what: string, depth: number, allowUnknown = false): Record<string, unknown> {
   if (depth <= 0) throw decodeError('nested slice depth budget exceeded');
   let count: number;
   try {
@@ -482,24 +484,27 @@ export function readFieldMap(reader: StrictReader, fields: readonly ReplyField[]
     }
     throw error;
   }
-  const seen = new Set<number>();
+  const seen = new Set<bigint>();
   const values = new Map<number, unknown>();
   for (let entry = 0; entry < count; entry += 1) {
     const key = readUnsignedId(reader, `${what} member id`);
-    if (typeof key !== 'number' || !Number.isSafeInteger(key) || key < 0) {
+    if (!allowUnknown && typeof key !== 'number') {
       throw decodeError(`${what} denies the member index ${String(key)}`);
     }
-    const field = fields.find((candidate) => candidate.index === key);
+    const id = BigInt(key);
+    if (seen.has(id)) throw decodeError(`${what} duplicate member index ${key}`);
+    seen.add(id);
+    const field = typeof key === 'number' ? fields.find((candidate) => candidate.index === key) : undefined;
     if (field === undefined) {
-      throw decodeError(`${what} denies the unknown member index ${key}`);
+      if (!allowUnknown) throw decodeError(`${what} denies the unknown member index ${key}`);
+      reader.skipValue(depth - 1, what);
+      continue;
     }
-    if (seen.has(key)) throw decodeError(`${what} duplicate member index ${key}`);
-    seen.add(key);
-    values.set(key, readMember(reader, field, depth - 1));
+    values.set(field.index, readMember(reader, field, depth - 1));
   }
   const out: Record<string, unknown> = {};
   for (const field of fields) {
-    if (!seen.has(field.index)) {
+    if (!seen.has(BigInt(field.index))) {
       // Double-`Option` members (and the single skip-`Option<u64>`) omit
       // the key when the outer option is `None`: the Rust named form.
       if (isOmittedWhenAbsent(field.kind)) continue;

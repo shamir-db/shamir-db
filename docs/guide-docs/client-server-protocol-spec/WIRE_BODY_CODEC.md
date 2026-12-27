@@ -26,6 +26,10 @@ A variant or field has the number in its `id` (or `numeric_id`) where the dictio
   member 8 and the highest in member 9.
 * Success replies are strict: a new member of one needs a new `query_version`.
 
+## Numeric outer buffer-configuration receipt (reply id 20)
+
+This paragraph describes only the behavior that is implemented today. When a client reads a reply id 20 record (buffer configuration GET/SET/ALTER), it skips members it does not know — including values nested inside a skipped member — and neither returns them to the caller nor writes them back in any later request. Requests remain strict: an unknown request member is refused. A duplicate receipt id remains invalid. Nothing here states that the remaining receipts or the named encodings are fixed.
+
 ## Function and validator artifacts
 
 The `source` and `wasm` members of `create_function`, `check_function` and `create_validator`, and the result of `export_function`, are opaque values: Rust or `shamir` source text, and module bytes as base64 text. The protocol does not interpret them and reads no field names from them. They travel alone, in a batch and inside an application schema migration, and are bounded by the 16 MiB frame and by module admission (module at most 8 MiB, source at most 1 MiB).

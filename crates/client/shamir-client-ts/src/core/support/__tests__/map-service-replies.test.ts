@@ -303,7 +303,6 @@ const REJECT_NAMES = [
   'typed-reply-function-validator-receipt-trailing-bytes',
   'typed-reply-function-validator-receipt-wrong-role',
   'typed-reply-buffer-config-duplicate-member',
-  'typed-reply-buffer-config-unknown-member',
   'typed-reply-buffer-config-trailing-bytes',
   'typed-reply-buffer-config-wrong-role',
   'typed-reply-list-directory-duplicate-member',
@@ -315,7 +314,7 @@ const REJECT_NAMES = [
 describe('frozen map-result service receipts: shared vectors', () => {
   it('takes the 68 shared rows by name', () => {
     expect(Object.keys(ACCEPT_EXPECTED).length).toBe(16);
-    expect(REJECT_NAMES.length).toBe(52);
+    expect(REJECT_NAMES.length).toBe(51);
     for (const name of Object.keys(ACCEPT_EXPECTED)) {
       const row = vectorRow(name);
       expect(row.kind, name).toBe('accept');
@@ -327,7 +326,7 @@ describe('frozen map-result service receipts: shared vectors', () => {
       expect(row.error, name).toBe('decode');
       expect(bytesOf(row.hex).length, name).toBeGreaterThan(0);
     }
-    expect(new Set([...Object.keys(ACCEPT_EXPECTED), ...REJECT_NAMES]).size).toBe(68);
+    expect(new Set([...Object.keys(ACCEPT_EXPECTED), ...REJECT_NAMES, 'typed-reply-buffer-config-unknown-member']).size).toBe(68);
   });
 
   it('decodes every accept row to its expected object and re-encodes byte for byte', () => {
@@ -373,5 +372,30 @@ describe('frozen map-result service receipts: shared vectors', () => {
     expect(() => adapterRead(bytesOf('811680'))).toThrowError(
       expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
     );
+  });
+
+  it('accepts a nested unknown buffer-config member as direct bytes and via its named vector', () => {
+    const directHex =
+      '8114850981a17891c0008400cd0400010203030404010102a17403a172';
+    const canonicalHex = vectorRow('typed-reply-buffer-config-accept').hex;
+    const expected = ACCEPT_EXPECTED['typed-reply-buffer-config-accept'];
+    expect(adapterRead(bytesOf(directHex))).toEqual(expected);
+    expect(adapterRoundTrip(bytesOf(directHex))).toBe(canonicalHex);
+    const vectorName = 'typed-reply-buffer-config-unknown-member';
+    const vectorHex = vectorRow(vectorName).hex;
+    expect(vectorRow(vectorName).kind).toBe('accept');
+    expect(adapterRead(bytesOf(vectorHex)), vectorName).toEqual(expected);
+    expect(adapterRoundTrip(bytesOf(vectorHex)), vectorName).toBe(canonicalHex);
+    expect(adapterRead(bytesOf('811485cfffffffffffffffff810091c0008400cd0400010203030404010102a17403a172'))).toEqual(expected);
+  });
+
+  it('refuses duplicate buffer-config members as direct bytes', () => {
+    expect(() =>
+      adapterRead(
+        bytesOf(
+          '8114860981a17891c0cc09c0008400cd0400010203030404010102a17403a172',
+        ),
+      ),
+    ).toThrowError(expect.objectContaining({ name: 'WireStrictError' }));
   });
 });

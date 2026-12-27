@@ -540,7 +540,7 @@ const BUFFER_CONFIG_RECEIPT_FIELDS: readonly ReplyField[] = [
 
 /** Read reply 20 (`BufferConfigReceipt`) after the envelope id. */
 export function readBufferConfigReply(reader: StrictReader, depth: number): Record<string, unknown> {
-  const payload = readFieldMap(reader, BUFFER_CONFIG_RECEIPT_FIELDS, 'typed reply 20', depth - 1);
+  const payload = readFieldMap(reader, BUFFER_CONFIG_RECEIPT_FIELDS, 'typed reply 20', depth - 1, true);
   return { typedReply: 20, ...payload };
 }
 

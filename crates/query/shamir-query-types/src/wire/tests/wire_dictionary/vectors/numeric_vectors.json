@@ -5452,7 +5452,7 @@
   {"name":"typed-reply-function-validator-receipt-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81118200090180"},
   {"name":"typed-reply-buffer-config-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811484008400cd0400010203030404010102a17403a172"},
   {"name":"typed-reply-buffer-config-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811485008400cd0400010203030404010102a17403a172008400cd0400010203030404"},
-  {"name":"typed-reply-buffer-config-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811485008400cd0400010203030404010102a17403a1720900"},
+  {"name":"typed-reply-buffer-config-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","canonicalHex":"811484008400cd0400010203030404010102a17403a172","hex":"811485008400cd0400010203030404010102a17403a1720900"},
   {"name":"typed-reply-buffer-config-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811484008400cd0400010203030404010102a17403a17200"},
   {"name":"typed-reply-buffer-config-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81148400a178010002a17403a172"},
   {"name":"typed-reply-list-directory-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811a82000401918300a5616c696365010702c3"},

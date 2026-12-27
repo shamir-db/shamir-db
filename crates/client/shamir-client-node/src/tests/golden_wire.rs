@@ -166,6 +166,55 @@ fn assert_golden(name: &str, response: BatchResponse) {
     assert_eq!(bytes, golden(REPLIES, name), "golden reply {name}");
 }
 
+/// A newer server buffer may add members to a typed-reply payload; the Node
+/// side's inbound codec must decode the known members and the native reply
+/// encoder must re-emit the known record intact.
+#[test]
+fn newer_buffer_receipt_survives_native_reply_encoding() {
+    // Typed reply id 20 (`BufferConfig`): `{0: config, 1: op_kind, 2: table,
+    // 3: repo}` with `{0: max_bytes, 1: max_entries, 3: flush_interval_ms,
+    // 4: flush_batch_size}` config (no ttl).
+    let canonical: [u8; 23] = [
+        0x81, 0x14, 0x84, 0x00, 0x84, 0x00, 0xcd, 0x04, 0x00, 0x01, 0x02, 0x03, 0x03, 0x04, 0x04,
+        0x01, 0x01, 0x02, 0xa1, 0x74, 0x03, 0xa1, 0x72,
+    ];
+    let QueryRecord::TypedReply(reply) = wire_decode::<QueryRecord>(&canonical)
+        .unwrap_or_else(|error| panic!("fixture record must decode: {error}"))
+    else {
+        panic!("fixture must be a typed reply record")
+    };
+    assert!(matches!(&*reply, TypedReplyDto::BufferConfig(_)), "{reply:?}");
+    let record = QueryRecord::TypedReply(reply);
+
+    let baseline = wire_encode(&DbResponse::Batch {
+        response: response(vec![rows(vec![record])]),
+    })
+    .expect("encode the baseline frame");
+    let at = baseline
+        .windows(canonical.len())
+        .position(|window| window == canonical)
+        .expect("canonical record embedded in the baseline frame");
+
+    // Same record plus a newer member `{9: {"x": [null]}}` before the known
+    // members (payload header 84 -> 85).
+    let mut newer = canonical.to_vec();
+    newer[2] = 0x85;
+    newer.splice(3..3, [0x09, 0x81, 0xa1, 0x78, 0x91, 0xc0]);
+    let mut frame = baseline.clone();
+    frame.splice(at..at + canonical.len(), newer);
+
+    let DbResponse::Batch { response } =
+        wire_decode::<DbResponse>(&frame).expect("the newer frame must decode")
+    else {
+        panic!("expected a batch reply")
+    };
+    let encoded = encode_batch_reply(response, &[]).expect("re-encode the decoded reply");
+    assert_eq!(
+        encoded, baseline,
+        "the unknown newer member is dropped and the known record survives"
+    );
+}
+
 #[test]
 fn replayed_replies_are_what_this_side_encodes() {
     assert_golden("ack", response(Vec::new()));
