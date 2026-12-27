@@ -27,7 +27,7 @@ import {
   DB_RESPONSE_COUNT,
   DB_RESPONSE_IDS, DB_RESPONSE_PAYLOAD_ENUMS, DB_RESPONSE_PAYLOAD_FIELDS,
 } from '../generated/ids.gen.js';
-import { SLICE_ENUMS, SLICE_NEWTYPES, SLICE_STRUCTS } from '../generated/nested.gen.js';
+import { SLICE_ENUMS, SLICE_NEWTYPES, SLICE_SPARSE_ENUMS, SLICE_STRUCTS } from '../generated/nested.gen.js';
 
 /** The part of the snapshot the generator reads. */
 interface SnapshotVariant {
@@ -686,11 +686,30 @@ describe('wire dictionary id tables drift', () => {
 });
 
 describe('nested slice tables drift', () => {
-  it('SLICE_ENUMS holds exactly the ALL-UNIT plain enums of the slice, with wire names in declaration order', () => {
+  /** The all-unit slice enums whose snapshot variants carry EXPLICIT ids
+   * (round fk-fault: the `SPARSE_ENUM_IDS` seeded family, today exactly
+   * `WireFaultCode`). Never emitted into `SLICE_ENUMS` by declaration order. */
+  function sparseEnumNames(): ReadonlySet<string> {
+    const sparse = new Set<string>();
+    for (const name of Object.keys(snapshot.types)) {
+      const entry = snapshot.types[name]!;
+      if (!SLICE.has(name) || entry.kind !== 'enum') continue;
+      const variants = entry.variants ?? [];
+      if (!(variants.length > 0 && variants.every((variant) => variant.shape === 'unit'))) continue;
+      if (variants.length > 0 && variants.every((variant) => typeof (variant as { readonly id?: unknown }).id === 'number')) {
+        sparse.add(name);
+      }
+    }
+    return sparse;
+  }
+
+  it('SLICE_ENUMS holds exactly the ALL-UNIT plain enums of the slice (explicit-id sparse enums excluded), with wire names in declaration order', () => {
+    const sparse = sparseEnumNames();
     const expected: Record<string, readonly string[]> = {};
     for (const name of Object.keys(snapshot.types)) {
       const entry = snapshot.types[name]!;
       if (!SLICE.has(name) || entry.kind !== 'enum') continue;
+      if (sparse.has(name)) continue; // round fk-fault: the explicit-id family joins SLICE_SPARSE_ENUMS instead
       const variants = entry.variants ?? [];
       // The ALL-UNIT enums of the slice only: the mixed unit/struct enums are external enums in
       // `SLICE_EXT_ENUMS` (below); the generator must not emit them here (root/nested.ts checks
@@ -699,6 +718,34 @@ describe('nested slice tables drift', () => {
       expected[name] = variants.map((variant) => variant.wire);
     }
     expect({ ...SLICE_ENUMS }).toEqual(expected);
+  });
+
+  it('SLICE_SPARSE_ENUMS holds exactly the explicit-id all-unit slice enums, as exact [wire, id] pairs in id order', () => {
+    const expected: Record<string, readonly (readonly [string, number])[]> = {};
+    for (const name of sparseEnumNames()) {
+      const variants = snapshot.types[name]!.variants ?? [];
+      const pairs = variants.map((variant) => [variant.wire, (variant as { readonly id: number }).id] as readonly [string, number]);
+      // Independently pinned: unique ids, strictly increasing, and exactly the Rust discriminants (holes 22/51-53, the fixed 113).
+      pairs.forEach(([wire, id], index) => {
+        expect(Number.isSafeInteger(id) && id >= 0, `${name}.${wire} id`).toBe(true);
+        if (index > 0) expect(id, `${name} id order at ${id}`).toBeGreaterThan(pairs[index - 1]![1]);
+      });
+      expected[name] = pairs;
+    }
+    expect(Object.keys(SLICE_SPARSE_ENUMS)).toEqual(Object.keys(expected));
+    expect({ ...SLICE_SPARSE_ENUMS }).toEqual(expected);
+  });
+
+  it('the sparse family pins the WireFaultCode holes and the renamed tail id', () => {
+    const pairs = (SLICE_SPARSE_ENUMS['WireFaultCode'] ?? []) as unknown as readonly (readonly [string, number])[];
+    expect(pairs.length).toBeGreaterThan(0);
+    expect(pairs.map(([wire, id]) => [id, wire])).toEqual([
+      [21, 'Cancelled'],
+      [23, 'CallInTxNotSupported'],
+      [50, 'BackupUnavailable'],
+      [54, 'ReplicationDestinationBound'],
+      [113, 'TableRenameInProgress'],
+    ]);
   });
 
   it('SLICE_NEWTYPES holds exactly the transparent newtypes of the slice, over their inner terminal tag', () => {

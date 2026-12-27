@@ -9,8 +9,12 @@
  *
  * `generateNestedTables(snapshot)` recomputes the SELECTION RULE over the
  * parsed snapshot and returns the exact text of `nested.gen.ts`:
- * - `SLICE_ENUMS`: every plain unit enum of the slice (bare declaration index
- *   on the wire, `indexed_keys.rs` `serialize_unit_variant`);
+ * - `SLICE_ENUMS`: every plain unit enum of the slice whose variant ids are
+ *   NOT explicit (bare declaration index on the wire, `indexed_keys.rs`
+ *   `serialize_unit_variant`); an all-unit enum whose snapshot variants carry
+ *   EXPLICIT sparse numeric ids (`SPARSE_ENUM_IDS`) joins the
+ *   `SLICE_SPARSE_ENUMS` wire→id pair table instead and FAILS CLOSED if
+ *   unseeded;
  * - `SLICE_EXT_ENUMS`: every externally tagged derived enum of the slice —
  *   unit and NEWTYPE and struct variants only, `deny_unknown_fields` flag,
  *   ordered variant table with per-variant member tables (unit variant = the
@@ -66,6 +70,7 @@ import {
   ADAPTER_MEMBER_STRUCT_SEEDS,
   BASE58_MEMBER_FIELD_SEEDS,
   BASE58_WITH_FACTS,
+  SPARSE_ENUM_IDS,
   C4C1_SLICE_ADDITIONS,
   C4GH_COMPACT_NAMES,
   C4GH_SLICE_ADDITIONS,
@@ -117,6 +122,7 @@ export interface SnapshotType {
   readonly impl?: string;
   readonly serde?: readonly SnapshotSerdeFact[];
   readonly variants?: readonly {
+    readonly id?: number;
     readonly wire: string;
     readonly shape: string;
     readonly fields?: readonly SnapshotField[];
@@ -812,7 +818,9 @@ const MODULE_HEADER = `/**
  * transparent newtypes over a terminal, derived plain structs whose members
  * are terminal, adapter-owned, \`Option\`/\`Vec\` of those or another slice type),
  * the ordered
- * unit-variant table (\`SLICE_ENUMS\`, declaration order), the ordered
+ * unit-variant table (\`SLICE_ENUMS\`, declaration order), the explicit sparse
+ * id pair table of the seeded sparse enums (\`SLICE_SPARSE_ENUMS\`, id order),
+ * the ordered
  * variant table of the externally tagged enums (\`SLICE_EXT_ENUMS\`, with the
  * \`deny_unknown_fields\` flag, per-variant \`newtype\` flags and
  * per-struct/newtype-variant member tables), the inner terminal tag of a
@@ -845,6 +853,7 @@ export function generateNestedTables(snapshot: unknown): string {
   const types = (snapshot as Snapshot).types;
   const out: string[] = [MODULE_HEADER, '\n'];
   out.push('export const SLICE_ENUMS = Object.freeze({\n');
+  const sparseRows: string[] = [];
   for (const name of Object.keys(types)) {
     // ALL-UNIT enums only: a mixed unit/struct enum belongs in `SLICE_EXT_ENUMS`
     // below (emitting it here would route it to the numeric unit-variant codec in
@@ -852,9 +861,39 @@ export function generateNestedTables(snapshot: unknown): string {
     if (!slice.has(name) || types[name]!.kind !== 'enum') continue;
     const variants = types[name]!.variants ?? [];
     if (!(variants.length > 0 && variants.every((variant) => variant.shape === 'unit'))) continue;
+    // Round fk-fault (blocking finding 2): an enum with EXPLICIT variant ids
+    // must never be emitted by declaration order. Contiguous explicit ids
+    // 0..n-1 stay in the dense table; NON-CONTIGUOUS ones join the sparse
+    // pair table — but ONLY behind the closed `SPARSE_ENUM_IDS` seed (fail
+    // closed on holes otherwise), and the ids themselves must be unique and
+    // strictly increasing.
+    if (variants.some((variant) => typeof variant.id === 'number')) {
+      // Fail closed on a PARTIAL explicit-id list: it is never emitted by
+      // declaration order.
+      const explicitIds: number[] = variants.map((variant) => {
+        const id = variant.id;
+        if (typeof id !== 'number') fail(`enum "${name}" carries explicit ids on only some of its variants`);
+        return id;
+      });
+      const contiguous = explicitIds.every((id, index) => id === index);
+      if (!contiguous) {
+        if (!SPARSE_ENUM_IDS.has(name)) fail(`sparse explicit variant ids on unseeded enum "${name}"`);
+        for (let i = 1; i < explicitIds.length; i += 1) {
+          const id = explicitIds[i]!;
+          const previous = explicitIds[i - 1]!;
+          if (id <= previous) fail(`sparse enum "${name}" ids not unique and strictly increasing at ${id}`);
+        }
+        const pairs = variants.map((variant, index) => `    ['${variant.wire}', ${explicitIds[index]!}],\n`);
+        sparseRows.push(`  '${name}': Object.freeze([\n${pairs.join('')}  ]),\n`);
+        continue;
+      }
+    }
     const wires = variants.map((variant) => `'${variant.wire}'`).join(', ');
     out.push(`  '${name}': Object.freeze([${wires}]),\n`);
   }
+  out.push('});\n\n');
+  out.push('export const SLICE_SPARSE_ENUMS = Object.freeze({\n');
+  out.push(...sparseRows);
   out.push('});\n\n');
   out.push('export const SLICE_EXT_ENUMS = Object.freeze({\n');
   for (const name of Object.keys(types)) {

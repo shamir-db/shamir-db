@@ -282,7 +282,7 @@ fn accept_goldens() -> Vec<(&'static str, TypedReplyDto, &'static str)> {
         (
             "buffer-config",
             TypedReplyDto::BufferConfig(buffer_config()),
-            "811484008400cd0400010203030404010102a17403a172",
+            "811484008200cd04000102010102a17403a172",
         ),
         (
             "list-directory",

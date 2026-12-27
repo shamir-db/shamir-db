@@ -809,6 +809,22 @@ export const PLAIN_SERDE_EXT_ENUMS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Round fk-fault (blocking finding 2): the CLOSED list of all-unit slice
+ * enums whose variants carry EXPLICIT, SPARSE numeric ids (the snapshot's
+ * per-variant `id` fields — e.g. the retired `WireFaultCode` ids 22 and
+ * 51-53 and the fixed `TableRenameInProgress` id 113). Only a seeded enum
+ * may be emitted into the new `SLICE_SPARSE_ENUMS` pair table; an unseeded
+ * enum with non-contiguous explicit ids fails closed in
+ * `generate-nested.ts` instead of silently riding declaration order.
+ * Pinned by `query/shamir-query-types/src/wire/scalars/wire_fault.rs`
+ * (explicit `WireFaultCode` discriminants) and by
+ * `primitives/__tests__/fault-codes.test.ts`.
+ */
+export const SPARSE_ENUM_IDS: ReadonlySet<string> = new Set([
+  'WireFaultCode',
+]);
+
+/**
  * Round C4gh: the entries the round ADDS to the generated tables. These are
  * emitted in a COMPACT form (each struct entry, and each non-unit variant of
  * an ext enum, on a single line with the member rows inline) to keep the

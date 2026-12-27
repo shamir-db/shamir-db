@@ -9,6 +9,16 @@
   "SubscriptionResultValue",
   "ReplicatedEvent"
  ],
+ "removed": {
+  "StartMigrationOp": [0, 1, 2, 3, 4, 5],
+  "CommitMigrationOp": [0, 1],
+  "RollbackMigrationOp": [0, 1],
+  "MigrationStatusOp": [0],
+  "BatchOp::StartMigration": [0],
+  "BatchOp::CommitMigration": [0],
+  "BatchOp::RollbackMigration": [0],
+  "BatchOp::MigrationStatus": [0]
+ },
  "types": {
   "DbRequest": {
    "crate": "shamir-query-types",

@@ -242,8 +242,11 @@ fn batch_op_table_wire_ids() -> Result<Vec<(String, usize)>, String> {
         let mut rows: Vec<(String, usize)> = Vec::new();
         // The crate has no direct `proc_macro2` dependency, so the macro
         // body is walked through the `syn::buffer::Cursor` API exactly like
-        // the ledger's codec evidence.
-        let mut cursor = syn::buffer::TokenBuffer::new2(item_macro.mac.tokens.clone()).begin();
+        // the ledger's codec evidence. The buffer must be bound to a local:
+        // `begin()` borrows it, so chaining `new2(..).begin()` would drop
+        // the temporary and leave `cursor` borrowing a dead value.
+        let buffer = syn::buffer::TokenBuffer::new2(item_macro.mac.tokens.clone());
+        let mut cursor = buffer.begin();
         while !cursor.eof() {
             // Each arm is `<id> => Variant ( Payload ) [@ wire],` with the
             // separator comma optional on the last arm.
@@ -260,16 +263,17 @@ fn batch_op_table_wire_ids() -> Result<Vec<(String, usize)>, String> {
                     literal
                 )
             })?;
+            // `=>` is two distinct joint `Punct`s in a token stream: `=` then `>`.
             let (equals, rest) = rest
                 .punct()
                 .ok_or_else(|| format!("{}: arm {id} has no =>", path.display()))?;
             if equals.as_char() != '=' {
                 return Err(format!("{}: arm {id} has no =>", path.display()));
             }
-            let (equals, rest) = rest
+            let (greater, rest) = rest
                 .punct()
                 .ok_or_else(|| format!("{}: arm {id} has no =>", path.display()))?;
-            if equals.as_char() != '=' {
+            if greater.as_char() != '>' {
                 return Err(format!("{}: arm {id} has no =>", path.display()));
             }
             let (variant, rest) = rest
@@ -599,7 +603,12 @@ fn batchop_compare_is_non_vacuous() {
         "BatchOp ops array is implausibly small"
     );
 
-    let (ledger, _) = lang_ledger_variant_index().unwrap_or_else(|error| panic!("{error}"));
+    let (ledger, ledger_count) =
+        lang_ledger_variant_index().unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        !ledger.is_empty() && ledger.len() <= ledger_count,
+        "the ledger index table must be non-empty and within VARIANT_COUNT"
+    );
     let wire_ids = batch_op_table_wire_ids().unwrap_or_else(|error| panic!("{error}"));
     let key_pairs = ledger_key_pairs(&wire_ids);
 

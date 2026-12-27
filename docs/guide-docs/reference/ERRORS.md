@@ -118,4 +118,4 @@ The table is checked against the code by a test of `shamir-query-types`.
 | 110 | `transaction_aborted` | Transaction aborted |  | `refresh_state` |
 | 111 | `tx_rollback_only` | Roll back the transaction and start again |  | `rollback_and_restart` |
 | 112 | `as_of_below_history_floor` | As-of point is older than the kept history |  | `correct_or_refresh_selection` |
-| 113 | `table_rename_in_progress` | A table is frozen while it is renamed |  | `wait_for_rename` |
+| 113 | `table_rename_in_progress` | A table is frozen while it is renamed | yes | `wait_for_transition` |

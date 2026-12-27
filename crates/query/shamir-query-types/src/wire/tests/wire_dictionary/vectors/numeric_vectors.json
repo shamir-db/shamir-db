@@ -2987,7 +2987,7 @@
     "family": "BufferConfigDto",
     "type": "BufferConfigDto",
     "kind": "accept",
-    "hex": "840000010003000400"
+    "hex": "8200000100"
   },
   {
     "name": "buffer-config-patch-ttl-null",
@@ -3001,7 +3001,7 @@
     "family": "SetBufferConfigOp",
     "type": "SetBufferConfigOp",
     "kind": "accept",
-    "hex": "8300a17401a46d61696e02840000010003000400"
+    "hex": "8300a17401a46d61696e028200000100"
   },
   {
     "name": "alter-buffer-config-op-minimal",
@@ -3660,7 +3660,7 @@
     "family": "BufferConfigPatch",
     "type": "BufferConfigPatch",
     "kind": "accept",
-    "hex": "8500ccff01cd0100020003cdffff04cf0000000100000000"
+    "hex": "8300ccff01cd01000200"
   },
   {
     "name": "alter-buffer-config-op-ttl-null",
@@ -5450,10 +5450,10 @@
   {"name":"typed-reply-function-validator-receipt-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"8111830000018500a16601a47761736d0600078400010102020303030882000101a46f6f70730900"},
   {"name":"typed-reply-function-validator-receipt-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"8111820000018500a16601a47761736d0600078400010102020303030882000101a46f6f707300"},
   {"name":"typed-reply-function-validator-receipt-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81118200090180"},
-  {"name":"typed-reply-buffer-config-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811484008400cd0400010203030404010102a17403a172"},
-  {"name":"typed-reply-buffer-config-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811485008400cd0400010203030404010102a17403a172008400cd0400010203030404"},
-  {"name":"typed-reply-buffer-config-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811485008400cd0400010203030404010102a17403a1720900"},
-  {"name":"typed-reply-buffer-config-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811484008400cd0400010203030404010102a17403a17200"},
+  {"name":"typed-reply-buffer-config-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811484008200cd04000102010102a17403a172"},
+  {"name":"typed-reply-buffer-config-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811485008200cd04000102010102a17403a172008200cd04000102"},
+  {"name":"typed-reply-buffer-config-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811485008200cd04000102010102a17403a1720900"},
+  {"name":"typed-reply-buffer-config-trailing-bytes","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811484008200cd04000102010102a17403a17200"},
   {"name":"typed-reply-buffer-config-wrong-role","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"81148400a178010002a17403a172"},
   {"name":"typed-reply-list-directory-accept","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811a82000401918300a5616c696365010702c3"},
   {"name":"typed-reply-list-directory-duplicate-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"reject","error":"decode","hex":"811a83000401918300a5616c696365010702c30004"},
@@ -5516,7 +5516,7 @@
   {"name":"typed-reply-changes-since-events","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"810484000701938600a46d61696e01080209030004cf17979cfe362a000005928400a5757365727301c40201020200039205ccc88400a5757365727301c40103020103c08600a46d61696e010a020b0381012a040c05908600a46d61696e010d020e038102cfffffffffffffffff040f059002c0030f"},
   {"name":"typed-reply-migration-plan-operations","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"8106890001018400a26d31010102a56669727374030102dc0020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0382010002dc0020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0492840000010102a56974656d73030a850001010702a56974656d730491a1660591a26462050a0691010792000408c3"},
   {"name":"typed-reply-migration-status-in-doubt","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"8107890001018100b5384466626a584c746837415076743371515067746602a26d31030104dc0020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0500068600a26d3201020200030304a8696e5f646f7562740581003d080309918300a26d31010102dc0020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"},
-  {"name":"typed-reply-describe-table-full","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"81198b00a17401a46d61696e02918300910101a6737472696e6703c3030204918300a16901c202a5627472656505918200a17601cd03e806810164078400ce0010000001cd01f403cd07d0046408a5616c69636509a573746166660acd01c0"},
+  {"name":"typed-reply-describe-table-full","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"81198b00a17401a46d61696e02918300910101a6737472696e6703c3030204918300a16901c202a5627472656505918200a17601cd03e806810164078200ce0010000001cd01f408a5616c69636509a573746166660acd01c0"},
   {"name":"typed-reply-dictionary-dump-receipt","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"811584003c01c410000102030405060708090a0b0c0d0e0f020203929201a269649202a46e616d65"},
   {"name":"typed-reply-repo-alter-durability","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"810f820001018300a46d61696e01c3028200010200"},
   {"name":"typed-reply-list-validators","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","hex":"8111820001018200918200a17601cd03e801a174"},

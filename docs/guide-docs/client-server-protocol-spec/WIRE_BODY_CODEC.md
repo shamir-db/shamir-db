@@ -13,7 +13,12 @@ A variant or field has the number in its `id` (or `numeric_id`) where the dictio
 ## What may change without a new query version
 
 * Numbers are only appended. A removed member or variant keeps its number in
-  `reserved`; CI compares the dictionary with the merge base.
+  `reserved`; a numbered list that is removed entirely is recorded with all its
+  numbers (live and already-reserved) in the dictionary's top-level `removed`
+  register, whose rows are kept forever. CI compares the dictionary with the
+  merge base: a number that disappears without `reserved` or a `removed` row,
+  a row that does not match the base exactly, and any reuse or freeing of a
+  registered number all fail.
 * A server may add a fault code or a fault member. A client reads an unknown
   member as absent and an unknown code as `unknown_fault(N)`: not retryable,
   and a write may have been applied. The error replies this covers are

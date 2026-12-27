@@ -396,11 +396,9 @@ resp.results.g.records[0]; // { table: 'items', repo: 'main', config: null }
 ```ts
 await Batch.create('set-buf')
   .add('s', ddl.setBufferConfig('items', {
-    max_bytes:        1048576,
-    max_entries:      500,
-    ttl_ms:           7000,
-    flush_interval_ms: 500,
-    flush_batch_size:  256,
+    max_bytes:   1048576,
+    max_entries: 500,
+    ttl_ms:      7000,
   }, { repo: 'main' }))
   .execute(client, 'analytics');
 ```

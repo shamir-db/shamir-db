@@ -3,9 +3,13 @@
 
 A variant or member has the number in its ``id`` (or ``numeric_id``), else its
 declaration position. A retired number is listed in the type's ``reserved``.
-A numbered list that is gone entirely is a deliberate removal (the deletion is
-the review-visible signal). Compared with the dictionary at ``--base``: a
-number that is gone, or that now names something else, fails.
+A numbered list that is gone entirely must be recorded in the top-level
+``removed`` map (scope name -> the numbers the scope used); those numbers
+are retired for good and the register row is kept forever.
+Compared with the dictionary at ``--base``: a number that is gone, or that
+now names something else, fails; so does a scope that is gone without a
+register row, a register row that does not match the base, and a freed or
+reused registered number.
 
 Exit codes: 0 pass, 1 findings, 2 usage or unreadable input.
 """
@@ -63,17 +67,78 @@ def self_findings(dictionary):
     return findings
 
 
+def removal_findings(dictionary):
+    """Structural findings on the top-level ``removed`` register."""
+    registered = dictionary.get("removed", {})
+    if not isinstance(registered, dict):
+        return ["removed: must be an object of scope -> number list"]
+    findings = []
+    live = {name for name in dictionary["types"]}
+    for name, entry in dictionary["types"].items():
+        for variant in entry.get("variants", []):
+            if "fields" in variant:
+                live.add("%s::%s" % (name, variant["name"]))
+    for scope, row in registered.items():
+        if not isinstance(row, list) or not all(
+            isinstance(number, int) and not isinstance(number, bool)
+            for number in row
+        ):
+            findings.append("%s: removed register row must list numbers" % scope)
+        elif scope in live:
+            findings.append(
+                "%s: registered as removed but the numbered list is present" % scope
+            )
+    return findings
+
+
+def removed_scope_findings(scope, entries, reserved, row):
+    """A base scope is gone: its register row must pin every number.
+
+    The expected set is the union of the base live numbers and the base
+    ``reserved`` numbers: a row that omits either is incomplete, one that
+    lists anything else invented a number the scope never had.
+    """
+    findings = []
+    gone = dict(numbers(entries))
+    for number in reserved:
+        gone.setdefault(number, ["reserved"])
+    kept = {n for n in row if isinstance(n, int) and not isinstance(n, bool)}
+    for number, names in sorted(gone.items()):
+        if number not in kept:
+            findings.append(
+                "%s: number %d (%s) was removed" % (scope, number, names[0])
+            )
+    for number in sorted(kept - set(gone)):
+        findings.append(
+            "%s: removed register row lists number %d, which the scope "
+            "never used" % (scope, number)
+        )
+    return findings
+
+
 def compare(base, head):
-    findings = self_findings(head)
+    findings = self_findings(head) + removal_findings(head)
     if "numbering" not in base:
         return findings
     now = {scope: (numbers(e), set(r)) for scope, e, r in scopes(head)}
+    registered = head.get("removed", {})
+    if not isinstance(registered, dict):
+        registered = {}
+    base_removed = base.get("removed", {})
+    if not isinstance(base_removed, dict):
+        base_removed = {}
     for scope, entries, reserved in scopes(base):
         target = now.get(scope)
         if target is None:
-            # The whole list is gone (a deleted type or variant list): the
-            # removal itself is the review-visible signal, and no surviving
-            # number changed name or place.
+            # The whole list is gone: only legitimate with a register row
+            # that pins every number the scope used.
+            row = registered.get(scope)
+            if not isinstance(row, list):
+                findings.append("%s: the whole numbered list was removed" % scope)
+            else:
+                findings.extend(
+                    removed_scope_findings(scope, entries, reserved, row)
+                )
             continue
         live, retired = target
         for number, names in sorted(numbers(entries).items()):
@@ -90,6 +155,28 @@ def compare(base, head):
                 )
         for number in sorted(set(reserved) - retired):
             findings.append("%s: retired number %d was freed" % (scope, number))
+    for scope, row in sorted(base_removed.items()):
+        if not isinstance(row, list):
+            findings.append("%s: removed register row was dropped" % scope)
+            continue
+        kept = {
+            n for n in row if isinstance(n, int) and not isinstance(n, bool)
+        }
+        head_row = registered.get(scope)
+        if not isinstance(head_row, list):
+            findings.append("%s: removed register row was dropped" % scope)
+            continue
+        head_kept = {
+            n for n in head_row if isinstance(n, int) and not isinstance(n, bool)
+        }
+        for number in sorted(kept - head_kept):
+            findings.append(
+                "%s: removed register row lost number %d" % (scope, number)
+            )
+        for number in sorted(head_kept - kept):
+            findings.append(
+                "%s: removed register row gained number %d" % (scope, number)
+            )
     return findings
 
 

@@ -68,7 +68,12 @@ describe('shared WireFaultCode label table', () => {
       addonSource.matchAll(/"([a-z0-9_]+)"\s*=>\s*\{?\s*WireFaultCode::\w+/g),
       (match) => match[1]!,
     );
-    expect(addonLabels).toEqual(DENSE_LABELS);
+    // Round fk-fault (finding 5): the addon's `match` arms are NOT in wire-id
+    // order, so the tables are compared as MULTISETS. Sorting still detects
+    // duplicates (a duplicated arm breaks the length/counts) and wrong
+    // mappings (a label the Rust table lacks, and vice versa), only the
+    // incidental arm order is ignored.
+    expect([...addonLabels].sort()).toEqual([...DENSE_LABELS].sort());
   });
 
   it('keeps one retry table for the TS and Node clients', () => {
