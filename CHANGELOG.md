@@ -16,6 +16,19 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Fixed
+- HTTP server: after an early response the linger phase could discard up to
+  1 023 bytes more than the promised 64 KiB limit, because the last read
+  before the limit check was not clamped to the remaining budget. The drain
+  now reads at most `limit - discarded` bytes per call and stops exactly at
+  64 KiB (#2689).
+- TCP session end: after an `Ended` detach cancelled a frame read mid-frame,
+  the close-linger re-entered frame parsing on the leftover bytes, so a body
+  fragment starting with four zero octets was accepted as the graceful-close
+  sentinel and ended the wait before the client actually closed. The linger
+  now drains raw bytes without parsing frames; WebSocket transports keep the
+  frame-based fallback (#2690).
+
 ### Breaking
 - The server no longer builds Rust source into WASM functions or validators: a
   production server no longer starts a `cargo` process, so it works unchanged

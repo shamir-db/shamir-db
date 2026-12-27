@@ -654,14 +654,11 @@ async fn run_request_loop<R, W>(
         // from this side would race that as a lost connection. Whatever it
         // still sends is dropped unread.
         reader.set_reader_parked(false);
-        let peer_closed = async {
-            let mut discard = Vec::new();
-            while reader
-                .read_frame_into(MAX_FRAME_SIZE_DEFAULT, &mut discard)
-                .await
-                .is_ok()
-            {}
-        };
+        // §B23: drain raw bytes, never re-parse frames. The reader may have
+        // been cancelled mid-frame; its leftover bytes (e.g. a run of zeros
+        // inside a body) would parse as the graceful-close sentinel and end
+        // this wait before the client actually closes.
+        let peer_closed = reader.drain_until_eof(MAX_FRAME_SIZE_DEFAULT);
         let _ = tokio::time::timeout(ENDED_CLOSE_LINGER, peer_closed).await;
     }
     // Cancel all in-flight dispatch tasks (they hold Arc<conn> + tx clones).
