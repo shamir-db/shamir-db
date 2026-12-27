@@ -85,13 +85,6 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - The text of the client's connect timeout now says that the server did not
   answer.
 
-### A failed write no longer costs the row's committed value
-- Fixed: when a single write, a batched write or a delete failed inside the
-  storage log, the background cleanup of old versions took the failed
-  version as the newest and destroyed the row's last committed value, in
-  memory and after a restart. The cleanup now never removes the newest
-  version the log actually holds for the row.
-
 ### Added
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist
   of existing absolute root directories that operator-started online backup
