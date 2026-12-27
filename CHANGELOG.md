@@ -17,6 +17,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 ## [Unreleased]
 
 ### Breaking
+- `shamir-tx`: `MvccStore` no longer implements `Deref`; its internal
+  `MvccState` is private to the `mvcc_store` module. Code using
+  `<MvccStore as Deref>::Target` or `&*store` must call `MvccStore`'s methods
+  instead (#2745).
 - The server no longer builds Rust source into WASM functions or validators: a
   production server no longer starts a `cargo` process, so it works unchanged
   in release archives and images where that build never worked. A request

@@ -316,7 +316,7 @@ async fn a10_regression_common_case_bounds_history() {
     );
 
     // Current value is correct.
-    let last_committed = mvcc.gate.last_committed();
+    let last_committed = mvcc.inner.gate.last_committed();
     let result = mvcc.get_at(&key, last_committed).await.unwrap();
     assert_eq!(result, Some(Bytes::from("v10")));
 }
@@ -459,7 +459,7 @@ async fn a10_barrier_multi_generation_stall() {
     );
 
     // The current value is correct.
-    let last_committed = mvcc.gate.last_committed();
+    let last_committed = mvcc.inner.gate.last_committed();
     assert_eq!(
         mvcc.get_at(&key, last_committed).await.unwrap(),
         Some(Bytes::from("v5"))
@@ -594,8 +594,8 @@ async fn b13_snapshot_registered_between_fast_path_reads_keeps_its_anchor() {
             .set_versioned_no_wait(writer_key, Bytes::from("v4"))
             .await
     });
-    mvcc.vacuum_probe_armed.store(true, Ordering::Release);
-    mvcc.vacuum_probe_arrived.notified().await;
+    mvcc.inner.vacuum_probe_armed.store(true, Ordering::Release);
+    mvcc.inner.vacuum_probe_arrived.notified().await;
 
     // While the fast path is parked, a snapshot registers at the stalled
     // watermark — exactly the anchor version — and the stalled version
@@ -608,9 +608,11 @@ async fn b13_snapshot_registered_between_fast_path_reads_keeps_its_anchor() {
         "the snapshot must register at the stalled watermark"
     );
     stalled.commit();
-    mvcc.vacuum_probe_resume.notify_one();
+    mvcc.inner.vacuum_probe_resume.notify_one();
     writer.await.unwrap().unwrap();
-    mvcc.vacuum_probe_armed.store(false, Ordering::Release);
+    mvcc.inner
+        .vacuum_probe_armed
+        .store(false, Ordering::Release);
 
     // The snapshot still reads the value it was opened at: the anchor was
     // not reclaimed by the parked fast path, through history or overlay.

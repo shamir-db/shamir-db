@@ -69,87 +69,79 @@ pub(crate) fn decode_ts_key(physical: &[u8]) -> Option<u64> {
 ///
 /// See [module-level documentation](self) for the design rationale.
 pub struct MvccStore {
-    inner: Arc<MvccState>,
+    pub(super) inner: Arc<MvccState>,
 }
 
 /// All shared state of one [`MvccStore`], behind one `Arc`: an owned
-/// removal task holds a clone of it past the caller's lifetime. Fields are
-/// `pub(crate)` only (nothing exposed outside the crate), and there is no
-/// `DerefMut` — mutation goes through `MvccStore`'s methods.
-#[doc(hidden)]
-pub struct MvccState {
-    pub(crate) history: Arc<dyn Store>,
-    pub(crate) gate: Arc<RepoTxGate>,
+/// removal task holds a clone of it past the caller's lifetime. The type and
+/// its fields are `pub(super)` (visible only inside `mvcc_store`) — the only
+/// access path is `MvccStore`'s methods and explicit `self.inner` reads
+/// inside this crate.
+pub(super) struct MvccState {
+    pub(super) history: Arc<dyn Store>,
+    pub(super) gate: Arc<RepoTxGate>,
     /// Key → record cell (latest committed version), keyed on [`RecordKey`]
     /// (task #532; hashes byte-identically to `Bytes`).
-    pub(crate) cells: SccHashMap<RecordKey, RecordCell, THasher>,
+    pub(super) cells: SccHashMap<RecordKey, RecordCell, THasher>,
     /// Pessimistic-lock registry; empty unless a `Pessimistic` tx locks keys.
-    pub(crate) locks: SccHashMap<RecordKey, Arc<KeyLockInner>, THasher>,
+    pub(super) locks: SccHashMap<RecordKey, Arc<KeyLockInner>, THasher>,
     /// History-retention policy (lock-free `ArcSwap`); set via `set_retention`.
-    pub(crate) retention: ArcSwap<Retention>,
+    pub(super) retention: ArcSwap<Retention>,
     /// Wall-clock millis source; `0` = real clock, non-zero = frozen for
     /// deterministic retention tests (`set_test_now`).
-    pub(crate) test_now_millis: AtomicU64,
+    pub(super) test_now_millis: AtomicU64,
     /// Visible writes not yet drained to the durable history log; read
     /// paths consult it before the history store.
-    pub(crate) overlay: VersionedOverlay,
+    pub(super) overlay: VersionedOverlay,
     /// Per-version COMMIT-TIME millis, stamped on the ack-path and read
     /// non-destructively by the drainer (A14: two racing drain paths must
     /// both see the correct ts). Swept by `gc_overlay_to` once durable.
-    pub(crate) pending_ts: SccHashMap<u64, u64, THasher>,
+    pub(super) pending_ts: SccHashMap<u64, u64, THasher>,
     /// Set when a snapshot was active during a vacuum; the targeted fast
     /// path fires only while this is `false`.
-    pub(crate) vacuum_needs_scan: AtomicBool,
+    pub(super) vacuum_needs_scan: AtomicBool,
     /// In-memory ts-ordered index for `version_at_or_before_ts`, keyed
     /// `(Reverse(ts), Reverse(version))`; rebuilt lazily from history.
-    pub(crate) ts_index: TreeIndex<(Reverse<u64>, Reverse<u64>), ()>,
+    pub(super) ts_index: TreeIndex<(Reverse<u64>, Reverse<u64>), ()>,
     /// Whether the ts_index has been populated from history.
-    pub(crate) ts_index_ready: AtomicBool,
+    pub(super) ts_index_ready: AtomicBool,
     /// Mutual exclusion between the Drainer's periodic batch write and a
     /// forced `drain_to_history` (rename's Phase F.2). Sanctioned
     /// `tokio::sync::Mutex` (guard held across `.await`, low frequency);
     /// it must WAIT (#1234) — a deferral finalized entries that never
     /// landed.
-    pub(crate) drain_exclusive: tokio::sync::Mutex<()>,
+    pub(super) drain_exclusive: tokio::sync::Mutex<()>,
     /// Rows with an older version the retention may let go, and the time
     /// in millis from which to look at them.
-    pub(crate) superseded: SccHashMap<RecordKey, u64, THasher>,
+    pub(super) superseded: SccHashMap<RecordKey, u64, THasher>,
     /// Taken only to count down a commit time several rows share.
-    pub(crate) shared_time_lock: tokio::sync::Mutex<()>,
+    pub(super) shared_time_lock: tokio::sync::Mutex<()>,
     /// The exact floor of the history, see `history_floor.rs`.
-    pub(crate) history_floor: AtomicU64,
+    pub(super) history_floor: AtomicU64,
     /// The floor value on disk (block ceiling or exact), published by the
     /// owning metadata task after its `transact` settled.
-    pub(crate) history_floor_ceiling: Arc<AtomicU64>,
+    pub(super) history_floor_ceiling: Arc<AtomicU64>,
     /// The durable purge-through marker (#2628), cached after one read.
-    pub(crate) purge_through_cache: tokio::sync::OnceCell<Arc<AtomicU64>>,
+    pub(super) purge_through_cache: tokio::sync::OnceCell<Arc<AtomicU64>>,
     /// Serializes the rare floor-bearing `transact`; `Arc` so the owned
     /// task keeps the guard until the `transact` settles.
-    pub(crate) history_floor_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(super) history_floor_lock: Arc<tokio::sync::Mutex<()>>,
     /// Whether the stored floor has been loaded.
-    pub(crate) history_floor_loaded: AtomicBool,
+    pub(super) history_floor_loaded: AtomicBool,
     /// Test-only rendezvous: fired when a remover's poll of the shared
     /// countdown lock came back PENDING, proving it is queued behind
     /// another worker.
     #[cfg(test)]
-    pub(crate) shared_time_lock_contention: tokio::sync::Notify,
+    pub(super) shared_time_lock_contention: tokio::sync::Notify,
     /// Test-only (B13) probe: the fast-path vacuum announces the read
     /// point and parks while armed, so a test can register a snapshot and
     /// complete a stalled version between the floor reads.
     #[cfg(test)]
-    pub(crate) vacuum_probe_arrived: tokio::sync::Notify,
+    pub(super) vacuum_probe_arrived: tokio::sync::Notify,
     #[cfg(test)]
-    pub(crate) vacuum_probe_resume: tokio::sync::Notify,
+    pub(super) vacuum_probe_resume: tokio::sync::Notify,
     #[cfg(test)]
-    pub(crate) vacuum_probe_armed: std::sync::atomic::AtomicBool,
-}
-
-impl std::ops::Deref for MvccStore {
-    type Target = MvccState;
-
-    fn deref(&self) -> &MvccState {
-        &self.inner
-    }
+    pub(super) vacuum_probe_armed: std::sync::atomic::AtomicBool,
 }
 
 impl MvccStore {
@@ -207,11 +199,11 @@ impl MvccStore {
     /// on a default-range backend every chunk would re-read all earlier
     /// keys, so callers must fall back to the serial `snapshot_stream`.
     pub fn supports_native_range_scan(&self) -> bool {
-        self.history.supports_native_range_scan()
+        self.inner.history.supports_native_range_scan()
     }
     /// Task #2200 — NATIVE reverse range cursor on the HISTORY backend; the default `iter_range_stream_reverse` drains the whole forward range into memory, so callers must not probe.
     pub fn supports_native_reverse_range_scan(&self) -> bool {
-        self.history.supports_native_reverse_range_scan()
+        self.inner.history.supports_native_reverse_range_scan()
     }
 
     /// #1032 test seam: hold `drain_exclusive` externally so a test can
@@ -222,7 +214,7 @@ impl MvccStore {
     /// codebase that must stay production-compiled.
     #[cfg(test)]
     pub(crate) async fn lock_drain_exclusive_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.drain_exclusive.lock().await
+        self.inner.drain_exclusive.lock().await
     }
 
     /// F-71 (#898): the repo-wide committed watermark this store's `gate`
@@ -243,14 +235,14 @@ impl MvccStore {
     /// attached at all, not only when the separate (and narrower) changefeed
     /// wiring happens to also be present.
     pub fn current_committed_version(&self) -> u64 {
-        self.gate.last_committed()
+        self.inner.gate.last_committed()
     }
 
     /// Access the per-table versioned overlay. Production write paths populate
     /// it as commits become visible; tests also use it for focused merge cases.
     #[allow(dead_code)]
     pub(crate) fn overlay(&self) -> &VersionedOverlay {
-        &self.overlay
+        &self.inner.overlay
     }
 
     /// D2 P1e — drop every overlay entry whose `version <= durable_watermark`.
@@ -285,13 +277,15 @@ impl MvccStore {
         if durable_watermark == 0 {
             return;
         }
-        self.overlay.gc_upto(durable_watermark, u64::MAX);
+        self.inner.overlay.gc_upto(durable_watermark, u64::MAX);
 
         // pending_ts hygiene: remove any stamp for an already-durable version.
         // `retain` is a lock-free sweep over the (small) map; on the common
         // path it finds nothing (the drain half already removed each stamp it
         // consumed), so this is cheap.
-        self.pending_ts.retain_sync(|v, _| *v > durable_watermark);
+        self.inner
+            .pending_ts
+            .retain_sync(|v, _| *v > durable_watermark);
     }
 
     /// D2 P1e — number of entries currently in the in-memory overlay.
@@ -301,7 +295,7 @@ impl MvccStore {
     /// last_committed]` window after a drain pass, and `overlay()` itself is
     /// `pub(crate)` (not reachable from another crate). Lock-free atomic load.
     pub fn overlay_len(&self) -> usize {
-        self.overlay.len()
+        self.inner.overlay.len()
     }
 
     /// D2 P1e — number of pending commit-time stamps awaiting drain.
@@ -311,13 +305,14 @@ impl MvccStore {
     /// versions it stamps fall at or below the durable watermark. Lock-free.
     #[allow(clippy::disallowed_methods)] // O(N) ack: telemetry/test accessor, off hot path
     pub fn pending_ts_len(&self) -> usize {
-        self.pending_ts.len()
+        self.inner.pending_ts.len()
     }
 
     /// Phase 3: insert a (ts_millis, version) entry into the in-memory ts-index.
     /// Lock-free (TreeIndex::insert is a CAS-based B+ tree operation).
     pub fn ts_index_insert(&self, ts_millis: u64, version: u64) {
         let _ = self
+            .inner
             .ts_index
             .insert_sync((Reverse(ts_millis), Reverse(version)), ());
     }
@@ -338,7 +333,8 @@ impl MvccStore {
     ///
     /// Lock-free (`TreeIndex::remove` is a CAS-based B+ tree operation).
     pub(crate) fn ts_index_remove(&self, ts_millis: u64, version: u64) {
-        self.ts_index
+        self.inner
+            .ts_index
             .remove_sync(&(Reverse(ts_millis), Reverse(version)));
     }
 
@@ -348,7 +344,7 @@ impl MvccStore {
     /// path; `TreeIndex::len` is O(N) but only invoked by tests / diagnostics.
     #[allow(clippy::disallowed_methods)] // O(N) ack: telemetry/test accessor, off hot path
     pub fn ts_index_len(&self) -> usize {
-        self.ts_index.len()
+        self.inner.ts_index.len()
     }
 
     /// Phase 3: query the ts-index for the largest version whose commit ts ≤ target.
@@ -356,7 +352,8 @@ impl MvccStore {
     /// O(log N + K), where K is the number of timestamps at or below target.
     pub(crate) fn ts_index_query(&self, target_ts: u64) -> Option<u64> {
         let guard = scc::Guard::new();
-        self.ts_index
+        self.inner
+            .ts_index
             .range((Reverse(target_ts), Reverse(u64::MAX)).., &guard)
             .map(|(k, _)| k.1 .0)
             .max()
@@ -366,8 +363,8 @@ impl MvccStore {
     /// Called lazily on first `version_at_or_before_ts` if `ts_index_ready` is false.
     pub(crate) async fn ts_index_rebuild(&self) -> DbResult<()> {
         // Clear any partial entries from a previous failed rebuild before retrying.
-        self.ts_index_ready.store(false, Ordering::Release);
-        let stream = self.history.iter_stream(MAINT_SCAN_BATCH);
+        self.inner.ts_index_ready.store(false, Ordering::Release);
+        let stream = self.inner.history.iter_stream(MAINT_SCAN_BATCH);
         futures::pin_mut!(stream);
 
         while let Some(batch) = stream.next().await {
@@ -385,7 +382,7 @@ impl MvccStore {
                 self.ts_index_insert(recorded_ts, version);
             }
         }
-        self.ts_index_ready.store(true, Ordering::Release);
+        self.inner.ts_index_ready.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -400,7 +397,7 @@ impl MvccStore {
         // traversal to count live cells and refuse a populated-table rename
         // is acceptable here — no AtomicUsize mirror is warranted for it.
         #[allow(clippy::disallowed_methods)]
-        self.cells.len()
+        self.inner.cells.len()
     }
 
     /// T4-purge: the store's current wall-clock millis (test-overridable
@@ -427,10 +424,11 @@ impl MvccStore {
             // visible-but-not-yet-drained value for `(key, cur_v)`. A hit
             // (empty = tombstone → None, non-empty → Some) short-circuits; a
             // miss falls through to history.
-            if let Some(val) = self.overlay.get(key, cur_v) {
+            if let Some(val) = self.inner.overlay.get(key, cur_v) {
                 return Ok(if val.is_empty() { None } else { Some(val) });
             }
             return match self
+                .inner
                 .history
                 .get(encode_version_key(key, cur_v).into())
                 .await
@@ -455,7 +453,7 @@ impl MvccStore {
         // tail. Take the larger version (versions are globally unique, so no
         // tie). A tombstone winner (newer delete) still beats an older
         // non-tombstone write — the delete is more recent.
-        let overlay_hit = self.overlay.newest_visible(key, snapshot_version);
+        let overlay_hit = self.inner.overlay.newest_visible(key, snapshot_version);
         let history_hit = self.scan_history_newest(key, snapshot_version).await?;
         match (overlay_hit, history_hit) {
             (Some((ov_ver, ov_val)), Some((h_ver, h_val))) => {
@@ -506,7 +504,7 @@ impl MvccStore {
     /// RV-TX-2CB455A7: fail-stop refusal once a failed write's compensating
     /// cleanup could not settle its versions.
     pub(in crate::mvcc_store) fn ensure_writable(&self) -> DbResult<()> {
-        if self.gate.writes_fenced() {
+        if self.inner.gate.writes_fenced() {
             return Err(DbError::RepoRequiresReopen(
                 "failed-write cleanup left versions unsettled; writes refused".into(),
             ));
@@ -531,13 +529,13 @@ impl MvccStore {
             ops.push(KvOp::Remove(encode_version_key(key, v).into()));
             ops.push(KvOp::Remove(ts_key(v).into()));
         }
-        if let Err(e) = self.history.transact(ops).await {
+        if let Err(e) = self.inner.history.transact(ops).await {
             for guard in guards {
                 // Keep the guards armed: their versions stay unsettled so the
                 // committed floor stalls below them (fail-stop).
                 std::mem::forget(guard);
             }
-            self.gate.fence_writes();
+            self.inner.gate.fence_writes();
             log::warn!("failed-write cleanup failed ({e}); store requires reopen");
         } else {
             drop(guards);
@@ -565,7 +563,7 @@ impl MvccStore {
         // L6: capture old_v BEFORE publish_cell bumps the cell — this is the
         // prior version that targeted vacuum will remove.
         let old_v = self.current_version(&key);
-        let guard = self.gate.assign_next_version_guarded();
+        let guard = self.inner.gate.assign_next_version_guarded();
         let new_v = guard.version();
         self.publish_cell(key.clone(), new_v).await;
         let key_snapshot = key.clone();
@@ -580,7 +578,7 @@ impl MvccStore {
             ),
             KvOp::Set(ts_key(new_v).into(), ts_val),
         ];
-        if let Err(e) = self.history.transact(write_ops).await {
+        if let Err(e) = self.inner.history.transact(write_ops).await {
             // RV-TX-2CB455A7: remove the attempted version+ts keys before the
             // guard settles as Aborted, so the failed version is absent.
             self.compensate_failed_write(vec![guard], std::iter::once(&key_snapshot), &[new_v])
@@ -601,7 +599,7 @@ impl MvccStore {
         //  • no empty-window: between history.transact returning and this insert
         //    the cell reports `new_v` but history already holds the value, so any
         //    read resolves from history.
-        self.overlay.insert(key.clone(), new_v, value);
+        self.inner.overlay.insert(key.clone(), new_v, value);
         // Mark the version Materialized and advance the reader-visible floor
         // from the resulting watermark (mirrors the tx commit path). This
         // replaces the direct `raise_published(new_v)`.
@@ -613,12 +611,12 @@ impl MvccStore {
         // the two watermarks in lock-step; P1d-2 will move tx-path history
         // writes to a background drain and the non-tx path keeps marking
         // durable inline (its best-effort / no-WAL contract is unchanged).
-        self.gate.mark_durable(new_v);
+        self.inner.gate.mark_durable(new_v);
         // T1b.2 + L6: per-key count-aware vacuum reclaims superseded history
         // versions beyond the retention bound (floor: min_alive). old_v is the
         // prior version captured before publish_cell — enables targeted remove.
         if self.vacuum_key(&key_snapshot, old_v).await.is_err() {
-            self.vacuum_needs_scan.store(true, Ordering::Release);
+            self.inner.vacuum_needs_scan.store(true, Ordering::Release);
         }
         if wait {
             self.strict_ack(new_v).await?;
@@ -699,7 +697,7 @@ impl MvccStore {
         let mut history_ops: Vec<KvOp> = Vec::with_capacity(items.len() * 2);
         for (key, value) in &items {
             old_versions.push(self.current_version(key));
-            let guard = self.gate.assign_next_version_guarded();
+            let guard = self.inner.gate.assign_next_version_guarded();
             let new_v = guard.version();
             self.publish_cell(key.clone(), new_v).await;
             new_versions.push(new_v);
@@ -713,7 +711,7 @@ impl MvccStore {
         }
 
         if !history_ops.is_empty() {
-            if let Err(e) = self.history.transact(history_ops).await {
+            if let Err(e) = self.inner.history.transact(history_ops).await {
                 // RV-TX-2CB455A7: remove every attempted version+ts key
                 // before the guards settle as Aborted.
                 self.compensate_failed_write(
@@ -737,7 +735,7 @@ impl MvccStore {
         // batch write (`?` above) leaves no visible overlay entries; pre-commit
         // so the overlay carries every value before any version becomes visible.
         for ((key, value), &new_v) in items.iter().zip(new_versions.iter()) {
-            self.overlay.insert(key.clone(), new_v, value.clone());
+            self.inner.overlay.insert(key.clone(), new_v, value.clone());
         }
 
         // Mark every version Materialized and advance the reader-visible floor
@@ -755,13 +753,13 @@ impl MvccStore {
         // not matter — the durable tracker resolves contiguity the same way
         // the visibility tracker does.
         for &v in &new_versions {
-            self.gate.mark_durable(v);
+            self.inner.gate.mark_durable(v);
         }
         // T1b.2 + L6: per-key count-aware vacuum for every key in the batch.
         // old_versions[i] is the prior version captured before publish_cell.
         for ((key, _), &old_v) in items.iter().zip(old_versions.iter()) {
             if self.vacuum_key(key, old_v).await.is_err() {
-                self.vacuum_needs_scan.store(true, Ordering::Release);
+                self.inner.vacuum_needs_scan.store(true, Ordering::Release);
             }
         }
         if wait {
@@ -872,7 +870,7 @@ impl MvccStore {
         // CompletionTracker (see `set_versioned`). Drop before `commit()`
         // marks the version Aborted, so a `?`-propagated history error never
         // wedges the watermark at `new_v - 1`.
-        let guard = self.gate.assign_next_version_guarded();
+        let guard = self.inner.gate.assign_next_version_guarded();
         let new_v = guard.version();
         self.publish_cell_sync(key.clone(), new_v, true);
         // L2: single atomic log write — tombstone + ts in one transact call.
@@ -885,7 +883,7 @@ impl MvccStore {
             KvOp::Set(encode_version_key(&key, new_v).into(), Bytes::new()),
             KvOp::Set(ts_key(new_v).into(), ts_val),
         ];
-        if let Err(e) = self.history.transact(write_ops).await {
+        if let Err(e) = self.inner.history.transact(write_ops).await {
             // RV-TX-2CB455A7: remove the attempted version+ts keys before the
             // guard settles as Aborted.
             self.compensate_failed_write(vec![guard], std::iter::once(&key), &[new_v])
@@ -901,19 +899,19 @@ impl MvccStore {
         // visible overlay tombstone; the insert is post-write so it carries the
         // tombstone before the delete version becomes visible, with no empty
         // window (history holds the tombstone in the interim).
-        self.overlay.insert(key.clone(), new_v, Bytes::new());
+        self.inner.overlay.insert(key.clone(), new_v, Bytes::new());
         // Mark Materialized and advance the reader-visible floor from the
         // watermark (replaces the direct `raise_published(new_v)`).
         guard.commit();
         // P1d-1: the tombstone is durable in history (inline write above);
         // mark durable AFTER the visibility commit. Same rationale as
         // `set_versioned` — keeps `durable_watermark() <= last_committed()`.
-        self.gate.mark_durable(new_v);
+        self.inner.gate.mark_durable(new_v);
         // T1b.2 + L6: per-key count-aware vacuum reclaims superseded history
         // versions beyond the retention bound (floor: min_alive). old_v is the
         // prior version captured before publish_cell — enables targeted remove.
         if self.vacuum_key(&key, old_v).await.is_err() {
-            self.vacuum_needs_scan.store(true, Ordering::Release);
+            self.inner.vacuum_needs_scan.store(true, Ordering::Release);
         }
         if wait {
             self.strict_ack(new_v).await?;
@@ -923,6 +921,6 @@ impl MvccStore {
 
     /// Direct access to history store (for GC, recovery).
     pub fn history_store(&self) -> &Arc<dyn Store> {
-        &self.history
+        &self.inner.history
     }
 }

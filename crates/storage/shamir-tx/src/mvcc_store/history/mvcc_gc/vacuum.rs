@@ -96,28 +96,28 @@ impl MvccStore {
         //  • is_current_only() ⇒ max_count == Some(0), no age axis, no min_count
         //    floor — every old version must go (eventually, after deferral).
         //  • scan_floor() >= old_v ⇒ no running scan reads below old_v.
-        let watermark = self.gate.completion().watermark();
+        let watermark = self.inner.gate.completion().watermark();
         #[cfg(test)]
         self.test_vacuum_probe_pause().await;
-        let openings_in_flight = self.gate.snapshots_opening();
-        let snapshots_empty = self.gate.active_snapshots_empty();
+        let openings_in_flight = self.inner.gate.snapshots_opening();
+        let snapshots_empty = self.inner.gate.active_snapshots_empty();
         // A later old_v cannot replace the deferred anchor needed at W.
         // Preserve the cell's anchor and scan until completion catches up.
         if old_v > watermark {
-            self.vacuum_needs_scan.store(true, Ordering::Release);
+            self.inner.vacuum_needs_scan.store(true, Ordering::Release);
         }
         if policy.is_current_only()
             && snapshots_empty
             && !openings_in_flight
             && old_v <= watermark
-            && !self.vacuum_needs_scan.load(Ordering::Acquire)
+            && !self.inner.vacuum_needs_scan.load(Ordering::Acquire)
         {
             if old_v == 0 {
                 return Ok(()); // append-only, no prior version
             }
             // A running scan may still need the deferred version: it stays,
             // and the sweep takes it later.
-            let pinned = self.gate.scan_floor() < old_v;
+            let pinned = self.inner.gate.scan_floor() < old_v;
             // A10: atomically defer old_v. Since old_v <= W, it replaces the
             // previous anchor for fresh snapshots; the opening barrier also
             // protects readers mid-registration. old_v itself is not deleted.
@@ -152,7 +152,7 @@ impl MvccStore {
             && snapshots_empty
             && openings_in_flight
             && old_v <= watermark
-            && !self.vacuum_needs_scan.load(Ordering::Acquire)
+            && !self.inner.vacuum_needs_scan.load(Ordering::Acquire)
             && old_v != 0
         {
             // Update bookkeeping only — no physical deletes.
@@ -174,7 +174,7 @@ impl MvccStore {
         if policy.max_count.is_none() && policy.max_age_secs.is_none() {
             return; // every version is kept
         }
-        match self.superseded.entry_sync(row) {
+        match self.inner.superseded.entry_sync(row) {
             scc::hash_map::Entry::Occupied(mut e) => {
                 if at < *e.get() {
                     *e.get_mut() = at;
@@ -193,7 +193,7 @@ impl MvccStore {
     pub fn take_superseded(&self) -> Vec<RecordKey> {
         let now = self.now_millis();
         let mut due = Vec::new();
-        self.superseded.retain_sync(|row, at| {
+        self.inner.superseded.retain_sync(|row, at| {
             let is_due = *at <= now;
             if is_due {
                 due.push(row.clone());
@@ -219,7 +219,7 @@ impl MvccStore {
             return Ok(0);
         }
         let soon = self.now_millis().saturating_add(SWEEP_DELAY_MS);
-        if newest > self.gate.durable_watermark() {
+        if newest > self.inner.gate.durable_watermark() {
             self.look_again(row, soon);
             return Ok(0);
         }
@@ -250,6 +250,7 @@ impl MvccStore {
     /// and the number of versions removed.
     async fn forget_deleted(&self, key: &[u8], newest: u64) -> DbResult<(Option<u64>, usize)> {
         let gone = self
+            .inner
             .cells
             .read_sync(key, |_, c| {
                 c.removed && c.version == newest && c.reserved_by == 0
@@ -258,10 +259,10 @@ impl MvccStore {
         if !gone {
             return Ok((None, 0));
         }
-        if newest > self.gate.min_alive() || self.gate.snapshots_opening() {
+        if newest > self.inner.gate.min_alive() || self.inner.gate.snapshots_opening() {
             return Ok((Some(0), 0));
         }
-        let time = self.history.get(ts_key(newest).into()).await.ok();
+        let time = self.inner.history.get(ts_key(newest).into()).await.ok();
         if let Some(age) = self.retention().max_age_secs {
             let Some(ts) = time.as_deref().and_then(decode_commit_time) else {
                 return Ok((None, 0));
@@ -276,6 +277,7 @@ impl MvccStore {
         prefix.extend_from_slice(key);
         prefix.put_u8(crate::version_codec::VERSION_SEP);
         let stream = self
+            .inner
             .history
             .scan_prefix_stream(prefix.freeze(), MAINT_SCAN_BATCH);
         futures::pin_mut!(stream);
@@ -300,6 +302,7 @@ impl MvccStore {
             // An older version still visible in the overlay must not be
             // exposed by removing the tombstone over it: retry later.
             if self
+                .inner
                 .overlay
                 .newest_visible(key, newest.saturating_sub(1))
                 .is_some()
@@ -314,7 +317,7 @@ impl MvccStore {
                     forget: true,
                 }])
                 .await?;
-        } else if self.overlay.get(key, newest).is_none() {
+        } else if self.inner.overlay.get(key, newest).is_none() {
             // Nothing durable and nothing undrained: the row is fully
             // gone, drop the cell. Otherwise the overlay still needs it.
             self.forget_cell(key, newest);
@@ -324,7 +327,7 @@ impl MvccStore {
 
     /// The commit time of `version`, also while it is not drained yet.
     async fn commit_time_of(&self, version: u64) -> Option<u64> {
-        if let Some(ts) = self.pending_ts.read_sync(&version, |_, ts| *ts) {
+        if let Some(ts) = self.inner.pending_ts.read_sync(&version, |_, ts| *ts) {
             return Some(ts);
         }
         self.try_lookup_ts(version).await.ok().flatten()
@@ -332,7 +335,8 @@ impl MvccStore {
 
     /// Drop the cell of a removed row, unless a writer has moved on meanwhile.
     pub(super) fn forget_cell(&self, key: &[u8], removed_at: u64) {
-        self.cells
+        self.inner
+            .cells
             .remove_if_sync(key, |c| c.version == removed_at && c.reserved_by == 0);
     }
 
@@ -341,7 +345,7 @@ impl MvccStore {
     /// go (`None` when nothing is left to wait for) and the number removed.
     async fn vacuum_scan(&self, key: &[u8], keep_from: u64) -> DbResult<(Option<u64>, usize)> {
         let policy = self.retention();
-        let snapshots_empty = self.gate.active_snapshots_empty();
+        let snapshots_empty = self.inner.gate.active_snapshots_empty();
         let mut look_again_at: Option<u64> = None;
         let mut wait_until = |at: u64| {
             look_again_at = Some(look_again_at.map_or(at, |known| known.min(at)));
@@ -350,7 +354,7 @@ impl MvccStore {
         // L6: if a snapshot is active, set the flag so the targeted fast path
         // does not fire until a full scan vacuum cleans up accumulated versions.
         if !snapshots_empty {
-            self.vacuum_needs_scan.store(true, Ordering::Release);
+            self.inner.vacuum_needs_scan.store(true, Ordering::Release);
         }
 
         let max_count = policy.max_count.map(|m| m as usize);
@@ -362,8 +366,8 @@ impl MvccStore {
             .map(|s| s.saturating_mul(1000))
             .map(|ms| self.now_millis().saturating_sub(ms));
         let max_age_ms = policy.max_age_secs.unwrap_or(0).saturating_mul(1000);
-        let min_alive = self.gate.min_alive();
-        let have_live_snapshot = !self.gate.active_snapshots_empty();
+        let min_alive = self.inner.gate.min_alive();
+        let have_live_snapshot = !self.inner.gate.active_snapshots_empty();
 
         // Scan this key's history entries (prefix scan on the version-key
         // encoding `key || 0xFF || version_be`). The prefix naturally excludes
@@ -374,7 +378,10 @@ impl MvccStore {
             p.put_u8(crate::version_codec::VERSION_SEP);
             p.freeze()
         };
-        let stream = self.history.scan_prefix_stream(prefix, MAINT_SCAN_BATCH);
+        let stream = self
+            .inner
+            .history
+            .scan_prefix_stream(prefix, MAINT_SCAN_BATCH);
         futures::pin_mut!(stream);
 
         // Collect (version, physical_key) for all history entries of this key.
@@ -544,9 +551,10 @@ impl MvccStore {
         // another key may still have versions above W from the same gap.
         if snapshots_empty
             && cur_v <= min_alive
-            && self.gate.version_allocation_high_water_mark() <= self.gate.completion().watermark()
+            && self.inner.gate.version_allocation_high_water_mark()
+                <= self.inner.gate.completion().watermark()
         {
-            self.vacuum_needs_scan.store(false, Ordering::Release);
+            self.inner.vacuum_needs_scan.store(false, Ordering::Release);
         }
         Ok((look_again_at, removed))
     }
@@ -583,7 +591,7 @@ impl MvccStore {
     pub async fn gc_below(&self, min_version: u64) -> DbResult<usize> {
         // Two scans retain only one anchor version per distinct key; deletion
         // is streamed in fixed-size storage batches, never a per-key history Vec.
-        let stream = self.history.iter_stream(MAINT_SCAN_BATCH);
+        let stream = self.inner.history.iter_stream(MAINT_SCAN_BATCH);
         futures::pin_mut!(stream);
 
         let mut newest_by_key: TFxMap<Vec<u8>, u64> = TFxMap::default();
@@ -604,7 +612,7 @@ impl MvccStore {
         // is necessarily O(distinct keys); candidate versions are not retained.
         let mut doomed: Vec<Doomed> = Vec::with_capacity(MAINT_SCAN_BATCH);
         let mut deleted = 0usize;
-        let stream = self.history.iter_stream(MAINT_SCAN_BATCH);
+        let stream = self.inner.history.iter_stream(MAINT_SCAN_BATCH);
         futures::pin_mut!(stream);
         while let Some(batch) = stream.next().await {
             for (phys_key, _value) in batch? {
@@ -683,7 +691,7 @@ impl MvccStore {
         through: u64,
     ) -> DbResult<usize> {
         // Snapshot once so both scans use the same retention boundary.
-        let min_alive = self.gate.min_alive();
+        let min_alive = self.inner.gate.min_alive();
 
         // Phase 1: one bounded pass. ts-keys ([TS_TAG][v_be], 9 bytes) are
         // skipped: decode_version_key returns None for them (separator
@@ -693,7 +701,7 @@ impl MvccStore {
         // the second scan, never by a global ts-index that a missing
         // entry or a clock set back would misread.
         let mut anchors: TFxMap<Vec<u8>, (u64, bool, bool, Option<Doomed>)> = TFxMap::default();
-        let stream = self.history.iter_stream(MAINT_SCAN_BATCH);
+        let stream = self.inner.history.iter_stream(MAINT_SCAN_BATCH);
         futures::pin_mut!(stream);
         while let Some(batch) = stream.next().await {
             // A long purge and a long read share the workers.
@@ -725,7 +733,7 @@ impl MvccStore {
         // and is never flushed at the end of the scan.
         let mut deleted = 0usize;
         let mut doomed: Vec<Doomed> = Vec::with_capacity(MAINT_SCAN_BATCH);
-        let stream = self.history.iter_stream(MAINT_SCAN_BATCH);
+        let stream = self.inner.history.iter_stream(MAINT_SCAN_BATCH);
         futures::pin_mut!(stream);
         while let Some(batch) = stream.next().await {
             tokio::task::yield_now().await;
@@ -740,7 +748,7 @@ impl MvccStore {
                 .collect();
             let ts_keys: Vec<RecordKey> =
                 versions.iter().map(|(_, v, _)| ts_key(*v).into()).collect();
-            let times = self.history.get_many(ts_keys).await?;
+            let times = self.inner.history.get_many(ts_keys).await?;
             for ((orig, version, empty), time) in versions.into_iter().zip(times) {
                 let Some((anchor, others, stopped, pending)) = anchors.get_mut(orig) else {
                     continue;
@@ -769,13 +777,13 @@ impl MvccStore {
                 // A deleted row of which only the tombstone is left.
                 let dead = empty
                     && version <= min_alive
-                    && version <= self.gate.durable_watermark()
-                    && !self.gate.snapshots_opening()
+                    && version <= self.inner.gate.durable_watermark()
+                    && !self.inner.gate.snapshots_opening()
                     && !*others
                     && [0, version].contains(&self.current_version(orig))
                     // Removing the tombstone must not expose an older
                     // version still visible in the overlay.
-                    && self
+                    && self.inner
                         .overlay
                         .newest_visible(orig, version.saturating_sub(1))
                         .is_none();
@@ -888,11 +896,11 @@ impl MvccStore {
     /// while RUNNING (bounded wait for readers); the full-map synchronous
     /// walk is acceptable here — this is the off-hot-path GC prune.
     pub(crate) async fn prune_version_cache(&self) {
-        let min_alive = self.gate.min_alive();
+        let min_alive = self.inner.gate.min_alive();
         // A version not yet in history needs its cell: the drain writes older
         // versions of the key first, and one of them would fill an empty cell.
-        let durable = self.gate.durable_watermark();
-        self.cells.retain_sync(|_key, c| {
+        let durable = self.inner.gate.durable_watermark();
+        self.inner.cells.retain_sync(|_key, c| {
             c.version >= min_alive || c.version > durable || c.reserved_by != 0
         });
     }
@@ -902,7 +910,7 @@ impl MvccStore {
     ///
     /// Run GC using the gate's `min_alive()` as the threshold.
     pub async fn gc(&self) -> DbResult<usize> {
-        let min = self.gate.min_alive();
+        let min = self.inner.gate.min_alive();
         self.gc_below(min).await
     }
 }
@@ -913,9 +921,9 @@ impl MvccStore {
     /// is armed, so a test can register a snapshot and move the watermark
     /// between the floor observations `vacuum_key` makes.
     pub(crate) async fn test_vacuum_probe_pause(&self) {
-        if self.vacuum_probe_armed.load(Ordering::Acquire) {
-            self.vacuum_probe_arrived.notify_waiters();
-            self.vacuum_probe_resume.notified().await;
+        if self.inner.vacuum_probe_armed.load(Ordering::Acquire) {
+            self.inner.vacuum_probe_arrived.notify_waiters();
+            self.inner.vacuum_probe_resume.notified().await;
         }
     }
 }
