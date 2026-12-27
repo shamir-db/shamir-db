@@ -88,7 +88,7 @@ impl MvccStore {
     /// cancel-safe: yes — only acknowledgement is abandoned.
     #[doc(hidden)]
     pub async fn await_non_tx_ack(&self, version: u64, wait: VisibilityWait) -> VisibilityState {
-        self.gate.await_non_tx_ack(version, wait).await
+        self.inner.gate.await_non_tx_ack(version, wait).await
     }
 
     /// cancel-safe: NO mid-write; only post-known observation is cancel-safe.
@@ -227,7 +227,7 @@ impl MvccStore {
         let ts_val = Bytes::from(ts_ms.to_le_bytes().to_vec());
         let mut history_ops: Vec<KvOp> = Vec::with_capacity(items.len() * 2);
         for (key, value) in &items {
-            let guard = self.gate.assign_next_version_guarded();
+            let guard = self.inner.gate.assign_next_version_guarded();
             let new_v = guard.version();
             self.publish_cell(key.clone(), new_v).await;
             new_versions.push(new_v);
@@ -241,7 +241,7 @@ impl MvccStore {
         }
 
         if !history_ops.is_empty() {
-            if let Err(e) = self.history.transact(history_ops).await {
+            if let Err(e) = self.inner.history.transact(history_ops).await {
                 // RV-TX-2CB455A7: remove every attempted version+ts key
                 // before the guards settle as Aborted.
                 self.compensate_failed_write(
@@ -261,7 +261,7 @@ impl MvccStore {
 
         // P1c: dual-write — populate the overlay.
         for ((key, value), &new_v) in items.iter().zip(new_versions.iter()) {
-            self.overlay.insert(key.clone(), new_v, value.clone());
+            self.inner.overlay.insert(key.clone(), new_v, value.clone());
         }
 
         let keys = items.into_iter().map(|(key, _)| key).collect();
@@ -293,11 +293,11 @@ impl MvccStore {
         }
         // P1d-1: mark each version durable.
         for &v in &new_versions {
-            self.gate.mark_durable(v);
+            self.inner.gate.mark_durable(v);
         }
         for key in &keys {
             if self.vacuum_key(key, 0).await.is_err() {
-                self.vacuum_needs_scan.store(true, Ordering::Release);
+                self.inner.vacuum_needs_scan.store(true, Ordering::Release);
             }
         }
     }
@@ -307,7 +307,7 @@ impl MvccStore {
         WriteOutcome {
             value: version,
             commit_version: (version != 0).then_some(version),
-            visibility: self.gate.await_non_tx_ack(version, wait).await,
+            visibility: self.inner.gate.await_non_tx_ack(version, wait).await,
         }
     }
 
