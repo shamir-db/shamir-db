@@ -1,5 +1,6 @@
 //! Segment file tests.
 
+mod dir_sync_tests;
 mod frame_recovery_tests;
 mod hostile_decoder_tests;
 mod hostile_replay_tests;

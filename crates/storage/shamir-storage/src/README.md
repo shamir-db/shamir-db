@@ -8,9 +8,14 @@ journal-based, keyspace-oriented KV store) — and three always-compiled,
 in-RAM implementations: `InMemoryStore`, `CachedStore` (a full-mirror
 read cache + sync/async write wrapper), and `MemBufferStore` (a
 `moka`-backed write-back buffer). The `Cached`/`MemBuffer` wrappers are
-*decorators*: they stack on top of any other backend (`Cached →
-MemBuffer → Fjall` is the default disk stack; see `shamir-engine`'s
-`BoxRepoFactory`).
+*decorators*: they stack on top of any other backend. The **default disk
+stack is `ReadCached → Fjall`**: `BoxRepoFactory::fjall` puts a read cache
+(`ReadCacheStore`, see `storage_membuffer/read_cache.rs`) over Fjall —
+every write through it awaits the backing store, so a completed `set` is
+already in the lower layer (it is still not an fsync: client-transaction
+durability comes from the WAL, not from the storage engine). `MemBuffer`
+(write-back, `set` returns before `inner` is touched) is applied only on
+explicit opt-in via `BoxRepoFactory::membuffer`.
 
 ## Architecture
 
@@ -146,7 +151,7 @@ pub trait Repo: Send + Sync {
 |---------|------|----------|------|
 | **InMemory** | `scc::TreeIndex` (lock-free sorted B+ tree) | always | Testing, ephemeral / cache-tier deployments. `scan_prefix_stream` does an `O(log N + matches)` range walk. |
 | **Cached** | Wrapper (full-mirror cache over any `Store`) | always | Small hot datasets whose working set fits in RAM. Loads every record from `inner` on construction; reads are then pure-memory. Two write modes (`Sync` / `Async`). |
-| **MemBuffer** | Wrapper (`moka` W-TinyLFU write-back buffer over any `Store`) | always | Bounded RAM write-back cache with background flush to `inner`. The default wrapper every disk backend is constructed inside (via `shamir-engine`'s `BoxRepoFactory`). |
+| **MemBuffer** | Wrapper (`moka` W-TinyLFU write-back buffer over any `Store`) | always | Bounded RAM write-back cache with background flush to `inner`; `set` returns before `inner` is touched. **Opt-in only** — the default `BoxRepoFactory::fjall` stack uses the `ReadCached` wrapper instead. |
 | **Fjall** | LSM-tree (journal-based, keyspaces) | `feature = "fjall"` (on by default) | The only on-disk backend. Cross-keyspace atomic write batches; prefix/range scans via the LSM index. |
 
 The four `Cargo.toml`/`lib.rs` annotations above are the complete set —
@@ -189,10 +194,12 @@ repo.store_delete("users").await?;
 
 Application code does not normally construct `FjallRepo` by hand — it goes
 through `shamir-engine`'s `BoxRepoFactory`, which composes the wrapper
-layers. `BoxRepoFactory::fjall(path)` returns `MemBuffer(Fjall(...))` by
-default; `BoxRepoFactory::fjall_raw(path)` returns the unwrapped `Fjall`;
-`BoxRepoFactory::cached(inner, mode)` stacks a `CachedStore` on top. See
-`shamir-engine::repo::repo_types`.
+layers. `BoxRepoFactory::fjall(path)` returns `ReadCached(Fjall(...))` by
+default (a read cache whose writes await the lower layer — NOT a
+deferred-write buffer); `BoxRepoFactory::fjall_raw(path)` returns the
+unwrapped `Fjall`; `BoxRepoFactory::membuffer(...)` opts into write-back
+`MemBuffer`; `BoxRepoFactory::cached(inner, mode)` stacks a `CachedStore`
+on top. See `shamir-engine::repo::repo_types`.
 
 ## Backend-Specific Details
 
@@ -251,8 +258,11 @@ cached.flush().await?;                              // drain Async-mode pending 
 
 Concurrent **write-back** buffer over any `Store`, with `moka` as the
 in-RAM cache (`moka::future::Cache<RecordKey, Slot>`, W-TinyLFU eviction).
-This is the wrapper `BoxRepoFactory` installs around every disk backend by
-default.
+This is an OPT-IN wrapper (`BoxRepoFactory::membuffer`); the default disk
+stack uses the read cache (`ReadCacheStore`, same module folder,
+`read_cache.rs`), whose every write awaits `inner` before returning.
+Completion of a write on the default stack is still not an fsync —
+durability of acked transactions comes from the WAL.
 
 - **Write path**: `insert` / `set` / `remove` return as soon as the
   `moka` cache + a `DashMap`-backed `dirty` set are updated — `inner` is
@@ -406,10 +416,11 @@ is no per-engine `cargo test test_<backend>` list anymore.
 | **Unit tests / ephemeral data** | `InMemoryStore` |
 | **Persistence (production)** | Fjall — the only on-disk backend |
 | **Small hot dataset, reads must avoid disk latency** | `CachedStore` wrapper over Fjall (or over `MemBuffer(Fjall)`) |
-| **Bounded RAM write-back cache with background flush** | `MemBufferStore` wrapper (the default disk stack already is `MemBuffer(Fjall)`) |
+| **Bounded RAM write-back cache with background flush** | `MemBufferStore` wrapper — opt-in via `BoxRepoFactory::membuffer` (the default disk stack is `ReadCached(Fjall)`) |
 
 The wrapper layers compose: `BoxRepoFactory::cached(fjall(path), mode)`
-yields `Cached → Fjall`; the default disk stack is `MemBuffer → Fjall`.
+yields `Cached → Fjall`; the default disk stack is `ReadCached → Fjall`
+(`MemBuffer → Fjall` only when `membuffer` is chosen explicitly).
 
 ### Memory Usage
 - **Streaming**: constant memory per batch regardless of dataset size.

@@ -133,6 +133,15 @@ pub struct MvccState {
     /// another worker.
     #[cfg(test)]
     pub(crate) shared_time_lock_contention: tokio::sync::Notify,
+    /// Test-only (B13) probe: the fast-path vacuum announces the read
+    /// point and parks while armed, so a test can register a snapshot and
+    /// complete a stalled version between the floor reads.
+    #[cfg(test)]
+    pub(crate) vacuum_probe_arrived: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) vacuum_probe_resume: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) vacuum_probe_armed: std::sync::atomic::AtomicBool,
 }
 
 impl std::ops::Deref for MvccStore {
@@ -173,6 +182,12 @@ impl MvccStore {
                 history_floor_loaded: AtomicBool::new(false),
                 #[cfg(test)]
                 shared_time_lock_contention: tokio::sync::Notify::new(),
+                #[cfg(test)]
+                vacuum_probe_arrived: tokio::sync::Notify::new(),
+                #[cfg(test)]
+                vacuum_probe_resume: tokio::sync::Notify::new(),
+                #[cfg(test)]
+                vacuum_probe_armed: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }

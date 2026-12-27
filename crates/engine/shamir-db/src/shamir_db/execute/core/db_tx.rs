@@ -480,21 +480,40 @@ impl ShamirDb {
         // Resolve the store BEFORE the authorization gate: the caller has
         // already taken the context out of the parked transaction, so an early
         // return must release this transaction's Level-3 record locks itself —
-        // `InteractiveTx::drop` cannot (its context is gone). A database or
-        // repository that no longer resolves has no reachable store left, so
-        // there is nothing to release there.
-        let db = self.get_db(db_name).ok_or_else(|| BatchError::QueryError {
-            alias: String::new(),
-            message: format!("Database '{}' not found", db_name),
-            code: None,
-        })?;
-        let repo = db
-            .get_repo(repo_name)
-            .ok_or_else(|| BatchError::QueryError {
+        // `InteractiveTx::drop` cannot (its context is gone). The release goes
+        // through the tx's ORIGINAL store binding (`begin_tx` captured the
+        // repo's per-table MVCC map): a rename re-keys the repo but shares the
+        // map, so the locks stay releasable even when the old name no longer
+        // resolves (B4).
+        let db = self.get_db(db_name);
+        let repo = db.as_ref().and_then(|db| db.get_repo(repo_name));
+        let Some(repo) = repo else {
+            tx.release_locked_keys_via_binding().await;
+            let missing = if db.is_none() {
+                format!("Database '{}' not found", db_name)
+            } else {
+                format!("Repository '{}' not found", repo_name)
+            };
+            return Err(BatchError::QueryError {
                 alias: String::new(),
-                message: format!("Repository '{}' not found", repo_name),
+                message: missing,
                 code: None,
-            })?;
+            });
+        };
+        // Name reuse: the old name now resolves to a DIFFERENT repository
+        // (fresh MVCC map). Refuse, releasing through the original binding —
+        // the same identity rule the parked path enforces via `tx_gate`.
+        if !tx.bound_to(repo.per_table_mvcc()) {
+            tx.release_locked_keys_via_binding().await;
+            return Err(BatchError::QueryError {
+                alias: String::new(),
+                message: format!(
+                    "Repository '{}' changed since the transaction began",
+                    repo_name
+                ),
+                code: None,
+            });
+        }
         // A session whose rights narrowed while the transaction was parked
         // lands here with staged record locks still held. Release them the way
         // the pipeline's own abort arms do (`acknowledgement/tail.rs`). The

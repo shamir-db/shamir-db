@@ -231,6 +231,22 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   staged together with the rows after the last fallible step, so a refused
   statement leaves neither; earlier statements of the same transaction keep
   their staged rows and vectors (#2601).
+- A direct multi-row insert that succeeds no longer bypasses serializable
+  isolation: a concurrent serializable transaction now detects the
+  conflicting inserts at commit and aborts with the serialization error.
+- When a direct commit fails after a repository rename, it now releases
+  record locks in the original repository.
+- On Unix, an error syncing the parent directory of the WAL file is no
+  longer swallowed at open or during WAL rotation retry: the directory
+  fsync's result propagates to the caller instead of reporting a WAL a
+  power loss could take with the unsynced directory entry.
+- The vendored HNSW library's full iterator reuses the graph guard it
+  already holds instead of reacquiring it, so it no longer deadlocks
+  against a writer queued for the graph lock.
+- A retention vacuum no longer drops a guaranteed old version when a
+  failed write left a phantom version number in the row's cell.
+- A snapshot opened while the eager vacuum's fast path was mid-check no
+  longer loses the history version it needs at its floor.
 
 ### Vector search during a quantization transition no longer stalls the runtime
 - Fixed: while an SQ8 quantization fit was settling, filtered and unfiltered

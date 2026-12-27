@@ -429,14 +429,6 @@ impl TableManager {
             (ids, 0)
         };
 
-        // F4b-4: the V1 per-table WAL marker (`begin_with_delta`/`commit`)
-        // is GONE. This batched non-tx insert path is now reachable only via
-        // the query_runner's non-tx branch — which routes through the implicit
-        // Snapshot tx (`run_implicit_batch_tx` → `execute_insert_tx`) and emits
-        // ONE `WalEntryV2` to the repo file WAL — and from tests. Crash
-        // recoverability is therefore owned by the file WAL, not the V1 marker.
-        // (`shamir_wal::WalManager` + V1 codec removed in F5c.)
-
         // 4. counter + indexes (all in info_store).
         self.counter.increment(ids.len() as i64).await?;
         let pairs_iter = || ids.iter().zip(values.iter());
@@ -466,10 +458,16 @@ impl TableManager {
         //    effort signal.
         self.bump_write_counter(ids.len() as u64);
 
-        // F4b-4: the SSI footprint for this batch is now recorded by the
-        // implicit-tx commit path (`gate.record_commit_writes`), since the only
-        // live caller (query_runner non-tx branch) routes through that tx. The
-        // redundant `record_nontx_ssi_footprint` call was removed here.
+        // SSI footprint for the whole batch — replan only while a Serializable
+        // tx is actually watching (same gate as `record_nontx_ssi_footprint`).
+        if let Some(cf) = &self.changefeed {
+            if cf.gate.active_serializable_count() > 0 {
+                let ssi_ops = self
+                    .sorted_indexes
+                    .plan_records_created_batch(pairs_iter(), batch_version)?;
+                self.record_nontx_ssi_footprint(batch_version, &ssi_ops);
+            }
+        }
 
         drop(_guard);
         drop(drain_guard);

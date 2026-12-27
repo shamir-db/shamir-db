@@ -248,3 +248,195 @@ async fn mvcc1_snapshot_tx_not_aborted_by_non_tx_insert() {
         result.err()
     );
 }
+
+/// MVCC-1 FIXED — DIRECT BATCH variant (`insert_many`).
+///
+/// A direct `TableManager::insert_many` does NOT route through the implicit-tx
+/// commit path, so before the fix it published no SSI footprint at all: a
+/// concurrent Serializable tx holding an IndexRange predicate committed clean
+/// over the batch's posting keys (research B13, stale F4b-4 comment in
+/// `table_manager_crud.rs`). After the fix the batch aggregates ALL sorted ops
+/// of ALL rows into ONE footprint and publishes it at the batch's MVCC version.
+///
+/// Red on the old code: `gate.commit_log_len() == 0` and commit returns Ok.
+#[tokio::test]
+async fn mvcc1_serializable_aborts_on_conflicting_direct_insert_many_index_range() {
+    let repo = make_repo();
+    repo.add_table_for_test(TableConfig::new("t"));
+    let tbl = repo.get_table("t").await.unwrap();
+    let table_token = table_token_for("t");
+
+    // Sorted index on "age" so each batch row produces a SetPosting key.
+    let interner = tbl.interner().get().await.unwrap();
+    let age_ind = interner.touch_ind("age").unwrap().into_key();
+    let idx_id = age_ind.id();
+    tbl.sorted_indexes()
+        .register(crate::index::sorted_index_manager::SortedIndexDefinition::new(
+            idx_id,
+            vec![idx_id],
+        ))
+        .await
+        .unwrap();
+
+    // tx A (Serializable): IndexRange predicate covering age >= 0.
+    let (mut tx_a, _ga) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
+    tx_a.predicate_set.push(PredicateDep::IndexRange {
+        table_token,
+        index_id: idx_id,
+        lo: Bound::Included(test_bound_key(idx_id, 0)),
+        hi: Bound::Unbounded,
+    });
+
+    // Direct batch insert (one row, age=42) while A is open.
+    let record = InnerValue::Map({
+        let mut m = new_map();
+        let age_key = shamir_types::core::interner::InternerKey::new(idx_id);
+        m.insert(age_key, InnerValue::Int(42));
+        m
+    });
+    tbl.insert_many(&[record]).await.unwrap();
+
+    // The direct batch must publish its footprint (the fix under test).
+    let gate = repo.tx_gate().await.unwrap();
+    assert!(
+        gate.commit_log_len() >= 1,
+        "direct insert_many must publish an SSI footprint"
+    );
+
+    // Stage a durable write (avoid C6 fast-path), then commit: must abort.
+    tbl.insert_tx(&InnerValue::Str("tx_write".into()), Some(&mut tx_a))
+        .await
+        .unwrap();
+    match repo.commit_tx(tx_a).await {
+        Err(CommitError::PhantomConflict { dep }) => {
+            assert!(
+                dep.contains("IndexRange"),
+                "dep summary should name IndexRange: {dep}"
+            );
+        }
+        other => panic!(
+            "MVCC-1 fix (direct insert_many): expected PhantomConflict but got {:?}",
+            other
+                .map(|o| format!("Ok({:?})", o.commit_version))
+                .unwrap_or_else(|e| format!("Err({e})"))
+        ),
+    }
+}
+
+/// MVCC-1 FIXED — DIRECT BATCH, MATCH ON FIRST ROW ONLY.
+///
+/// A multi-row direct `insert_many` where only the FIRST row's key falls
+/// inside tx A's IndexRange: the aggregate footprint covers every row, so the
+/// commit must still abort. Guards against publishing only the last row (or
+/// only the batch maximum version) instead of the whole set.
+#[tokio::test]
+async fn mvcc1_serializable_aborts_when_only_first_batch_row_conflicts() {
+    let repo = make_repo();
+    repo.add_table_for_test(TableConfig::new("t"));
+    let tbl = repo.get_table("t").await.unwrap();
+    let table_token = table_token_for("t");
+
+    let interner = tbl.interner().get().await.unwrap();
+    let age_ind = interner.touch_ind("age").unwrap().into_key();
+    let idx_id = age_ind.id();
+    tbl.sorted_indexes()
+        .register(crate::index::sorted_index_manager::SortedIndexDefinition::new(
+            idx_id,
+            vec![idx_id],
+        ))
+        .await
+        .unwrap();
+
+    // tx A: narrow IndexRange — only age = 42 conflicts; 7 and 9 do not.
+    let (mut tx_a, _ga) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
+    tx_a.predicate_set.push(PredicateDep::IndexRange {
+        table_token,
+        index_id: idx_id,
+        lo: Bound::Included(test_bound_key(idx_id, 42)),
+        // Upper bound must exclude 43: the posting key carries a trailing rid,
+        // so `Included(key(42))` would sort strictly before the real posting.
+        hi: Bound::Excluded(test_bound_key(idx_id, 43)),
+    });
+
+    let row = |age: i64| {
+        InnerValue::Map({
+            let mut m = new_map();
+            let age_key = shamir_types::core::interner::InternerKey::new(idx_id);
+            m.insert(age_key, InnerValue::Int(age));
+            m
+        })
+    };
+    // Only the first row matches the predicate.
+    tbl.insert_many(&[row(42), row(7), row(9)]).await.unwrap();
+
+    tbl.insert_tx(&InnerValue::Str("tx_write".into()), Some(&mut tx_a))
+        .await
+        .unwrap();
+    match repo.commit_tx(tx_a).await {
+        Err(CommitError::PhantomConflict { dep }) => {
+            assert!(
+                dep.contains("IndexRange"),
+                "dep summary should name IndexRange: {dep}"
+            );
+        }
+        other => panic!(
+            "MVCC-1 fix (first-row conflict): expected PhantomConflict but got {:?}",
+            other
+                .map(|o| format!("Ok({:?})", o.commit_version))
+                .unwrap_or_else(|e| format!("Err({e})"))
+        ),
+    }
+}
+
+/// MVCC-1 POSITIVE — DIRECT BATCH, NON-INTERSECTING RANGE.
+///
+/// Negative control: a direct `insert_many` whose keys fall entirely OUTSIDE
+/// tx A's IndexRange must NOT abort A (no false positives from the new
+/// publication, e.g. via `touched` alone on a predicate-matched table).
+#[tokio::test]
+async fn mvcc1_direct_insert_many_outside_range_does_not_abort_serializable_tx() {
+    let repo = make_repo();
+    repo.add_table_for_test(TableConfig::new("t"));
+    let tbl = repo.get_table("t").await.unwrap();
+    let table_token = table_token_for("t");
+
+    let interner = tbl.interner().get().await.unwrap();
+    let age_ind = interner.touch_ind("age").unwrap().into_key();
+    let idx_id = age_ind.id();
+    tbl.sorted_indexes()
+        .register(crate::index::sorted_index_manager::SortedIndexDefinition::new(
+            idx_id,
+            vec![idx_id],
+        ))
+        .await
+        .unwrap();
+
+    // tx A: IndexRange over age = 200..=300; the batch inserts ages 1 and 2.
+    let (mut tx_a, _ga) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
+    tx_a.predicate_set.push(PredicateDep::IndexRange {
+        table_token,
+        index_id: idx_id,
+        lo: Bound::Included(test_bound_key(idx_id, 200)),
+        hi: Bound::Included(test_bound_key(idx_id, 300)),
+    });
+
+    let row = |age: i64| {
+        InnerValue::Map({
+            let mut m = new_map();
+            let age_key = shamir_types::core::interner::InternerKey::new(idx_id);
+            m.insert(age_key, InnerValue::Int(age));
+            m
+        })
+    };
+    tbl.insert_many(&[row(1), row(2)]).await.unwrap();
+
+    tbl.insert_tx(&InnerValue::Str("tx_write".into()), Some(&mut tx_a))
+        .await
+        .unwrap();
+    let result = repo.commit_tx(tx_a).await;
+    assert!(
+        result.is_ok(),
+        "non-intersecting direct batch must not abort: {:?}",
+        result.err()
+    );
+}

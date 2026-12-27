@@ -78,18 +78,29 @@ impl MvccStore {
         // only physically deletes the PREVIOUSLY-deferred anchor (if any).
         // This one-generation slack is an additional safety net.
         //
+        // B13 ordering fix: the completion watermark is read BEFORE the
+        // registration checks, mirroring `RepoTxGate::min_alive`. A snapshot
+        // registering between the two observations is seen by neither: the
+        // flags predate its registration while a watermark read after it no
+        // longer bounds its floor, so the fast path could delete the anchor
+        // that fresh snapshot needs. Read first, `old_v <= watermark`
+        // covers every opener the checks below do not see.
+        //
         // Invariants:
         //  • old_v == 0 ⇒ append-only (first write), nothing to defer.
-        //  • active_snapshots_empty() ⇒ no explicit snapshot floor to protect.
-        //  • old_v <= W ⇒ old_v can serve every fresh snapshot at W or above.
+        //  • old_v <= watermark, read FIRST ⇒ covers every snapshot whose
+        //    floor was read later, plus the registered/in-flight ones caught
+        //    by the checks below.
         //  • !snapshots_opening() ⇒ no reader mid-registration (barrier clear).
         //  • !vacuum_needs_scan ⇒ no accumulated versions from snapshot epochs.
         //  • is_current_only() ⇒ max_count == Some(0), no age axis, no min_count
         //    floor — every old version must go (eventually, after deferral).
         //  • scan_floor() >= old_v ⇒ no running scan reads below old_v.
-        let snapshots_empty = self.gate.active_snapshots_empty();
-        let openings_in_flight = self.gate.snapshots_opening();
         let watermark = self.gate.completion().watermark();
+        #[cfg(test)]
+        self.test_vacuum_probe_pause().await;
+        let openings_in_flight = self.gate.snapshots_opening();
+        let snapshots_empty = self.gate.active_snapshots_empty();
         // A later old_v cannot replace the deferred anchor needed at W.
         // Preserve the cell's anchor and scan until completion catches up.
         if old_v > watermark {
@@ -444,9 +455,19 @@ impl MvccStore {
         // restored before removal.
         let mut doomed: Vec<Doomed> = Vec::new();
         // Without a cell the newest stored version is the current one.
+        // F2: a failed write leaves the cell on a phantom version whose
+        // entries the compensating cleanup removed. Ranking old versions
+        // against it shifts each one an index down, so the `min_count`
+        // floor below the newest real old version is dropped although the
+        // phantom is not an old version at all. Rank against the newest
+        // version actually present instead.
         let current = match cur_v {
             0 => entries.first().map_or(0, |(v, _)| *v),
-            v => v,
+            v => entries
+                .iter()
+                .map(|(v, _)| *v)
+                .find(|entry| *entry <= v)
+                .unwrap_or(v),
         };
         let age_enabled = age_cutoff_ms.is_some();
         let old = &entries[entries.partition_point(|(v, _)| *v >= current)..];
@@ -883,5 +904,18 @@ impl MvccStore {
     pub async fn gc(&self) -> DbResult<usize> {
         let min = self.gate.min_alive();
         self.gc_below(min).await
+    }
+}
+
+#[cfg(test)]
+impl MvccStore {
+    /// Test-only (B13): pause at the top of the fast path while the probe
+    /// is armed, so a test can register a snapshot and move the watermark
+    /// between the floor observations `vacuum_key` makes.
+    pub(crate) async fn test_vacuum_probe_pause(&self) {
+        if self.vacuum_probe_armed.load(Ordering::Acquire) {
+            self.vacuum_probe_arrived.notify_waiters();
+            self.vacuum_probe_resume.notified().await;
+        }
     }
 }

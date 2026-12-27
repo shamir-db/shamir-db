@@ -90,7 +90,7 @@ pub use repo_tx_gate::{
 pub use repo_wal_manager::RepoWalManager;
 pub use staging_store::StagingStore;
 pub use tx_context::{
-    CommitVisibility, ReleasedUniqueCache, TxContext, UniqueGuard, VectorDeltaAck,
+    CommitVisibility, ReleasedUniqueCache, RepoMvccStores, TxContext, UniqueGuard, VectorDeltaAck,
 };
 pub use types::{IsolationLevel, TxId};
 pub use version_codec::{decode_version_key, encode_version_key};
