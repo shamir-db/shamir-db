@@ -1779,8 +1779,7 @@ jobs:
       # service through its own CLI, answers /healthz over HTTP, stops and is
       # removed; a failure still cleans up.
       - name: Windows service smoke
-        shell: pwsh
-        run: ./scripts/ci/gates/compiled/windows_service_smoke.ps1
+        uses: ./.github/actions/gates/windows-service-smoke
 
   # Evidence that admitted `shamir` recursion and call chains fit the Wasm
   # stack in the release profile (fat LTO, as shipped); macOS runs it in macos.yml.
