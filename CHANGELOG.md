@@ -26,6 +26,16 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   from the `backup` block are unaffected (#2630).
 
 ### Fixed
+- `DROP USER` no longer deletes from the directory when the target's
+  ownership cannot be resolved. Previously, with a user-administration port
+  installed but no principal resolver (or a resolver that did not know the
+  target), the ownership scan was silently skipped and the drop proceeded —
+  objects could keep an owner that no longer exists. The port is now never
+  called with unresolved ownership: without `IF EXISTS` the drop is refused
+  (`not_found` for an unknown principal, `not_supported` when no resolver is
+  configured); with `IF EXISTS` an unknown principal stays the documented
+  no-op answering `existed: false`. Drops of principals the resolver knows
+  are unchanged (#2641).
 - Age-based background vacuum (`max_age_secs`) no longer leaves interior
   gaps in a row's kept history: it reclaims only a contiguous oldest
   prefix of each row's versions, stopping at the first version that any

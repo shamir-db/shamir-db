@@ -516,7 +516,7 @@ async fn tx_update_by_condition_accepted_under_budget_refused_over_it() {
     let build = |max_tx_bytes: usize| {
         ShamirDbHandler::new(shamir.clone()).with_tx_limits(TxLimitsCap { max_tx_bytes })
     };
-    let mut make_batch = || {
+    let make_batch = || {
         let mut b = Batch::new();
         b.scopes([scope.clone()]);
         let filter = filter_lte(resolver.as_ref(), "id", 11i64).expect("filter lowers");

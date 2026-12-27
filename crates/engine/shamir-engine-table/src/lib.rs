@@ -10,6 +10,9 @@ pub use support::table_resolver::TableResolver;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub use support::test_seams::index2_backfill_hook;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub use support::test_seams::statement_pause::{in_statement_pause_scope, StatementPause};
 pub(crate) use support::test_seams::tx_scan_overlay;
 pub use support::validator_bound;
 

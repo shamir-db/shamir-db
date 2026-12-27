@@ -580,15 +580,18 @@ impl ShamirDbHandler {
 const OFF_WORKER_BODY_BYTES: usize = 1024 * 1024;
 
 impl ShamirDbHandler {
-    /// Run `decode`, telling a multi-thread runtime to move its other tasks
-    /// away for a large body. THE single offload branch: threshold,
+    /// Run `decode`, letting a multi-thread runtime reschedule its other
+    /// tasks around a large body. THE single offload branch: threshold,
     /// runtime-flavour guard and `block_in_place` live only here. Under
     /// `cfg(test)`, a probe installed via `with_decode_offload_probe` is
-    /// observed INSIDE the exact `block_in_place` closure — the handshake
+    /// observed INSIDE the exact `block_in_place` closure. The handshake
     /// (`DecodeProbe::enter_and_wait_for_probe_tick`) can only complete when
-    /// that closure actually runs on the blocking pool, so mutating this
-    /// method to a direct decode fails the witness test instead of passing
-    /// through a duplicated branch.
+    /// that closure actually runs (the offload branch was taken) AND the
+    /// runtime scheduled the probe task inside it, before the actual decode
+    /// call. It does NOT claim the decode moved to the dedicated blocking
+    /// pool: `block_in_place` keeps the task on its own converted worker.
+    /// Mutating this method to a direct decode fails the witness test instead
+    /// of passing through a duplicated branch.
     fn off_worker_if_large<T>(&self, len: usize, decode: impl FnOnce() -> T) -> T {
         if len > OFF_WORKER_BODY_BYTES
             && Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread

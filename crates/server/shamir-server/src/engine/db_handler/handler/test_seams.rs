@@ -6,6 +6,38 @@ use shamir_query_types::wire::DbRequest;
 
 use super::ShamirDbHandler;
 
+/// #2596 (test-only): the interactive-tx budget seams armed on a handler
+/// instance. `tx_execute` wraps the batch future in the matching task-local
+/// scopes so they TRAVEL WITH THE FUTURE into the detached mutation worker a
+/// write batch is spawned onto (task-locals are not inherited across spawn).
+/// Both fields inert (`None` / `false`) is the production baseline. Test-only
+/// (not the `test-util` feature): the server reaches the engine-table seam
+/// through its dev-dependency, which exists only in test builds.
+#[cfg(test)]
+#[derive(Default, Clone)]
+pub(in crate::engine::db_handler) struct TxBudgetSeams {
+    /// Parks the first conditional-write scan chunk inside the admitted
+    /// statement (see `shamir_engine_table::StatementPause`).
+    pub(in crate::engine::db_handler) statement_pause:
+        Option<Arc<shamir_engine_table::StatementPause>>,
+    /// Makes the engine's caller-cap deadline read the tokio clock, so the
+    /// test's `tokio::time::advance` moves it deterministically.
+    pub(in crate::engine::db_handler) tokio_deadline_clock: bool,
+}
+
+#[cfg(test)]
+impl TxBudgetSeams {
+    /// Wrap `fut` in the armed scopes. Unarmed fields stay inert: the engine
+    /// clock reads the std baseline, and the statement pause is a no-op.
+    pub(in crate::engine::db_handler) async fn run<F: std::future::Future>(
+        &self,
+        fut: F,
+    ) -> F::Output {
+        let fut = shamir_db::engine::in_tokio_deadline_clock_scope(self.tokio_deadline_clock, fut);
+        shamir_engine_table::in_statement_pause_scope(self.statement_pause.clone(), fut).await
+    }
+}
+
 type GetRecordIdentityPauseBarriers = (Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>);
 
 #[derive(Default, Clone)]
@@ -92,11 +124,14 @@ impl FetchIdentityPause {
 }
 
 /// Deterministic witness + handshake for the `off_worker_if_large` decode
-/// offload (`handler/core.rs`). The probed decode marks `entered`, then the
-/// blocking decode thread waits on a condvar until the test probe has ticked
-/// at least once DURING the decode; the probe releases it. "The runtime keeps
-/// scheduling during the offloaded decode" is thus a barrier handshake, not
-/// a wall-clock tick threshold.
+/// offload (`handler/core.rs`). The decode caller inside the `block_in_place`
+/// closure marks `entered`, then waits on a condvar until the test probe has
+/// ticked at least once AFTER entering the closure and BEFORE the actual
+/// decode runs; the probe releases it. "The runtime keeps scheduling inside
+/// the offload closure, before the actual decode" is thus a barrier
+/// handshake, not a wall-clock tick threshold. The handshake does NOT prove
+/// the decode moved to the dedicated blocking pool: `block_in_place` keeps
+/// the task on its own converted worker.
 #[derive(Default)]
 pub(in crate::engine::db_handler) struct DecodeProbe {
     entered: std::sync::atomic::AtomicBool,
@@ -122,10 +157,10 @@ impl DecodeProbe {
         }
     }
 
-    /// Blocking decode thread, INSIDE the shared `block_in_place` closure:
-    /// mark the branch as taken, wait until the probe has ticked during the
-    /// decode, then snapshot the tick count. Bounded so a regression fails
-    /// instead of hanging.
+    /// The decode caller, INSIDE the shared `block_in_place` closure: mark
+    /// the branch as taken, wait until the probe has ticked after entering
+    /// the closure and before the decode runs, then snapshot the tick count.
+    /// Bounded so a regression fails instead of hanging.
     pub(in crate::engine::db_handler) fn enter_and_wait_for_probe_tick(&self) {
         self.entered
             .store(true, std::sync::atomic::Ordering::Release);
@@ -138,7 +173,7 @@ impl DecodeProbe {
             let now = std::time::Instant::now();
             assert!(
                 now < deadline,
-                "probe never ticked during the offloaded decode"
+                "probe never ticked inside the offload closure before the decode"
             );
             let (guard, timeout) = self
                 .decode_ready_cv
@@ -146,7 +181,7 @@ impl DecodeProbe {
                 .expect("decode probe mutex poisoned");
             ready = guard;
             if timeout.timed_out() && !*ready {
-                panic!("probe never ticked during the offloaded decode");
+                panic!("probe never ticked inside the offload closure before the decode");
             }
         }
         self.ticks_during_decode.store(
@@ -160,7 +195,8 @@ impl DecodeProbe {
         self.entered.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Probe ticks observed while the offloaded decode held the handshake.
+    /// Probe ticks observed while the offload closure held the handshake,
+    /// i.e. before the actual decode call.
     pub(in crate::engine::db_handler) fn ticks_during_decode(&self) -> usize {
         self.ticks_during_decode
             .load(std::sync::atomic::Ordering::Acquire)
@@ -182,6 +218,10 @@ pub(in crate::engine::db_handler) struct BeginPause {
     /// Test-only decode-offload witness; `None` unless a test installs one
     /// via `with_decode_offload_probe`. See `DecodeProbe`.
     pub(super) decode_probe: Option<Arc<DecodeProbe>>,
+    /// #2596 (test-only): the interactive-tx budget seams. See
+    /// [`TxBudgetSeams`].
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) tx_budget_seams: TxBudgetSeams,
 }
 
 impl BeginPause {
@@ -230,6 +270,17 @@ impl ShamirDbHandler {
         probe: Arc<DecodeProbe>,
     ) -> Self {
         self.begin_pause.decode_probe = Some(probe);
+        self
+    }
+
+    /// #2596 (test-only): arm this handler instance's interactive-tx
+    /// budget seams (statement pause + tokio-following deadline clock).
+    #[cfg(test)]
+    pub(in crate::engine::db_handler) fn with_tx_budget_seams(
+        mut self,
+        seams: TxBudgetSeams,
+    ) -> Self {
+        self.begin_pause.tx_budget_seams = seams;
         self
     }
 

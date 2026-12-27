@@ -3933,6 +3933,7 @@ dependencies = [
  "shamir-collections",
  "shamir-connect",
  "shamir-db",
+ "shamir-engine-table",
  "shamir-private-dir",
  "shamir-query-builder",
  "shamir-query-types",

@@ -29,6 +29,9 @@ pub use db_instance::migration;
 pub use repo::meta;
 pub use shamir_index as index2;
 pub mod query;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub use query::batch::in_tokio_deadline_clock_scope;
 pub mod repo;
 pub mod table;
 pub mod tx;
