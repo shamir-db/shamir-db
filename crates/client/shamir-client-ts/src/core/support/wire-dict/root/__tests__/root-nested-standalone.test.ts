@@ -58,6 +58,10 @@ interface VectorRecord {
   readonly type: string;
   readonly kind: 'accept' | 'reject';
   readonly hex: string;
+  /** Canonical re-encode of a lane #2618(b) flipped accept row whose `hex`
+   * still carries the unknown member the slice codec skips; absent when the
+   * row is already canonical. */
+  readonly canonicalHex?: string;
   readonly error?: string;
   readonly variant?: string;
 }
@@ -359,8 +363,11 @@ describe('round C3 nested slice: standalone family accept vectors (item-4 gap)',
       const writer = new WireWriter();
       writeSliceValue(writer, row.type, decoded, DEPTH);
       const reEncoded = hexOf(writer.finish());
-      if (reEncoded !== vector.hex) {
-        failures.push(`${row.name}: re-encoded ${reEncoded} != ${vector.hex}`);
+      // A flipped row carries the unknown member the slice codec skips, so
+      // the re-encode drops it: compare against `canonicalHex` when provided.
+      const expectedHex = vector.canonicalHex ?? vector.hex;
+      if (reEncoded !== expectedHex) {
+        failures.push(`${row.name}: re-encoded ${reEncoded} != ${expectedHex}`);
       }
     }
     expect(failures, `${NESTED_ACCEPT_VECTORS.length} nested vectors`).toEqual([]);
