@@ -367,6 +367,21 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   of `matches!` with an implicit allow, so a future variant must pick its
   semantics at compile time. Behaviour for existing variants is unchanged
   (#2748).
+
+- `logical-export` and `logical-import`: a failed final stdout write or flush
+  (closed pipe, full volume) is now exit code 1 with a best-effort stderr
+  note that the operation already completed and its result is published,
+  instead of a `println!` panic misreported as exit 70 (#2697). The
+  diagnostic stderr writes on the ordinary error and panic paths are also
+  best-effort now (#2698).
+- Scheduled-backup adoption bookkeeping: `retire_adopted` no longer clones
+  two strings per adopted provenance record under the record lock; it
+  compares the recorded fields by reference (#2737).
+- Subscription log correlation: every bridge event line (`delivering journal
+  event`, `bridge exited`, the four change-delivery sites, and the snapshot
+  and teardown paths) carries `sub_id` as an explicit event field, so a
+  bridge task started before a `warn → debug` level raise still logs a
+  correct `sub_id` without a reconnect (#2702).
 - `DROP USER` no longer deletes from the directory when the target's
   ownership cannot be resolved. Previously, with a user-administration port
   installed but no principal resolver (or a resolver that did not know the

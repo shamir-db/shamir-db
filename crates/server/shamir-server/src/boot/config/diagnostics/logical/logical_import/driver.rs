@@ -13,7 +13,7 @@ use shamir_db::{database_name_refusal_rule, DbError, ShamirDb, SystemStoreConfig
 use shamir_server_security::user_directory::FjallUserDirectory;
 use shamir_sync::backup::open_source_file;
 use shamir_sync::format_stamp::{inspect, StampState};
-use std::io::Read;
+use std::io::{Read, Write};
 use tokio_util::sync::CancellationToken;
 
 use super::args::LogicalImportArgs;
@@ -585,7 +585,7 @@ fn access_names(preflight: &Preflight) -> Vec<String> {
 }
 
 fn progress(message: &str) {
-    eprintln!("logical-import: {message}");
+    let _ = writeln!(std::io::stderr(), "logical-import: {message}");
 }
 
 /// `outcome=ok|error|cancelled` for a fallible phase line: a
@@ -604,9 +604,16 @@ fn outcome_of(err: Option<&LogicalImportError>) -> &'static str {
 /// <extras>` shape so CI logs can pin per-phase budgets.
 pub(super) fn phase(phase: &str, started: Instant, extras: &str) {
     let elapsed_ms = started.elapsed().as_millis();
-    if extras.is_empty() {
-        eprintln!("LOGICAL_IMPORT_PHASE phase={phase} elapsed_ms={elapsed_ms}");
+    // Best-effort: a closed stderr must not panic the progress line away.
+    let _ = if extras.is_empty() {
+        writeln!(
+            std::io::stderr(),
+            "LOGICAL_IMPORT_PHASE phase={phase} elapsed_ms={elapsed_ms}"
+        )
     } else {
-        eprintln!("LOGICAL_IMPORT_PHASE phase={phase} elapsed_ms={elapsed_ms} {extras}");
-    }
+        writeln!(
+            std::io::stderr(),
+            "LOGICAL_IMPORT_PHASE phase={phase} elapsed_ms={elapsed_ms} {extras}"
+        )
+    };
 }
