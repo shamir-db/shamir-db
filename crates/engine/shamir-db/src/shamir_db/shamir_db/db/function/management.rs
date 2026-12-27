@@ -13,8 +13,8 @@ use shamir_types::types::value::QueryValue;
 
 use super::super::super::{ArtifactKind, FunctionSource, ShamirDb};
 use super::super::db_gateway::InvokeFailure;
-use super::artifact::{ARTIFACT_ID_FIELD, HOME_DB_FIELD, fresh_artifact_id};
-use super::types::{FunctionState, optimize_name};
+use super::artifact::{fresh_artifact_id, ARTIFACT_ID_FIELD, HOME_DB_FIELD};
+use super::types::{optimize_name, FunctionState};
 #[cfg(test)]
 use crate::shamir_db::shamir_db::core::FunctionDdlHookPoint;
 

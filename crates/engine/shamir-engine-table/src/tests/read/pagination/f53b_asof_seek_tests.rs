@@ -30,9 +30,9 @@
 //!
 //! - `asof_seek_gate_fallback_on_concurrent_delete` — same but with DELETE.
 
-use crate::TableManager;
 use crate::read_asof_seek::{SeekLoopPreIterHook, TEST_SEEK_LOOP_PRE_ITER_HOOK};
 use crate::support::test_seams::test_support::filter_field_target::field_target;
+use crate::TableManager;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::read::{QueryRecord, QueryResult};
 use shamir_query_types::filter::{Filter, FilterValue};
@@ -47,8 +47,8 @@ use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::Arc;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Harness — MVCC table with a single-column sorted index on `score` (Int).
