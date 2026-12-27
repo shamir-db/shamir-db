@@ -12,6 +12,9 @@ import { RequestChannel, type ChannelSession } from '../../../client/api/channel
 import type { SubscriptionRouter } from '../../../client/subscription-router.js';
 import { MacHolderSigner } from '../../../../session-wire/credential.js';
 import { DictionaryCache } from '../../../support/dictionary/dictionary-cache.js';
+import { DB_RESPONSE_IDS } from '../../../support/wire-dict/ids/generated/ids.gen.js';
+import { WireWriter } from '../../../support/wire-dict/primitives/writer.js';
+import { decodeDbRequest } from '../../../support/wire-dict/root/request.js';
 import { encodeDbResponse } from '../../../support/wire-dict/root/response.js';
 import { decodeDbReply } from '../../../support/wire-dict/adapters/impl/c4d/bridge/db-bridge.js';
 import type { WsFramer } from '../../framing.js';
@@ -101,6 +104,51 @@ describe('a batch carried over REST', () => {
   });
 });
 
+describe('the carrier stamps the negotiated major on the encoded request', () => {
+  it('over an embedded stale version and over an omitted member', async () => {
+    const framer = {
+      recv: () => new Promise<Uint8Array>(() => {}),
+      send: () => {},
+      close: async () => {},
+    } as unknown as WsFramer;
+    // A cursor needs its repo's scope even with no named fields.
+    const dictionaries = new DictionaryCache();
+    dictionaries.applySnapshots([{
+      database: 'app', repo: 'main', incarnation: new Uint8Array(16).fill(1),
+      watermark: 0n, complete: true, entries: [],
+    }]);
+    const channel = new RequestChannel(
+      PLATFORM,
+      framer,
+      {} as ChannelSession,
+      {} as SubscriptionRouter,
+      dictionaries,
+      0,
+      async () => { throw new Error('no dictionary work expected'); },
+      () => {},
+    );
+    const sent: Uint8Array[] = [];
+    const transport = async (body: Uint8Array) => {
+      sent.push(body);
+      return encodeDbResponse({
+        kind: 'batch',
+        response: { id: 0, results: {}, execution_plan: [], execution_time_us: 0 },
+      } as never);
+    };
+    await channel.carry(
+      { op: 'execute', query_version: 1, db: 'app', batch: { id: 'mine', queries: { read: { from: 'users' } } } },
+      transport, 5,
+    );
+    await channel.carry({ op: 'create_cursor', db: 'app', query: { from: 'users' }, page_size: 25 }, transport, 5);
+    const first = decodeDbRequest(sent[0]!);
+    const second = decodeDbRequest(sent[1]!);
+    expect(first['op']).toBe('execute');
+    expect(first['query_version']).toBe(5); // overwrites the builder's 1
+    expect(second['op']).toBe('create_cursor');
+    expect(second['query_version']).toBe(5); // fills in the omitted member
+  });
+});
+
 describe('RestSession', () => {
   it('takes a fresh nonce for every request', async () => {
     const log: object[] = [];
@@ -164,13 +212,20 @@ describe('RestSession', () => {
     opened.control = async (r: object) => {
       const reply = await rawControl(r);
       if ((reply as { kind?: string }).kind !== 'rest_session_opened') return reply;
-      // A grant that announces no range: the reply LACKS the two optional
-      // members. The REAL reply path is exercised — the five-member value is
-      // encoded and decoded again through the production reply decoder the
-      // channel uses (`decodeDbReply`), so the decoded object is what the
-      // host hands to `RestSession.open`.
-      const { query_version_min: _min, query_version_max: _max, ...legacy } = reply;
-      const decoded = decodeDbReply(encodeDbResponse(legacy as { kind: string }));
+      // Write a real five-member grant as sent by a legacy peer. The
+      // production encoder writes absent plain Option members as nil.
+      const writer = new WireWriter();
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(DB_RESPONSE_IDS['rest_session_opened'].id);
+      writer.writeMapHeader(5);
+      writer.writeUnsigned(0); writer.writeBin(new Uint8Array(32).fill(2)); // handle
+      writer.writeUnsigned(1); writer.writeUnsigned(0); // generation
+      writer.writeUnsigned(2); writer.writeBin(new Uint8Array(32).fill(3)); // generation_nonce
+      writer.writeUnsigned(3); writer.writeBin(new Uint8Array(32).fill(4)); // certificate_sha256
+      writer.writeUnsigned(4); writer.writeUnsigned(5); // expires_at_ns
+      const bytes = writer.finish();
+      expect(bytes[2]).toBe(0x85); // The range members are absent.
+      const decoded = decodeDbReply(bytes);
       // The members are decoder-optional `Option<u8>`: absent decodes as
       // `null`, never the `missing struct field` decode error.
       expect(decoded['query_version_min']).toBe(null);
@@ -186,25 +241,6 @@ describe('RestSession', () => {
     expect(threw).toBeInstanceOf(QueryVersionIncompatibleError);
     expect((threw as { code: string }).code).toBe('query_version_incompatible');
     expect((threw as { serverMin: number | null }).serverMin).toBe(null);
-  });
-
-  it('stamps the REST major on a generically carried request', async () => {
-    // `RestSessionHost.carry` is the seam: `RestSession.request` passes the
-    // session's negotiated major so the carrier stamps it over whatever the
-    // builder embedded (`execute` embeds it explicitly; every other carried
-    // request relies on the stamp).
-    let carriedVersion: number | undefined;
-    const host: RestSessionHost = {
-      ...fakeHost([]),
-      async carry(request, transport, queryVersion) {
-        carriedVersion = queryVersion;
-        const reply = await transport(new TextEncoder().encode((request as { op: string }).op));
-        return { kind: 'pong', bytes: reply };
-      },
-    };
-    const rest = await RestSession.open(host, AUTHORITY, { fetch: replying([]) });
-    await rest.request({ op: 'execute', query_version: 1, db: 'app', batch: {} });
-    expect(carriedVersion).toBe(5);
   });
 
   it('surfaces a refused nonce as the server error and sends nothing', async () => {

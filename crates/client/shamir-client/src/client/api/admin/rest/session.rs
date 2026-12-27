@@ -243,7 +243,10 @@ impl RestSession {
         client.check_declared(request)?;
         client.forget_retired(&retired_by(request));
         let mut body = Vec::new();
-        encode_request_into(&mut body, request)?;
+        encode_request_into(
+            &mut body,
+            &stamped_query_version(request, self.server_query_version),
+        )?;
         let reply = client.roundtrip(&issue_rest_nonces(1)).await?;
         let DbResponse::RestNoncesIssued { nonces, .. } = reply else {
             return Err(ClientError::Protocol(
@@ -445,6 +448,35 @@ impl RestSession {
         }
         decode_reply(&body, outcome).map_err(|error| refusal.apply(error))
     }
+}
+
+/// Stamp the REST session's negotiated major on every request body that
+/// carries a query version (#2618), matching the native client's request path.
+/// Requests without a query-version member are returned unchanged.
+fn stamped_query_version(request: &DbRequest, query_version: u8) -> DbRequest {
+    let mut stamped = request.clone();
+    match &mut stamped {
+        DbRequest::WaitForVisibility {
+            query_version: v, ..
+        }
+        | DbRequest::Execute {
+            query_version: v, ..
+        }
+        | DbRequest::TxBegin {
+            query_version: v, ..
+        }
+        | DbRequest::TxExecute {
+            query_version: v, ..
+        }
+        | DbRequest::TxCommit {
+            query_version: v, ..
+        }
+        | DbRequest::CreateCursor {
+            query_version: v, ..
+        } => *v = u32::from(query_version),
+        _ => {}
+    }
+    stamped
 }
 
 fn execute_request(query_version: u8, db: &str, batch: BatchRequest) -> DbRequest {

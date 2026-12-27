@@ -61,6 +61,7 @@ fn walker_drains_scalar_query_version_slot() {
     let head_len = bytes.len();
     bytes.truncate(head_len - 3);
     bytes.push(0x00); // server_query_version scalar
+    bytes.extend_from_slice(&[0xc0; 3]); // rotation, KDF hint, dictionaries
     decode_auth_ok_frame(&bytes).expect("scalar version slot drains");
 }
 

@@ -196,6 +196,8 @@ export declare class RestSession {
   readonly authority: string;
   /** Absolute expiry of this REST session (unix nanoseconds). */
   readonly expiresAtNs: bigint;
+  /** The query-language major negotiated from the REST grant's range (#2618). */
+  readonly queryVersion: number;
   ping(): Promise<void>;
   /** Same objects as `ShamirClient.execute`. */
   execute(db: string, batch: object): Promise<BatchResponse>;

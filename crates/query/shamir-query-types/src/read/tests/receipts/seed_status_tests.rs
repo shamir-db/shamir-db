@@ -722,7 +722,7 @@ fn envelope_and_row_skip_unknown_members_and_refuse_duplicates() {
     // outer map stays 1 entry, the payload map grows 1 -> 2 entries
     // ((0 -> []), (9 -> nil)).
     let mut skipped = h("8108810090");
-    skipped[3] = 0x82;
+    skipped[2] = 0x82;
     skipped.extend_from_slice(&[0x09, 0xc0]);
     assert_eq!(
         decode_envelope(&skipped).expect("unknown payload member skipped"),
@@ -734,7 +734,7 @@ fn envelope_and_row_skip_unknown_members_and_refuse_duplicates() {
     // (b) A duplicated unknown payload id is refused: payload map 3 entries
     // ((0 -> []), (9 -> nil), (9 -> true)).
     let mut duplicated = h("8108810090");
-    duplicated[3] = 0x83;
+    duplicated[2] = 0x83;
     duplicated.extend_from_slice(&[0x09, 0xc0, 0x09, 0xc2]);
     assert!(
         decode_envelope(&duplicated).is_err(),

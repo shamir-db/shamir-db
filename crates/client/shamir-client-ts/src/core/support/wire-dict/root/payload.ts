@@ -266,10 +266,16 @@ export function readStructPayload(
     }
     throw error;
   }
-  const seen = new Set<number>();
+  const seen = new Set<number | bigint>();
   const values = new Map<number, unknown>();
   for (let i = 0; i < count; i += 1) {
     const key = reader.readIdentifier(what);
+    // Rust StrictIds rejects duplicate member ids before skipping unknowns.
+    // Like serde's `duplicate_field`, this is a `decode` error.
+    if (seen.has(key)) {
+      throw new WireStrictError('decode', `duplicate struct field index ${key}`);
+    }
+    seen.add(key);
     // Rust parity: a derived struct without `deny_unknown_fields` ignores an
     // unsigned member no field owns (its value is still fully parsed).
     const field = typeof key === 'number' ? fields.find((candidate) => candidate.index === key) : undefined;
@@ -280,11 +286,6 @@ export function readStructPayload(
       reader.skipValue(MAX_SKIP_DEPTH, what);
       continue;
     }
-    // A repeated member is serde's `duplicate_field`, a `decode` error.
-    if (seen.has(key)) {
-      throw new WireStrictError('decode', `duplicate struct field index ${key}`);
-    }
-    seen.add(key);
     const override = memberOverrides?.[field.wire];
     const value = override !== undefined ? override(reader, field) : readFieldValue(reader, field, codec, depth);
     values.set(key, value);

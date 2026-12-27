@@ -581,6 +581,11 @@ class RestSession {
     return this.#native.expiresAtNs();
   }
 
+  /** The query-language major negotiated from the REST grant's range. */
+  get queryVersion() {
+    return this.#native.queryVersion();
+  }
+
   async ping() {
     await typed(this.#native.ping());
   }

@@ -453,7 +453,6 @@ fn buffer_config_receipt_reads_members_after_an_unknown_value() {
 }
 
 #[test]
-#[rustfmt::skip]
 fn set_buffer_config_still_rejects_unknown_request_member() {
     assert!(
         wire_decode::<crate::admin::SetBufferConfigOp>(&hex("8200a17402840001010103010401"))

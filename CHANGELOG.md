@@ -28,8 +28,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   accepted with unknown capabilities. Now every session grant (password login,
   key login, activation, reconnect) and the REST session reply carry both
   bounds of the supported major range. The Rust, TypeScript and Node clients
-  negotiate the highest common major at the connection and send it in every
-  request; an incompatible or unannounced peer fails at the connection with
+  negotiate the highest common major at the connection and stamp it on every
+  request body that declares the query-version member, overriding any value the
+  builder supplied; request bodies without the member carry none. An
+  incompatible or unannounced peer fails at the connection with
   one typed error that names both ranges, before the first request
   (`ClientError::QueryVersionIncompatible` in Rust,
   `query_version_incompatible` in TypeScript and Node).
