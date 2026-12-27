@@ -49,6 +49,10 @@ pub struct SyncCoordinator {
     pub(super) done: Notify,
     waiters: AtomicUsize,
     pub(super) rounds: AtomicU64,
+    /// Worker spawns (`start()` actually spawning a leader), not completed
+    /// rounds: a start aborted before its first round is invisible to
+    /// `rounds`.
+    starts: AtomicU64,
     metric_calls: AtomicU64,
     metric_coalesced: AtomicU64,
     metric_errors: AtomicU64,
@@ -77,6 +81,7 @@ impl SyncCoordinator {
             done: Notify::new(),
             waiters: AtomicUsize::new(0),
             rounds: AtomicU64::new(0),
+            starts: AtomicU64::new(0),
             metric_calls: AtomicU64::new(0),
             metric_coalesced: AtomicU64::new(0),
             metric_errors: AtomicU64::new(0),
@@ -124,6 +129,7 @@ impl SyncCoordinator {
             coordinator: Arc::clone(self),
             armed: true,
         };
+        self.starts.fetch_add(1, Ordering::Relaxed);
         drop(tokio::spawn(async move { worker.run(guard).await }));
     }
 
@@ -428,6 +434,10 @@ impl WalGroupCommit {
     }
     pub fn instance_sync_rounds(&self) -> u64 {
         self.sync.rounds.load(Ordering::Relaxed)
+    }
+    /// Worker starts, including starts that never complete a round.
+    pub fn instance_sync_starts(&self) -> u64 {
+        self.sync.starts.load(Ordering::Relaxed)
     }
     pub fn instance_sync_coalesced(&self) -> u64 {
         self.sync.metric_coalesced.load(Ordering::Relaxed)

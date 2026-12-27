@@ -10,9 +10,12 @@
 //! stderr marker for the EXACT crash point (review finding 4): a non-zero
 //! exit alone is ambiguous (any startup panic produces one).
 //!
-//! The only permitted wait is the bounded fjall Database-lock release retry
-//! right after the child was killed (resource acquisition, not
-//! synchronization).
+//! Child lifetime is bounded by the PARENT (audit D5 2.2/4.1): the child is
+//! owned asynchronously (`kill_on_drop`), both output pipes are drained
+//! concurrently, and a local deadline kills a child that never reaches its
+//! abort point — with the partial output reported in the failure. A
+//! deadline kill is never treated as the expected abort; a child that
+//! signals readiness only gets a short post-ready grace.
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -23,8 +26,11 @@ use shamir_types::access::Actor;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::sync::Notify;
 
 use crate::meta::repl::bookmark_v3::load_bookmark_v3;
 use crate::meta::repl::receipt::receipt_key;
@@ -383,6 +389,15 @@ async fn receipt_crash_child_scenario() {
     let name = repo_name(&path);
     let repo = open_with_retry(&path, &name).await;
 
+    // Stalled-child regression scenario (D5 4.2): validate the phase, then
+    // report readiness, hold the fjall lock, and wait forever — the PARENT's
+    // deadline (short post-ready grace) must be what ends this process.
+    if std::env::var("SHAMIR_RECEIPT_CRASH_STALL").is_ok_and(|v| v == "1") {
+        eprintln!("{READY_MARKER}");
+        std::future::pending::<()>().await;
+        unreachable!("pending never resolves");
+    }
+
     let multi = std::env::var("SHAMIR_RECEIPT_CRASH_MULTI").is_ok_and(|v| v == "1");
     let tombstone = std::env::var("SHAMIR_RECEIPT_CRASH_TOMBSTONE").is_ok_and(|v| v == "1");
     let scenario = Scenario {
@@ -406,31 +421,169 @@ async fn receipt_crash_child_scenario() {
 /// process-global infrastructure.
 static PARENT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Spawns the child scenario in this test binary and returns
-/// `(exit status, combined output)`. The child is expected to DIE via
-/// `abort()` (non-zero exit: SIGABRT on Unix, exit code 3 on Windows).
-fn spawn_child(path: &Path, extra_env: &[(&str, &str)]) -> (std::process::ExitStatus, String) {
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+/// Outcome of one bounded child run. `timed_out == true` means the local
+/// deadline fired and the child was killed: it never reached its abort
+/// point, and the `output` is the PARTIAL stdout+stderr captured up to the
+/// kill (the diagnostics D5 4.1 asks for).
+struct ChildOutcome {
+    status: Option<ExitStatus>,
+    output: String,
+    timed_out: bool,
+}
+
+/// Parent-side LOCAL deadline for one child run (well inside any nextest
+/// per-test limit; not a raised budget — a backstop the old code lacked).
+const CHILD_DEADLINE: Duration = Duration::from_secs(120);
+/// Once the child reports readiness, only this short grace remains: a child
+/// that signals READY and then stalls is killed quickly (D5 4.2).
+const READY_GRACE: Duration = Duration::from_secs(5);
+/// Bounded wait for the killed child to actually exit before we return.
+const REAP_DEADLINE: Duration = Duration::from_secs(15);
+/// Child → parent readiness marker (D5 4.2 stall scenario).
+const READY_MARKER: &str = "SHAMIR_RECEIPT_CHILD_READY";
+
+fn wait_status(result: std::io::Result<ExitStatus>) -> ExitStatus {
+    result.unwrap_or_else(|e| panic!("crash child wait failed: {e}"))
+}
+
+/// Reads `reader` to EOF into `buf`, notifying `ready` once the readiness
+/// marker has flowed through. Cancelled reads keep what they already read,
+/// so a deadline kill retains the partial output.
+async fn drain_into<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    ready: &Notify,
+) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if String::from_utf8_lossy(buf).contains(READY_MARKER) {
+                    ready.notify_one();
+                }
+            }
+        }
+    }
+}
+
+/// Spawns the child scenario in this binary and runs it to completion under
+/// a LOCAL deadline. The child is owned asynchronously (`kill_on_drop(true)`)
+/// and both pipes are drained concurrently into borrowed buffers, so partial
+/// output is retained even when the deadline fires mid-stream. If the child
+/// signals readiness (`SHAMIR_RECEIPT_CHILD_READY`), only the short
+/// `READY_GRACE` remains. A child that stalls past its deadline is
+/// `start_kill()`-ed, awaited to exit within `REAP_DEADLINE`, and returned
+/// as `timed_out` with its partial output — the parent never blocks
+/// unboundedly (audit D5 2.2).
+async fn spawn_child(path: &Path, extra_env: &[(&str, &str)]) -> ChildOutcome {
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
     command
         .arg(CHILD_TEST)
         .arg("--exact")
         .arg("--test-threads=1")
         .arg("--nocapture")
         .env("SHAMIR_RECEIPT_CRASH_SCENARIO", "receipt-crash")
-        .env("SHAMIR_RECEIPT_CRASH_PATH", path);
+        .env("SHAMIR_RECEIPT_CRASH_PATH", path)
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (key, value) in extra_env {
         command.env(key, value);
     }
-    let output = command.output().unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    (output.status, text)
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to spawn crash child: {e}"));
+    let stdout = child.stdout.take().expect("stdout piped");
+    let stderr = child.stderr.take().expect("stderr piped");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let (status, timed_out, _) = {
+        let ready = Arc::new(Notify::new());
+        let ready_err = Arc::clone(&ready);
+        let (mut so, mut se) = (stdout, stderr);
+        let drain = async {
+            let _ = tokio::join!(
+                drain_into(&mut so, &mut out, &ready),
+                drain_into(&mut se, &mut err, &ready_err)
+            );
+        };
+        tokio::pin!(drain);
+        let deadline = tokio::time::sleep(CHILD_DEADLINE);
+        tokio::pin!(deadline);
+        let mut ready_fired = false;
+        let pair = loop {
+            tokio::select! {
+                r = child.wait() => break (wait_status(r), false, false),
+                _ = &mut drain => {
+                    // EOF on both pipes before the exit was reaped: bound
+                    // the remaining wait instead of trusting the exit.
+                    let s = wait_status(
+                        tokio::time::timeout(REAP_DEADLINE, child.wait())
+                            .await
+                            .expect("child must exit within the reap window after EOF"),
+                    );
+                    break (s, false, true);
+                }
+                _ = &mut deadline => {
+                    // Deadline: the child never reached its abort point.
+                    // Kill it (the Result is handled, never ignored) and
+                    // prove it exits within the reap window; the partial
+                    // output is the report.
+                    child.start_kill().unwrap_or_else(|e| {
+                        panic!("failed to kill stalled crash child: {e}")
+                    });
+                    let s = wait_status(
+                        tokio::time::timeout(REAP_DEADLINE, child.wait())
+                            .await
+                            .expect("killed child must exit within the reap window"),
+                    );
+                    break (s, true, false);
+                }
+                // Readiness signal (D5 4.2): once the child reports READY,
+                // swap the full deadline for the short post-ready grace.
+                _ = ready.notified(), if !ready_fired => {
+                    ready_fired = true;
+                    deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + READY_GRACE);
+                }
+            }
+        };
+        let drained = pair.2;
+        // Flush whatever the pipes still hold (EOF follows exit), bounded.
+        if !drained {
+            tokio::time::timeout(REAP_DEADLINE, &mut drain)
+                .await
+                .expect("output drain must finish once the child exited");
+        }
+        pair
+    };
+    ChildOutcome {
+        status: Some(status),
+        output: format!(
+            "{}{}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        ),
+        timed_out,
+    }
 }
 
-fn assert_child_died(status: std::process::ExitStatus, output: &str, point: &str) {
+fn assert_child_died(child: &ChildOutcome, point: &str) {
+    // A deadline kill is NOT the expected abort (D5 4.1): the phase marker
+    // assertions below would fail on the partial output anyway, but fail
+    // here first with the full diagnostics (phase, partial output, kill).
+    if child.timed_out {
+        panic!(
+            "child at crash point {point} never reached its abort within its \
+             local deadline and was killed; partial output: {}",
+            child.output
+        );
+    }
+    let status = child.status.expect("status present when not timed out");
+    let output = &child.output;
     assert!(
         !status.success(),
         "child at crash point {point} must die via abort(), got success"
@@ -489,12 +642,9 @@ async fn run_point(scenario: Scenario) {
     if scenario.tombstone {
         env.push(("SHAMIR_RECEIPT_CRASH_TOMBSTONE", "1"));
     }
-    let (status, output) = {
-        let mut env = env.clone();
-        env.push(("SHAMIR_RECEIPT_CRASH_POINT", scenario.point));
-        spawn_child(temp.path(), &env)
-    };
-    assert_child_died(status, &output, scenario.point);
+    env.push(("SHAMIR_RECEIPT_CRASH_POINT", scenario.point));
+    let child = spawn_child(temp.path(), &env).await;
+    assert_child_died(&child, scenario.point);
 
     let events = scenario.events();
 
@@ -568,4 +718,51 @@ async fn crash_reopen_replay_convergence_matrix() {
         tombstone: true,
     })
     .await;
+}
+
+/// Regression (audit D5 2.2/4.2): a child that reports readiness and then
+/// STALLS (never reaches its abort point) must not wedge the parent. On the
+/// old code the parent blocked in `Command::output()` forever — this test
+/// fails there by hanging. Now: the readiness marker shortens the deadline
+/// to `READY_GRACE`, the child is killed and reaped BEFORE `spawn_child`
+/// returns, the failure carries the partial output, and the killed child's
+/// fjall lock is released so the parent can reopen the same directory.
+#[tokio::test]
+async fn stalled_child_is_killed_reaped_and_reported() {
+    let _guard = PARENT_LOCK.lock().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let child = spawn_child(
+        temp.path(),
+        &[
+            ("SHAMIR_RECEIPT_CRASH_POINT", "prepared"), // valid phase: the child validates it before stalling
+            ("SHAMIR_RECEIPT_CRASH_STALL", "1"),
+        ],
+    )
+    .await;
+
+    assert!(child.timed_out, "stalled child must hit the local deadline");
+    let status = child
+        .status
+        .expect("stalled child must be reaped before spawn_child returns");
+    assert!(
+        !status.success(),
+        "deadline-killed child must not exit cleanly: {status:?}"
+    );
+    assert!(
+        child.output.contains(READY_MARKER),
+        "failure diagnostics must include the child's partial output: {}",
+        child.output
+    );
+    assert!(
+        !child.output.contains("SHAMIR_RECEIPT_ABORT_FIRED"),
+        "a deadline kill is not the expected abort; output: {}",
+        child.output
+    );
+
+    // The reaped child released the fjall Database lock: the parent can
+    // reopen the very directory the child held (the nextest wrapper's old
+    // name-based reaper never covered cases like this).
+    let name = repo_name(temp.path());
+    let repo = open_with_retry(temp.path(), &name).await;
+    close(repo).await;
 }

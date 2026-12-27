@@ -31,6 +31,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   and restore, and logical dump are unaffected (#2657).
 
 ### Changed
+- The test wrapper no longer kills Windows processes by executable name (#2711).
 - Breaking: the native Node.js package is now `@shamir/client-node` instead of `shamir-client`. Update imports; release tarballs remain private artifacts (#2658). The compatibility promise made in 0.1.0 covers `@shamir/client` only, not the experimental `@shamir/client-node`.
 - CI: dropped `shamir-connect` from the semver gate's public-API crate list.
   The crate is `publish = false`, the native Rust client consumes
@@ -144,6 +145,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   from the `backup` block are unaffected (#2630).
 
 ### Fixed
+- Replication status checks no longer scan the subscription catalogue or wait on status updates in other database instances (#2701).
 - `DROP USER` no longer deletes from the directory when the target's
   ownership cannot be resolved. Previously, with a user-administration port
   installed but no principal resolver (or a resolver that did not know the
