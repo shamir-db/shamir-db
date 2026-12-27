@@ -17,7 +17,7 @@ use shamir_query_types::batch::{BatchRequest, BatchResponse};
 use shamir_query_types::wire::repl::{ReplRequest, ReplResponse};
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse};
 
-use crate::client::api::{decode_db_response_checked, encode_request_into};
+use crate::client::api::{decode_db_response_checked, encode_stamped_request_into};
 use crate::client::subscription::{SubscriptionHandle, CLIENT_SUB_CHANNEL_CAP};
 use crate::client::transport::{await_pending_response, Lifecycle};
 use crate::client::{request_deadline, Client};
@@ -501,8 +501,8 @@ impl Client {
         // request serialisation, reused across calls. Both buffers are taken
         // OUT of their `RefCell` slots (borrow released before any `.await`;
         // owning them across await is fine) and the request body encodes into
-        // the body slot via the typed-source `encode_request_into` helper;
-        // the proof frame carries one owned copy of that body. The
+        // the body slot via the typed-source `encode_stamped_request_into`
+        // helper; the proof frame carries one owned copy of that body. The
         // `ScratchReturn` guards zeroize and restore the slots on every
         // exit path (including cancellation) after the write phase ends.
         let rid =
@@ -537,7 +537,8 @@ impl Client {
             // Zeroize-on-reuse: wipe whatever the previous request left.
             body_vec.zeroize();
             // Encode the body once using the numeric wire codec.
-            let body_encoded = encode_request_into(body_vec, req);
+            let body_encoded =
+                encode_stamped_request_into(body_vec, req, u32::from(self.server_query_version()));
             // The `ScratchReturn` guards zeroize the partial output before
             // the slot is refilled (35A189A9 contract).
             body_encoded?;

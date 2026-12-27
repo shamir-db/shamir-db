@@ -32,6 +32,8 @@ pub use session::{
 pub(crate) use api::{decode_db_response, encode_request_into};
 #[cfg(test)]
 pub(crate) use api::{decode_replication_status, replication_status_via};
+#[cfg(test)]
+pub(crate) use api::{encode_stamped_request_into, stamp_query_version};
 
 #[cfg(test)]
 pub(crate) use api::TestRequestFrame;

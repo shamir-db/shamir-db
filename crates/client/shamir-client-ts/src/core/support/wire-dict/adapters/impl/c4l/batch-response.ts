@@ -182,7 +182,7 @@ export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
   read(reader: StrictReader, budget: number): unknown {
     if (budget <= 0) throw decodeError('nested slice depth budget exceeded');
     const count = readWireStructHeader(reader);
-    const seen = new Set<number>();
+    const seen = new Set<number | bigint>();
     const values = new Map<number, unknown>();
     let requiredSeen = 0;
     for (let entry = 0; entry < count; entry += 1) {
@@ -190,6 +190,8 @@ export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
       // Plain derived struct (NO `deny_unknown_fields`): an unknown member
       // id is skipped with its value fully parsed.
       if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0 || id >= 7) {
+        if (seen.has(id)) throw decodeError(`duplicate member index ${String(id)}`);
+        seen.add(id);
         reader.skipValue(MAX_SKIP_DEPTH, 'BatchResponse unknown member');
         continue;
       }

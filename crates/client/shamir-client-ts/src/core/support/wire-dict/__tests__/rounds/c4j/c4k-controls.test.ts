@@ -98,6 +98,10 @@ interface VectorRecord {
   readonly type: string;
   readonly kind: 'accept' | 'reject';
   readonly hex: string;
+  /** Canonical re-encode of a lane #2618(b) flipped accept row whose `hex`
+   * still carries the unknown member the adapter skips; absent when the row
+   * is already canonical. */
+  readonly canonicalHex?: string;
   readonly error?: string;
 }
 
@@ -348,20 +352,24 @@ describe('round C4k: the QueryRecord adapter', () => {
     for (const name of QUERY_RECORD_ADAPTER_CONTROL_NAMES) {
       const vector = vectors.find((candidate) => candidate.name === name);
       expect(vector?.kind, name).toBe('accept');
-      const decoded = QUERY_RECORD_ADAPTER.read(new StrictReader(bytesOfHex(vector!.hex)), DEPTH);
+      if (vector === undefined) throw new Error(`missing accept vector "${name}"`);
+      const decoded = QUERY_RECORD_ADAPTER.read(new StrictReader(bytesOfHex(vector.hex)), DEPTH);
       const writer = new WireWriter();
       QUERY_RECORD_ADAPTER.write(writer, decoded, DEPTH);
-      expect(hexOf(writer.finish()), name).toBe(vector!.hex);
+      // A flipped row carries the unknown member its reader skips, so the
+      // re-encode drops it: compare against `canonicalHex` when provided.
+      expect(hexOf(writer.finish()), name).toBe(vector.canonicalHex ?? vector.hex);
     }
   });
-  it('round trips the numeric row accepts (tags 22/23/24) byte for byte through the adapter', () => {
+  it('round trips the numeric row accepts (tags 22/23/24) to their canonical bytes through the adapter', () => {
     for (const name of QUERY_RECORD_PINNED_NAMES) {
       const vector = vectors.find((candidate) => candidate.name === name);
       expect(vector?.kind, name).toBe('accept');
-      const decoded = QUERY_RECORD_ADAPTER.read(new StrictReader(bytesOfHex(vector!.hex)), DEPTH);
+      if (vector === undefined) throw new Error(`missing accept vector "${name}"`);
+      const decoded = QUERY_RECORD_ADAPTER.read(new StrictReader(bytesOfHex(vector.hex)), DEPTH);
       const writer = new WireWriter();
       QUERY_RECORD_ADAPTER.write(writer, decoded, DEPTH);
-      expect(hexOf(writer.finish()), name).toBe(vector!.hex);
+      expect(hexOf(writer.finish()), name).toBe(vector.canonicalHex ?? vector.hex);
     }
   });
   it('enumerates the QueryRecord unpinned Big/Dec/Set forms and confirms they lack oracle accept names', () => {
