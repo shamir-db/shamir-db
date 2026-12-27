@@ -365,6 +365,14 @@ export interface MigrationStatusOp {
   migration_status: string;
 }
 
+/**
+ * Source language of a stored function/validator.
+ *
+ * `source`-based creation REQUIRES `lang: 'shamir'` (the only accepted
+ * value); `lang: 'rust'` is refused at the caller — build with
+ * `cargo build --target wasm32-unknown-unknown --release` and upload the
+ * `wasm` module instead. `lang` stays OPTIONAL only for `wasm`.
+ */
 export type FunctionLang = 'wasm' | 'rust' | 'shamir';
 export type FunctionOptimize = 'auto' | 'now' | 'never';
 
@@ -372,7 +380,10 @@ export interface CreateFunctionOp {
   create_function: string;
   source?: string;
   wasm?: string;
-  /** Source language (absent → inferred by the server). */
+  /**
+   * Source language. REQUIRED (and must be `'shamir'`) whenever `source`
+   * is set; optional (must be `'wasm'` when present) for `wasm` modules.
+   */
   lang?: FunctionLang;
   /** Optimization policy (absent → `"auto"`). */
   optimize?: FunctionOptimize;
@@ -418,6 +429,10 @@ export interface ExportFunctionOp {
 
 export interface CheckFunctionOp {
   check_function: {
+    /**
+     * Source language. REQUIRED (and must be `'shamir'`) whenever `source`
+     * is set; optional (must be `'wasm'` when present) for `wasm` modules.
+     */
     lang?: FunctionLang;
     /** Base64-encoded wasm module. */
     wasm?: string;

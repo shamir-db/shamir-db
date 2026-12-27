@@ -1,15 +1,15 @@
 //! HTTP egress and per-function `net_grants` capability end-to-end tests.
 
-use shamir_db::shamir_db::FunctionSource;
 use shamir_db::ShamirDb;
 use shamir_engine::function::{CreateFunctionOptions, Params, Security, Visibility};
 use shamir_query_builder::batch::Batch;
 use shamir_query_types::admin::CreateFunctionOp;
 use shamir_query_types::batch::BatchOp;
-use shamir_storage::error::DbError;
 use shamir_types::types::value::QueryValue;
 
-use super::support::{compile_or_skip, curl_available, start_mock_http_server};
+use super::support::{
+    compile_fixture_with_opts, compile_or_skip, curl_available, start_mock_http_server,
+};
 
 // ── Slice 8c: HTTP egress tests ──────────────────────────────────────
 
@@ -99,19 +99,8 @@ async fn wasm_function_http_fetch_allowed() {
         net_grants: vec!["127.0.0.1".to_string()],
         ..CreateFunctionOptions::default()
     };
-    match db
-        .create_function_with_opts("fetcher", FunctionSource::Source(HTTP_FETCH_SRC), opts)
-        .await
-    {
-        Ok(()) => {}
-        Err(DbError::Function(msg))
-            if msg.contains("toolchain unavailable")
-                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
-        {
-            eprintln!("SKIP wasm_function_http_fetch_allowed — toolchain unavailable: {msg}");
-            return;
-        }
-        Err(e) => panic!("compile fetcher failed: {e}"),
+    if !compile_fixture_with_opts(&db, "fetcher", HTTP_FETCH_SRC, opts).await {
+        return;
     }
 
     let mut params = Params::new();
@@ -220,25 +209,8 @@ async fn net_grants_narrower_than_db_allowlist_denies_outside_host() {
         net_grants: vec!["allowed.example.com".to_string()],
         ..CreateFunctionOptions::default()
     };
-    match db
-        .create_function_with_opts(
-            "scoped_fetcher",
-            FunctionSource::Source(NET_GRANTS_FETCH_SRC),
-            opts,
-        )
-        .await
-    {
-        Ok(()) => {}
-        Err(DbError::Function(msg))
-            if msg.contains("toolchain unavailable")
-                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
-        {
-            eprintln!(
-                "SKIP net_grants_narrower_than_db_allowlist_denies_outside_host — toolchain unavailable: {msg}"
-            );
-            return;
-        }
-        Err(e) => panic!("compile scoped_fetcher failed: {e}"),
+    if !compile_fixture_with_opts(&db, "scoped_fetcher", NET_GRANTS_FETCH_SRC, opts).await {
+        return;
     }
 
     // Request the host that's DB-allowed but OUTSIDE this function's own

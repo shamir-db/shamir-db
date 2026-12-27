@@ -444,10 +444,11 @@ describe('migrationStatus', () => {
 
 describe('function DDL', () => {
   it('createFunction — replace always present (serde default, no skip)', () => {
-    const op = ddl.createFunction('my_fn', { source: 'pub fn …' });
+    const op = ddl.createFunction('my_fn', { source: 'pub fn …', lang: 'shamir' });
     expect(op).toEqual({
       create_function: 'my_fn',
       source: 'pub fn …',
+      lang: 'shamir',
       replace: false,
     });
   });
@@ -513,11 +514,21 @@ describe('function DDL', () => {
 // ── validator DDL ───────────────────────────────────────────────────
 
 describe('validator DDL', () => {
+  it('createFunction — source requires lang (missing → TypeError, rust → guidance)', () => {
+    expect(() =>
+      ddl.createFunction('fn', { source: 'src' } as never),
+    ).toThrow(/lang is required when source is set.*'shamir'/);
+    expect(() =>
+      ddl.createFunction('fn', { source: 'src', lang: 'rust' }),
+    ).toThrow(/cargo build --target wasm32-unknown-unknown --release/);
+  });
+
   it('createValidator — replace always present', () => {
-    const op = ddl.createValidator('v_age', { source: 'fn …' });
+    const op = ddl.createValidator('v_age', { source: 'fn …', lang: 'shamir' });
     expect(op).toEqual({
       create_validator: 'v_age',
       source: 'fn …',
+      lang: 'shamir',
       replace: false,
     });
   });

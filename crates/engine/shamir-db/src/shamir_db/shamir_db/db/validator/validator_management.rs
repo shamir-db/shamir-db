@@ -11,8 +11,8 @@ use crate::shamir_db::shamir_db::ReplicationControlGuard;
 use crate::shamir_db::system_store::DatabaseIdentity;
 use crate::{DbError, DbResult};
 use shamir_engine::function::{
-    compile_rust_source_blocking, create_shamir_source, AdmissionPolicy, CompileOptions,
-    FunctionError, ModuleReport, TierMode, WasmFunction, WasmLimits,
+    create_shamir_source, AdmissionPolicy, CompileOptions, ModuleReport, TierMode, WasmFunction,
+    WasmLimits,
 };
 use shamir_engine::validator::{
     NativeRecordValidator, RecordFields, RecordValidator, Validation, ValidatorBinding,
@@ -324,30 +324,10 @@ impl ShamirDb {
         let mut validator_ready: Option<(WasmFunction, ModuleReport)> = None;
         let (wasm, lang_tag, source_str) = match source {
             FunctionSource::Wasm(bytes) => (bytes.to_vec(), "wasm", None),
-            FunctionSource::Source(src) => {
-                // Compiling Rust source runs a host compiler process — gate it
-                // (mirrors the function_management WasmCompiler check).
-                self.authorize_access(&actor, &ResourcePath::WasmCompiler, Action::Execute)
-                    .await
-                    .map_err(|e| DbError::Validation(e.to_string()))?;
-                // Reject oversize source before spawning the compiler.
-                let limit = self.wasm_engine.admission_limits().max_source_bytes;
-                if src.len() > limit {
-                    return Err(DbError::Validation(format!(
-                        "source is {} bytes, limit is {}",
-                        src.len(),
-                        limit
-                    )));
-                }
-                let compiled = compile_rust_source_blocking(src)
-                    .await
-                    .map_err(|e| match e {
-                        FunctionError::ToolchainUnavailable(msg) => {
-                            DbError::Validation(format!("toolchain unavailable: {}", msg))
-                        }
-                        other => DbError::Validation(other.to_string()),
-                    })?;
-                (compiled, "rust", Some(src.to_string()))
+            FunctionSource::Source(_) => {
+                return Err(DbError::Function(
+                    "Rust source is not supported; build the module and upload wasm".into(),
+                ));
             }
             FunctionSource::Shamir(src) => {
                 // Compiling shamir source is in-process, but the same

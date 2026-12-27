@@ -16,6 +16,20 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Breaking
+- The server no longer builds Rust source into WASM functions or validators: a
+  production server no longer starts a `cargo` process, so it works unchanged
+  in release archives and images where that build never worked. A request
+  carrying `source` must now say `lang: "shamir"` — the in-process compiler of
+  the `shamir` language (`compiler://` right, unchanged); a missing `lang` is
+  refused with a message naming the accepted value, and `lang: "rust"` with a
+  message telling you to build the module yourself
+  (`cargo build --target wasm32-unknown-unknown --release`) and upload the
+  `wasm` bytes. Uploading `wasm` and its permissions are unchanged. Functions
+  and validators created earlier from Rust source keep their stored module and
+  continue to work after an upgrade: calls, describe, export, rename, backup
+  and restore, and logical dump are unaffected (#2657).
+
 ### Added
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist
   of existing absolute root directories that operator-started online backup

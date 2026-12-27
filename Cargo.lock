@@ -3429,6 +3429,7 @@ dependencies = [
  "shamir-test-diag",
  "shamir-tx",
  "shamir-types",
+ "shamir-wasm-test-compiler",
  "tempfile",
  "tokio",
  "wat",
@@ -4288,17 +4289,26 @@ dependencies = [
  "shamir-lang",
  "shamir-metrics",
  "shamir-private-dir",
- "shamir-proc-tree",
  "shamir-query-builder",
  "shamir-query-types",
  "shamir-types",
  "shamir-wasm-admission",
+ "shamir-wasm-test-compiler",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "wait-timeout",
  "wasmtime",
  "wat",
+]
+
+[[package]]
+name = "shamir-wasm-test-compiler"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "log",
+ "shamir-proc-tree",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

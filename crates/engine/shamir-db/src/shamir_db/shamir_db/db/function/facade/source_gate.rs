@@ -3,8 +3,7 @@ use crate::shamir_db::shamir_db::access::AclMemo;
 use crate::shamir_db::shamir_db::{ArtifactKind, FunctionSource, ShamirDb};
 use crate::{DbError, DbResult};
 use shamir_engine::function::{
-    compile_rust_source_blocking, CompileOptions, FunctionError, ModuleHash, ModuleReport,
-    ShamirStage, TierMode, WasmFunction, WasmLimits,
+    CompileOptions, ModuleHash, ModuleReport, ShamirStage, TierMode, WasmFunction, WasmLimits,
 };
 use shamir_types::core::own_frame::on_heap;
 use shamir_types::types::value::QueryValue;
@@ -98,14 +97,11 @@ impl ShamirDb {
     /// Turn a [`FunctionSource`] into `(wasm bytes, lang tag, source text,
     /// ready-built function, callable signature)`.
     ///
-    /// For `Source`, authorizes the compiler and caps the source size before
-    /// the compiler process is spawned.
-    ///
     /// For `Shamir`, the host source service compiles AND gate-admits in one
     /// step, so the fourth element carries the ready-built
     /// `(WasmFunction, ModuleReport)` — callers skip
     /// `from_binary_admitted_blocking` to avoid compiling twice under two
-    /// separate gate acquisitions. The `Wasm`/`Source` arms return `None`.
+    /// separate gate acquisitions. The `Wasm` arm returns `None`.
     pub(in crate::shamir_db::shamir_db) async fn materialize_function_source(
         &self,
         source: FunctionSource<'_>,
@@ -120,33 +116,9 @@ impl ShamirDb {
     )> {
         match source {
             FunctionSource::Wasm(bytes) => Ok((bytes.to_vec(), "wasm", None, None, None)),
-            FunctionSource::Source(src) => {
-                // Task #607: compiling Rust source into WASM runs a host
-                // compiler process — gate it as a separate POSIX-style
-                // permission (Execute bit on the WasmCompiler singleton),
-                // not folded into bare FunctionNamespace Create. Mirrors the
-                // secret_grants escalation pattern in create.
-                self.authorize_access(actor, &ResourcePath::WasmCompiler, Action::Execute)
-                    .await
-                    .map_err(|e| DbError::Function(e.to_string()))?;
-                let limit = self.wasm_engine.admission_limits().max_source_bytes;
-                if src.len() > limit {
-                    return Err(DbError::Function(format!(
-                        "source is {} bytes, limit is {}",
-                        src.len(),
-                        limit
-                    )));
-                }
-                let compiled = compile_rust_source_blocking(src)
-                    .await
-                    .map_err(|e| match e {
-                        FunctionError::ToolchainUnavailable(msg) => {
-                            DbError::Function(format!("toolchain unavailable: {}", msg))
-                        }
-                        other => DbError::Function(other.to_string()),
-                    })?;
-                Ok((compiled, "rust", Some(src.to_string()), None, None))
-            }
+            FunctionSource::Source(_) => Err(DbError::Function(
+                "Rust source is not supported; build the module and upload wasm".into(),
+            )),
             FunctionSource::Shamir(src) => {
                 self.authorize_shamir_source(src, actor).await?;
                 let mut options = CompileOptions {

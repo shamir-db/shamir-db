@@ -3,9 +3,9 @@ use shamir_query_types::admin::types::schema_migration::SchemaMigrationFunctionD
 use shamir_query_types::read::OpSlot;
 use shamir_types::types::record_id::RecordId;
 
-use super::super::helpers::checksum;
-use super::crash_tests::{journal_prefix, reopen, CrashWindow};
-use super::helpers::{
+use super::super::super::helpers::checksum;
+use super::super::crash_tests::{journal_prefix, reopen, CrashWindow};
+use super::super::helpers::{
     apply_request, body, bounded, create_function, create_validator, history, identity,
     persistent_owner_db, run_apply, run_batch, run_op, run_plan, wasm, DB, OWNER, REPO,
 };
@@ -317,7 +317,7 @@ async fn apply_as_superuser(
     let response = bounded("apply as superuser", db.execute_as(SUPERUSER, DB, &request))
         .await
         .expect("a superuser applies code");
-    super::super::helpers::reply_value(&response.results[&OpSlot(0)].records[0])
+    super::super::super::helpers::reply_value(&response.results[&OpSlot(0)].records[0])
 }
 
 /// A network server: the database manager holds every ACL these operations
@@ -337,13 +337,16 @@ async fn a_database_manager_cannot_run_function_operations_on_a_server() {
         create_function("denied_fn"),
         create_validator("denied_guard"),
         ddl::check_function().wasm(wasm()).build().unwrap(),
-        ddl::check_function().source(RUST_SOURCE).build().unwrap(),
+        ddl::check_function()
+            .source("rust", RUST_SOURCE)
+            .build()
+            .unwrap(),
         ddl::create_function("denied_rust")
-            .source(RUST_SOURCE)
+            .source("rust", RUST_SOURCE)
             .build()
             .unwrap(),
         ddl::create_validator("denied_rust_guard")
-            .source(RUST_SOURCE)
+            .source("rust", RUST_SOURCE)
             .build()
             .unwrap(),
         ddl::rename_function("greeter", "renamed_fn"),
@@ -387,8 +390,7 @@ async fn a_database_manager_cannot_run_function_operations_on_a_server() {
         "source",
         1,
         [ddl::check_function()
-            .lang("shamir")
-            .source("@entry procedure five() -> i64 { return 5; }")
+            .source("shamir", "@entry procedure five() -> i64 { return 5; }")
             .build()
             .unwrap()],
     );

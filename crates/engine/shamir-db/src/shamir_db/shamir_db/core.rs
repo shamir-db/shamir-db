@@ -62,14 +62,19 @@ use super::super::system_store::{SystemStore, SystemStoreConfig};
 use super::db::{FunctionDdlLocks, FunctionState, Reclaimer};
 
 /// Input source for [`ShamirDb::create_function_with_opts`].
+///
+/// Rust source is no longer an input: the server does not build Rust.
+/// Modules built by the developer are uploaded as [`FunctionSource::Wasm`];
+/// [`FunctionSource::Shamir`] is compiled in-process.
 pub enum FunctionSource<'a> {
     /// Pre-compiled WASM binary bytes.
     Wasm(&'a [u8]),
-    /// Rust source code to compile.
-    Source(&'a str),
     /// `shamir` language source, compiled in-process by the host source
     /// service (`lang = "shamir"`; no external toolchain).
     Shamir(&'a str),
+    /// Legacy input, always rejected: the server does not compile Rust
+    /// source, so callers must build the module and upload [`FunctionSource::Wasm`].
+    Source(&'a str),
 }
 
 /// Caller-holds-proof guard for `replication_control_lock`; its crate-private constructor prevents external fabrication.

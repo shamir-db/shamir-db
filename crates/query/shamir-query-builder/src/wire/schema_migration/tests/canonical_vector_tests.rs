@@ -573,7 +573,7 @@ fn all_nineteen_kinds(case: &serde_json::Value) -> SchemaMigrationBody {
             .build(scope().as_ref())
             .unwrap(),
         ddl::create_function("f")
-            .source("fn f() {}")
+            .source("shamir", "fn f() {}")
             .build()
             .unwrap(),
         ddl::drop_function("f")
@@ -582,10 +582,13 @@ fn all_nineteen_kinds(case: &serde_json::Value) -> SchemaMigrationBody {
             .build()
             .unwrap(),
         ddl::rename_function("f", "g"),
-        ddl::check_function().source("fn f() {}").build().unwrap(),
+        ddl::check_function()
+            .source("shamir", "fn f() {}")
+            .build()
+            .unwrap(),
         ddl::alter_function("f", "never"),
         ddl::create_validator("v")
-            .source("fn validate() {}")
+            .source("shamir", "fn validate() {}")
             .build()
             .unwrap(),
         ddl::drop_validator("v")
@@ -616,11 +619,11 @@ fn dependency_ordering(case: &serde_json::Value) -> SchemaMigrationBody {
     ];
     let operations = vec![
         ddl::create_function("zeta_fn")
-            .source("fn zeta_fn() {}")
+            .source("shamir", "fn zeta_fn() {}")
             .build()
             .unwrap(),
         ddl::create_validator("alpha_v")
-            .source("fn alpha_v() {}")
+            .source("shamir", "fn alpha_v() {}")
             .build()
             .unwrap(),
     ];
@@ -638,7 +641,7 @@ fn optional_fields(case: &serde_json::Value) -> SchemaMigrationBody {
             })
             .build(),
         ddl::create_function("opts_f")
-            .source("fn opts_f() {}")
+            .source("shamir", "fn opts_f() {}")
             .replace()
             .visibility("public")
             .optimize("now")

@@ -345,6 +345,7 @@ pub fn all_variants() -> Vec<BatchOp> {
         }),
         BatchOp::CreateValidator(CreateValidatorOp {
             create_validator: "v".into(),
+            lang: None,
             source: None,
             wasm: None,
             replace: false,
