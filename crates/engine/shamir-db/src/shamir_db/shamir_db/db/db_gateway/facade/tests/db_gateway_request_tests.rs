@@ -507,10 +507,6 @@ fn guest_surface(op: &BatchOp) -> GuestSurface {
         | BatchOp::GetBufferConfig(_)
         | BatchOp::AlterBufferConfig(_)
         | BatchOp::List(_)
-        | BatchOp::StartMigration(_)
-        | BatchOp::CommitMigration(_)
-        | BatchOp::RollbackMigration(_)
-        | BatchOp::MigrationStatus(_)
         | BatchOp::CreateUser(_)
         | BatchOp::DropUser(_)
         | BatchOp::GrantRole(_)
@@ -798,17 +794,6 @@ async fn guest_gateway_refuses_buffer_config_admin() {
 #[tokio::test]
 async fn guest_gateway_refuses_list_admin() {
     assert_family_refused(&["List"]).await;
-}
-
-#[tokio::test]
-async fn guest_gateway_refuses_migration_admin() {
-    assert_family_refused(&[
-        "StartMigration",
-        "CommitMigration",
-        "RollbackMigration",
-        "MigrationStatus",
-    ])
-    .await;
 }
 
 #[tokio::test]

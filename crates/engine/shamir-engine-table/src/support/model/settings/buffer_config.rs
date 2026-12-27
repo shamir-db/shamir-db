@@ -1,7 +1,9 @@
 //! Per-table buffer config persistence + load on open.
 //!
-//! `MemBufferConfig` knobs (max_bytes, max_entries, ttl_ms, plus the
-//! standalone-storage flush knobs) are tunable per-table via DDL. The
+//! The three live `MemBufferConfig` members (max_bytes, max_entries,
+//! ttl_ms) are tunable per-table via DDL; the flush knobs are
+//! construction-time settings of an embedded write-back `MemBufferStore`,
+//! not DDL-tunable. The
 //! value is persisted under one system record in `info_store`; loaded
 //! on `TableManager::create`; applied hot-reload-style to the records
 //! store and `__info__` via `Store::apply_buffer_config`.

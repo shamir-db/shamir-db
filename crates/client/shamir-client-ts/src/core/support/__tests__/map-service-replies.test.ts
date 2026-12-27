@@ -245,7 +245,7 @@ const ACCEPT_EXPECTED: Readonly<Record<string, unknown>> = {
   },
   'typed-reply-buffer-config-accept': {
     typedReply: 20,
-    config: { max_bytes: 1024n, max_entries: 2n, flush_interval_ms: 3n, flush_batch_size: 4n },
+    config: { max_bytes: 1024n, max_entries: 2n },
     op_kind: 'set',
     table: 't',
     repo: 'r',

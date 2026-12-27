@@ -527,8 +527,8 @@ export const BUFFER_CONFIG_FIELDS: readonly ReplyField[] = [
   { index: 0, wire: 'max_bytes', kind: 'u64Big', req: true },
   { index: 1, wire: 'max_entries', kind: 'u64Big', req: true },
   { index: 2, wire: 'ttl_ms', kind: 'optU64Big', req: false },
-  { index: 3, wire: 'flush_interval_ms', kind: 'u64Big', req: true },
-  { index: 4, wire: 'flush_batch_size', kind: 'u64Big', req: true },
+  // Member ids 3/4 are RETIRED (the removed inert `flush_*` knobs):
+  // `readFieldMap` refuses a frame carrying them (`deny_unknown_fields`).
 ];
 
 const BUFFER_CONFIG_RECEIPT_FIELDS: readonly ReplyField[] = [

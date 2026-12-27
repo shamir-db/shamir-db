@@ -155,8 +155,6 @@ fn buffer_config() -> BufferConfigReceipt {
             max_bytes: 1024,
             max_entries: 2,
             ttl_ms: None,
-            flush_interval_ms: 3,
-            flush_batch_size: 4,
         })),
         op_kind: BufferConfigOpKind::Set,
         table: "t".into(),

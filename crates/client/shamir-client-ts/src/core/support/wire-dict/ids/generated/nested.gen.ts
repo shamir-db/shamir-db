@@ -769,11 +769,9 @@ export const SLICE_STRUCTS = Object.freeze({
       Object.freeze({ index: 0, wire: 'max_bytes', type: 'u64', option: false, serde: [] }),
       Object.freeze({ index: 1, wire: 'max_entries', type: 'u64', option: false, serde: [] }),
       Object.freeze({ index: 2, wire: 'ttl_ms', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
-      Object.freeze({ index: 3, wire: 'flush_interval_ms', type: 'u64', option: false, serde: [] }),
-      Object.freeze({ index: 4, wire: 'flush_batch_size', type: 'u64', option: false, serde: [] }),
     ]),
   }),
-  'BufferConfigPatch': Object.freeze({ deny: true, fields: Object.freeze([Object.freeze({ index: 0, wire: 'max_bytes', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }), Object.freeze({ index: 1, wire: 'max_entries', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }), Object.freeze({ index: 2, wire: 'ttl_ms', type: 'u64', option: true, double: true, serde: [['default'], ['skip_serializing_if', 'Option::is_none'], ['deserialize_with', 'deserialize_double_option']] }), Object.freeze({ index: 3, wire: 'flush_interval_ms', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }), Object.freeze({ index: 4, wire: 'flush_batch_size', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] })]) }),
+  'BufferConfigPatch': Object.freeze({ deny: true, fields: Object.freeze([Object.freeze({ index: 0, wire: 'max_bytes', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }), Object.freeze({ index: 1, wire: 'max_entries', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }), Object.freeze({ index: 2, wire: 'ttl_ms', type: 'u64', option: true, double: true, serde: [['default'], ['skip_serializing_if', 'Option::is_none'], ['deserialize_with', 'deserialize_double_option']] })]) }),
   'SetBufferConfigOp': Object.freeze({
     deny: true,
     fields: Object.freeze([
@@ -1016,37 +1014,6 @@ export const SLICE_STRUCTS = Object.freeze({
       Object.freeze({ index: 0, wire: 'interner_touch', type: 'string', option: false, serde: [] }),
       Object.freeze({ index: 1, wire: 'names', type: 'string-array', option: false, serde: [] }),
       Object.freeze({ index: 2, wire: 'incarnation', type: 'bin16', option: false, serde: [] }),
-    ]),
-  }),
-  'StartMigrationOp': Object.freeze({
-    deny: true,
-    fields: Object.freeze([
-      Object.freeze({ index: 0, wire: 'start_migration', type: 'string', option: false, serde: [] }),
-      Object.freeze({ index: 1, wire: 'repo', type: 'string', option: false, dv: 'main', serde: [['default', 'default_repo']] }),
-      Object.freeze({ index: 2, wire: 'dst_repo', type: 'string', option: false, serde: [] }),
-      Object.freeze({ index: 3, wire: 'dst_engine', type: 'string', option: false, serde: [] }),
-      Object.freeze({ index: 4, wire: 'dst_path', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
-      Object.freeze({ index: 5, wire: 'hmac', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
-    ]),
-  }),
-  'CommitMigrationOp': Object.freeze({
-    deny: true,
-    fields: Object.freeze([
-      Object.freeze({ index: 0, wire: 'commit_migration', type: 'string', option: false, serde: [] }),
-      Object.freeze({ index: 1, wire: 'hmac', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
-    ]),
-  }),
-  'RollbackMigrationOp': Object.freeze({
-    deny: true,
-    fields: Object.freeze([
-      Object.freeze({ index: 0, wire: 'rollback_migration', type: 'string', option: false, serde: [] }),
-      Object.freeze({ index: 1, wire: 'hmac', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
-    ]),
-  }),
-  'MigrationStatusOp': Object.freeze({
-    deny: true,
-    fields: Object.freeze([
-      Object.freeze({ index: 0, wire: 'migration_status', type: 'string', option: false, serde: [] }),
     ]),
   }),
   'StartBackupOp': Object.freeze({

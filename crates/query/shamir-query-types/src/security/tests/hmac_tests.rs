@@ -518,27 +518,6 @@ fn rv_query_types_9cde03ef_required_schema_flag_list_option_flips() {
             ],
         ),
         (
-            "start_migration",
-            vec![
-                BatchOp::StartMigration(crate::admin::StartMigrationOp {
-                    start_migration: "t".into(),
-                    repo: "r".into(),
-                    dst_repo: "r2".into(),
-                    dst_engine: "e".into(),
-                    dst_path: None,
-                    hmac: None,
-                }),
-                BatchOp::StartMigration(crate::admin::StartMigrationOp {
-                    start_migration: "t".into(),
-                    repo: "r".into(),
-                    dst_repo: "r2".into(),
-                    dst_engine: "e".into(),
-                    dst_path: Some("path".into()),
-                    hmac: None,
-                }),
-            ],
-        ),
-        (
             "set_retention",
             vec![
                 BatchOp::SetRetention(crate::admin::SetRetentionOp {

@@ -93,8 +93,8 @@ export interface FieldFault {
 export type FaultClientAction =
   | 'correct_or_refresh_selection' | 'refresh_schema_or_correct_table' | 'discard_handle'
   | 'refresh_handle' | 'inspect_or_idempotent' | 'remove_dependencies_or_cascade'
-  | 'check_availability' | 'inspect_or_wait_job' | 'refresh_or_backoff' | 'restart_migration'
-  | 'refresh_state' | 'retry_after_catch_up' | 'resolve_binding' | 'quarantine_recovery'
+  | 'check_availability' | 'inspect_or_wait_job' | 'refresh_or_backoff'
+  | 'refresh_state' | 'resolve_binding' | 'quarantine_recovery'
   | 'finish_pending_creation' | 'wait_for_transition' | 'reconnect_and_reconcile'
   | 'reduce_result_size' | 'reconcile_migration' | 'correct_migration_set' | 'connect_to_primary'
   | 'retry_with_backoff' | 'check_privileges' | 'sign_request' | 'simplify_request'
@@ -418,15 +418,6 @@ export interface Database {
   dropIndex(repo: string, table: string, index: string, options?: { if_exists?: boolean }): Promise<QueryResult>;
   dropRepo(repo: string, options?: { cascade?: boolean }): Promise<QueryResult>;
   dropDb(options?: { cascade?: boolean }): Promise<QueryResult>;
-  startMigration(
-    srcRepo: string,
-    table: string,
-    dstRepo: string,
-    dstEngine: string,
-    options?: { dst_path?: string },
-  ): Promise<QueryResult>;
-  commitMigration(migrationId: string): Promise<QueryResult>;
-  rollbackMigration(migrationId: string): Promise<QueryResult>;
 }
 
 /** The handle `Database.tx` passes to its callback. */

@@ -268,61 +268,6 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   auto-bound schema validator is registered under a name that embeds the
   table path, so a rename would orphan it; the guard refuses up-front. See
   `crates/engine/shamir-db/tests/rename_migration/renames/rename_table_e2e.rs`.
-- **The "migration" API changes the storage engine, not the schema.**
-  `StartMigration`/`CommitMigration`/`RollbackMigration`/`MigrationStatus`
-  copy a table's raw `data_store` bytes to a new backend keyed by
-  `dst_engine`/`dst_repo` — this is storage-engine migration (e.g. moving
-  a table to a different backend), not schema evolution (there is no
-  column add/rename/drop-with-data-transform facility here). See
-  `crates/engine/shamir-db/src/shamir_db/execute/admin_db/admin_migration.rs` (entry
-  point) and the `dst_engine` resolution at lines 90-98.
-- **The migration API is experimental, opt-in only, and DISABLED BY
-  DEFAULT.** `StartMigration` is rejected with a structured
-  `experimental_feature_disabled` error unless an operator has first
-  called `ShamirDb::enable_experimental_migration_api()`; the live
-  `shamir-server` only calls this when an operator explicitly sets
-  `security.enable_experimental_migration_api: true` in the config (default
-  `false`, and no shipped `deploy/*.ktav` profile sets it),
-  so no regular client can trigger a migration against a default
-  deployment. The source is **frozen for writes** from snapshot preparation
-  until migration completion: inserts, updates, deletes and pre-start staged
-  transactions committing during the freeze are rejected with
-  `table_migrating`. Rollback, failed Start and Commit exits release the
-  freeze. This replaces write interception, not the remaining limitations:
-  - **Only `dst_engine: "in_memory"` is supported.** Destination data does
-    not survive restart; this is not a durability-preserving migration.
-  - **The destination is superuser-only.** It has no catalogue row, hence no
-    owner or mode: every other actor is refused, also after
-    `CommitMigration`.
-  - **Limited restart recovery, not absent persisted state.** The coordinator
-    uses `persist_state` / `load_state` in the source info store, whose
-    durability depends on its backend. Commit retries recover persisted
-    state and finalisation markers when the destination is still available.
-    The active map and freeze guard remain process-local; metadata alone
-    cannot reconstruct a lost in-memory destination or guarantee crash-safe
-    resumption of an in-flight migration. Commit rejects an uncommitted
-    coordinator without its original freeze (`migration_restart_required`),
-    rather than refreezing and silently omitting newly admitted source writes.
-    Committed retries finalise the fixed destination only. After restart,
-    Rollback cannot recover a missing active-map entry; orphan cleanup and a
-    fresh migration remain operator work.
-  - **Migration on a replication follower is unsupported.** Replicated apply
-    bypasses ordinary write admission and therefore bypasses the source freeze;
-    there is no reliable follower-role check at this admin entry point.
-  - **FK cascades into a frozen table abort the parent write.**
-  - **DDL on the frozen source is not blocked.**
-  - **No list-all-migrations / user-facing post-commit history API.**
-    Persisted completion receipts support idempotent Commit retries, not
-    a migration-history listing.
-  See `crates/engine/shamir-db/src/shamir_db/shamir_db/core.rs`
-  (`enable_experimental_migration_api` / `experimental_migration_enabled`)
-  for the gate and `crates/engine/shamir-db/src/shamir_db/execute/admin_db/admin_migration.rs`
-  for the entry-point check. The live-server opt-in
-  lives in `crates/server/shamir-server/src/boot/config.rs`'s
-  `SecurityConfig::enable_experimental_migration_api` (default `false`)
-  and is wired at boot in
-  `crates/server/shamir-server/src/engine/server/server_launcher` (the
-  `if config.security.enable_experimental_migration_api { ... }` block).
 
 ## 3. Indexes
 
@@ -1073,9 +1018,8 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   `hybrid` repositories have no buffer, nor have those recorded as
   `fjall_raw` (made by `CREATE REPO` in an earlier release, or loaded from a
   seed); they are not converted. `set`/`alter` of a table's buffer
-  configuration there are refused (`buffer_config_no_effect`). No write is
-  delayed, so `flush_interval_ms` and `flush_batch_size` cannot be changed
-  from their defaults.
+  configuration there are refused (`buffer_config_no_effect`). Table buffer
+  DDL only configures the read cache; no write is delayed.
 
 - **The read cache ceiling counts entries, not the cache's own memory.** All
   read caches share one ceiling (`read_cache.max_bytes`, default 512 MiB),
@@ -1130,13 +1074,6 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   (index/sorted-index/functional-index definitions, schema validators,
   the field-name interner) durably mirrors to disk while
   table data stays fully ephemeral in-memory (wiped on every restart).
-  Two limits:
-  - **Not yet a supported `dst_engine` for `MigrateRepo`/
-    `StartMigration`.** The `dst_engine` resolution accepts only
-    `"in_memory"`; a request for `dst_engine: "hybrid"` is rejected with
-    *"Migration dst_engine 'hybrid' not yet supported. Supported:
-    in_memory"* (same catch-all that rejects every other non-`in_memory`
-    engine). See `crates/engine/shamir-db/src/shamir_db/execute/admin_db/admin_migration.rs`.
   - **Requires the `fjall` cargo feature (same as the durable default).**
     The `Some("hybrid")` arm in `create_repo` and the `"hybrid"` arm in
     `factory_from_meta` are both gated by `#[cfg(feature = "fjall")]`.

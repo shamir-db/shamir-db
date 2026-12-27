@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use shamir_query_types::admin::Retention;
 use shamir_types::types::common::new_map;
 
 use super::super::super::codec::{
@@ -147,8 +148,6 @@ fn buffer_settings_change_the_bytes_only_of_an_item_that_has_them() {
     let settings = TableBufferSettings {
         max_bytes: 1 << 20,
         max_entries: 7,
-        flush_interval_ms: 500,
-        flush_batch_size: 256,
     };
     let plain = encode_canonical(&table(None)).expect("item encodes");
     let sized = encode_canonical(&table(Some(settings))).expect("item encodes");
@@ -159,4 +158,64 @@ fn buffer_settings_change_the_bytes_only_of_an_item_that_has_them() {
     let earlier = decode_canonical::<EarlierTable>(&plain).expect("an earlier reader accepts it");
     assert_eq!(encode_canonical(&earlier).expect("item encodes"), plain);
     assert!(decode_canonical::<EarlierTable>(&sized).is_err());
+}
+
+/// The table item as writers before the `flush_*` members were removed from
+/// `TableBufferSettings` declare them: the sizing members of an embedded
+/// write-back store travelled in dumps then and must not any more.
+#[derive(Serialize)]
+struct LegacyFlushSettings {
+    max_bytes: u64,
+    max_entries: u64,
+    flush_interval_ms: u64,
+    flush_batch_size: u64,
+}
+
+#[derive(Serialize)]
+struct LegacyFlushTable {
+    repository: String,
+    name: String,
+    enable_indexes: bool,
+    schema_version: u64,
+    schema: LogicalValue,
+    schema_validator: Option<String>,
+    buffer_ttl_ms: Option<u64>,
+    buffer_settings: LegacyFlushSettings,
+    retention: Option<Retention>,
+    owner: Option<String>,
+    group: Option<String>,
+    mode: u16,
+}
+
+/// An old artifact whose `buffer_settings` carries the removed
+/// `flush_interval_ms` is REFUSED on decode: `TableBufferSettings` keeps
+/// `deny_unknown_fields`, and serde's error names the unknown key.
+#[test]
+fn an_old_buffer_settings_carrying_flush_interval_ms_is_refused_with_the_key_named() {
+    let old = LegacyFlushTable {
+        repository: "main".into(),
+        name: "rows".into(),
+        enable_indexes: false,
+        schema_version: 0,
+        schema: LogicalValue::Null,
+        schema_validator: None,
+        buffer_ttl_ms: Some(5_000),
+        buffer_settings: LegacyFlushSettings {
+            max_bytes: 1 << 20,
+            max_entries: 7,
+            flush_interval_ms: 500,
+            flush_batch_size: 256,
+        },
+        retention: None,
+        owner: None,
+        group: None,
+        mode: 0o600,
+    };
+    let bytes = encode_canonical(&old).expect("the old item encodes");
+    let error = decode_canonical::<TableItem>(&bytes)
+        .expect_err("the removed member must refuse the artifact");
+    assert!(
+        error.to_string().contains("flush_interval_ms"),
+        "the refusal must name the removed member, got {error}"
+    );
 }

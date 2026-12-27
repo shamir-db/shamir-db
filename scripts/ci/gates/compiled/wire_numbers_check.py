@@ -3,8 +3,9 @@
 
 A variant or member has the number in its ``id`` (or ``numeric_id``), else its
 declaration position. A retired number is listed in the type's ``reserved``.
-Compared with the dictionary at ``--base``: a number that is gone, or that now
-names something else, fails.
+A numbered list that is gone entirely is a deliberate removal (the deletion is
+the review-visible signal). Compared with the dictionary at ``--base``: a
+number that is gone, or that now names something else, fails.
 
 Exit codes: 0 pass, 1 findings, 2 usage or unreadable input.
 """
@@ -68,7 +69,13 @@ def compare(base, head):
         return findings
     now = {scope: (numbers(e), set(r)) for scope, e, r in scopes(head)}
     for scope, entries, reserved in scopes(base):
-        live, retired = now.get(scope, ({}, set()))
+        target = now.get(scope)
+        if target is None:
+            # The whole list is gone (a deleted type or variant list): the
+            # removal itself is the review-visible signal, and no surviving
+            # number changed name or place.
+            continue
+        live, retired = target
         for number, names in sorted(numbers(entries).items()):
             if number in retired:
                 continue

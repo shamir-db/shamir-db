@@ -21,12 +21,10 @@ impl TableManager {
     ///
     /// **Id-collision safety.** `touch_with_id` returns `Err` if `id` is
     /// already mapped to a DIFFERENT name (or `name` to a different id).
-    /// A freshly-created dst repo (the migration target — e.g.
-    /// `in_memory`) has an empty interner, so every src mapping lands at
-    /// its own id with no collision. On a NON-empty dst the call surfaces
-    /// the collision as a hard error rather than silently corrupting
-    /// either repo's id-namespace; the caller (`handle_start_migration`)
-    /// rolls back the dst repo on any failure.
+    /// A freshly-created dst repo (e.g. `in_memory`) has an empty interner,
+    /// so every src mapping lands at its own id with no collision. On a
+    /// NON-empty dst the call surfaces the collision as a hard error rather
+    /// than silently corrupting either repo's id-namespace.
     ///
     /// Must be called BEFORE `replicate_index2_descriptors_from` (which
     /// re-interns index path segments through dst's interner) and BEFORE
@@ -167,14 +165,11 @@ impl TableManager {
 
     /// C2 (collapse-main bridge): seed the version log from this table's raw
     /// `data_store`. A migration cutover copies records straight into
-    /// `data_store` (the coordinator's `final_drain_and_commit` writes
-    /// data_store only, bypassing the version log). Reads now resolve from the
+    /// `data_store`, bypassing the version log. Reads now resolve from the
     /// log, so this pushes every record through `set_versioned_many` to make it
-    /// a current version in the log (+ cell). No-op when no `MvccStore` is
-    /// attached (system/test tables). The migration coordinator will write the
-    /// log directly in a later slice (C5); this bridges it at cutover. Call it
-    /// after `final_drain_and_commit` and before `bulk_populate_index2` (which
-    /// streams via the log-backed seam).
+    /// a current version in the log (+ cell). No-op when `MvccStore` is not
+    /// attached (system/test tables). Call it before `bulk_populate_index2`
+    /// (which streams via the log-backed seam).
     pub async fn seed_log_from_data_store(&self) -> DbResult<()> {
         let permit = self.admit().await?;
         self.seed_log_from_data_store_admitted(&permit).await
@@ -211,14 +206,9 @@ impl TableManager {
     /// but its info_store is empty.
     ///
     /// Must be called **after** `replicate_index2_descriptors_from` and
-    /// **after** all data has landed in the dst data_store (i.e. after
-    /// `drain_until_caught_up`). New writes after `bulk_populate_index2`
-    /// must go through `insert()` which calls `index2_on_insert` — the
-    /// migration coordinator's `final_drain_and_commit` writes directly
-    /// to `dst_data` (data_store only) and does **not** trigger index2
-    /// hooks. Therefore `bulk_populate_index2` should be called **after**
-    /// `final_drain_and_commit` if any shadow-log entries may have been
-    /// written between `drain_until_caught_up` and `mark_cutover_ready`.
+    /// **after** all data has landed in the dst data_store. New writes after
+    /// `bulk_populate_index2` must go through `insert()` which calls
+    /// `index2_on_insert`.
     pub async fn bulk_populate_index2(&self) -> DbResult<()> {
         let permit = self.admit().await?;
         self.bulk_populate_index2_admitted(&permit).await

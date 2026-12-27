@@ -397,12 +397,12 @@ async fn repository_replication_helpers_block_without_effect() {
 }
 
 #[tokio::test]
-async fn migration_freeze_and_leader_write_semantics() {
+async fn rename_freeze_and_leader_write_semantics() {
     let (domain, mgr) = make_manager("adm-freeze").await;
     let _ = blocked_until_released(
         &domain,
         &mgr,
-        || mgr.begin_migration_freeze_impl(),
+        || mgr.begin_rename_freeze_impl(),
         no_extra_effects,
     )
     .await

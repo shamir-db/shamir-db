@@ -327,8 +327,6 @@ describe('buffer config', () => {
   const cfg: import('../../../types/schema/ddl.js').BufferConfigDto = {
     max_bytes: 1024,
     max_entries: 100,
-    flush_interval_ms: 5000,
-    flush_batch_size: 10,
   };
 
   it('setBufferConfig emits {set_buffer_config, repo, config}', () => {
@@ -429,14 +427,6 @@ describe('changesSince', () => {
       repo: 'analytics',
       limit: 500,
     });
-  });
-});
-
-// ── migrationStatus ─────────────────────────────────────────────────
-
-describe('migrationStatus', () => {
-  it('emits {migration_status: id}', () => {
-    expect(ddl.migrationStatus('m123')).toEqual({ migration_status: 'm123' });
   });
 });
 

@@ -16,6 +16,13 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Breaking
+- Retired the experimental table move operation (#2656).
+- Removed `flush_interval_ms` and `flush_batch_size` from per-table buffer DDL
+  because they had no effect on the server's read cache. Existing five-field
+  version-1 buffer-config rows remain readable and retain their stored flush
+  settings. Embedded write-back buffers still honor both settings (#2656).
+
 ### Added
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist
   of existing absolute root directories that operator-started online backup

@@ -5,14 +5,14 @@
 //! session.
 //!
 //! Production servers enable the runner only in normal `ReadWrite` mode
-//! with a configured private `security.export_root` and experimental
-//! storage migrations disabled. After authorization and form checks, all
-//! three operations return `online_export_not_configured` without a root.
-//! With a root, `StartExport` returns `online_export_unavailable` on a
-//! read-only server, with experimental storage migrations enabled, or when
-//! the transport cannot tie cancellation to the connection lifetime. If
-//! the runner is disabled with a configured root, status and cancel return
-//! `online_export_not_found` because there is no visible job.
+//! with a configured private `security.export_root`. After authorization
+//! and form checks, all three operations return
+//! `online_export_not_configured` without a root. With a root,
+//! `StartExport` returns `online_export_unavailable` on a read-only
+//! server or when the transport cannot tie cancellation to the
+//! connection lifetime. If the runner is disabled with a configured
+//! root, status and cancel return `online_export_not_found` because
+//! there is no visible job.
 //!
 //! Every operation uses `db` as the request database envelope. The start
 //! payload names the database to export and must match that envelope; its

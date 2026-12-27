@@ -281,7 +281,7 @@ export const C4GH_SLICE_ADDITIONS: ReadonlySet<string> = new Set([
  * converted oracle pins with golden literals:
  * - `BufferConfigDto`:
  *   `converted/ddl_side/repo_repl_source_tests/buffer_config_tests.rs`
- *   `DTO_MINIMAL` (line 35: `84 00 00 01 00 03 00 04 00`) and `DTO_FULL`
+ *   `DTO_MINIMAL` (line 35: `82 00 00 01 00`) and `DTO_FULL`
  *   (lines 40-45), shared JSON vector `buffer-config-dto-minimal`;
  * - `SetBufferConfigOp`: `buffer_ops_tests.rs` `SET_MINIMAL` (lines 30-34:
  *   `83 00 a1 74 01 a4 "main" 02 <DTO>`) and `SET_TTL` (lines 40-43),

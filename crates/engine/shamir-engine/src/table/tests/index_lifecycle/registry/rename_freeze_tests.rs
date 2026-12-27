@@ -14,11 +14,11 @@ use shamir_types::types::value::InnerValue;
 use tokio::sync::Notify;
 
 use crate::repo::RepoInstance;
-use crate::table::{MigrationFreezeError, TableConfig, TableManager};
+use crate::table::{RenameFreezeError, TableConfig, TableManager};
 use crate::tx::commit::{PostValidatePrePublishHook, TEST_POST_VALIDATE_PRE_PUBLISH_HOOK};
 use crate::tx::CommitError;
 use shamir_engine_repo::repo_types::BoxRepo;
-use shamir_index::base_index::write_barrier_flags::{MIGRATION_FREEZE, SCHEMA_ACTIVATION};
+use shamir_index::base_index::write_barrier_flags::{RENAME_FREEZE, SCHEMA_ACTIVATION};
 
 async fn fixture() -> (RepoInstance, TableManager, InnerValue) {
     let repo = RepoInstance::new(
@@ -60,7 +60,7 @@ async fn r6_freeze_waits_for_parked_fast_committer_and_observes_row() {
     }
     assert_eq!(table.count().await.unwrap(), 0);
 
-    let mut freeze = Box::pin(table.begin_migration_freeze_impl());
+    let mut freeze = Box::pin(table.begin_rename_freeze_impl());
     let pending = poll!(freeze.as_mut()).is_pending();
     // Release and join even if the assertion below will fail.
     hook.resume.notify_one();
@@ -77,22 +77,22 @@ async fn r6_freeze_waits_for_parked_fast_committer_and_observes_row() {
     assert!(!table.needs_write_barrier());
 }
 
-/// Retiring disarms only this guard's Drop; the claimed migration bit remains set.
+/// Retiring disarms only this guard's Drop; the claimed rename-freeze bit remains set.
 #[tokio::test]
 async fn retire_keeps_freeze_bit_after_drop() {
     let (_, table, _) = fixture().await;
     let flags = table.index_manager_ref().write_barrier_flags();
-    table.begin_migration_freeze_impl().await.unwrap().retire();
-    assert!(flags.is_set(MIGRATION_FREEZE));
+    table.begin_rename_freeze_impl().await.unwrap().retire();
+    assert!(flags.is_set(RENAME_FREEZE));
 }
 
-/// Dropping an unretired guard releases its migration bit.
+/// Dropping an unretired guard releases its rename-freeze bit.
 #[tokio::test]
 async fn dropped_freeze_guard_clears_bit() {
     let (_, table, _) = fixture().await;
     let flags = table.index_manager_ref().write_barrier_flags();
-    drop(table.begin_migration_freeze_impl().await.unwrap());
-    assert!(!flags.is_set(MIGRATION_FREEZE));
+    drop(table.begin_rename_freeze_impl().await.unwrap());
+    assert!(!flags.is_set(RENAME_FREEZE));
 }
 
 #[tokio::test]
@@ -111,9 +111,9 @@ async fn sidecar_index_only_commit_rejected_while_frozen() {
     ));
     assert!(tx.write_set.is_empty());
 
-    let freeze = table.begin_migration_freeze_impl().await.unwrap();
+    let freeze = table.begin_rename_freeze_impl().await.unwrap();
     let error = repo.commit_tx(tx).await.unwrap_err();
-    assert!(matches!(&error, CommitError::MigrationFrozen { table } if table == "source"));
+    assert!(matches!(&error, CommitError::RenameFrozen { table } if table == "source"));
     drop(freeze);
     assert!(matches!(
         table.info_store().get(key.into()).await,
@@ -130,9 +130,9 @@ async fn sidecar_counter_only_commit_rejected_while_frozen() {
     tx.bump_counter(token, 1);
     assert!(tx.write_set.is_empty());
 
-    let freeze = table.begin_migration_freeze_impl().await.unwrap();
+    let freeze = table.begin_rename_freeze_impl().await.unwrap();
     let error = repo.commit_tx(tx).await.unwrap_err();
-    assert!(matches!(&error, CommitError::MigrationFrozen { table } if table == "source"));
+    assert!(matches!(&error, CommitError::RenameFrozen { table } if table == "source"));
     drop(freeze);
     assert_eq!(table.count().await.unwrap(), before);
 }
@@ -163,17 +163,17 @@ async fn sidecar_index_only_commit_applies_when_not_frozen() {
 #[tokio::test]
 async fn r7_second_freeze_rejected_without_clearing_first_owner() {
     let (_, table, _) = fixture().await;
-    let guard = table.begin_migration_freeze_impl().await.unwrap();
-    let error = table.begin_migration_freeze_impl().await.unwrap_err();
+    let guard = table.begin_rename_freeze_impl().await.unwrap();
+    let error = table.begin_rename_freeze_impl().await.unwrap_err();
     assert!(
-        matches!(&error, MigrationFreezeError::MigrationFrozen { table } if table == "source"),
+        matches!(&error, RenameFreezeError::RenameFrozen { table } if table == "source"),
         "unexpected error: {error:?}",
     );
     assert!(table.needs_write_barrier());
     assert!(table.ddl_admission.try_lock().is_ok());
     drop(guard);
     assert!(!table.needs_write_barrier());
-    let again = table.begin_migration_freeze_impl().await.unwrap();
+    let again = table.begin_rename_freeze_impl().await.unwrap();
     drop(again);
     assert!(!table.needs_write_barrier());
 }
@@ -194,16 +194,16 @@ async fn r8_unique_slow_committer_rechecks_freeze_under_lock() {
     let lock = table.unique_write_lock().lock_owned().await;
     let mut commit = Box::pin(repo.commit_tx(tx));
     assert!(poll!(commit.as_mut()).is_pending());
-    let mut freeze = Box::pin(table.begin_migration_freeze_impl());
+    let mut freeze = Box::pin(table.begin_rename_freeze_impl());
     assert!(poll!(freeze.as_mut()).is_pending());
     assert!(table
         .index_manager_ref()
         .write_barrier_flags()
-        .is_set(MIGRATION_FREEZE));
+        .is_set(RENAME_FREEZE));
     drop(lock);
     let error = commit.await.unwrap_err();
     assert!(
-        matches!(&error, CommitError::MigrationFrozen { table } if table == "source"),
+        matches!(&error, CommitError::RenameFrozen { table } if table == "source"),
         "unexpected error: {error:?}",
     );
     let guard = freeze.await.unwrap();
@@ -224,41 +224,41 @@ async fn cancelled_freeze_clears_bit_at_both_preparation_awaits() {
     let flags = table.index_manager_ref().write_barrier_flags();
     table.set_schema_activation_barrier(true);
     let writer = table.enter_writer_drain();
-    let mut freeze = Box::pin(table.begin_migration_freeze_impl());
+    let mut freeze = Box::pin(table.begin_rename_freeze_impl());
     assert!(poll!(freeze.as_mut()).is_pending());
-    assert!(flags.is_set(MIGRATION_FREEZE));
+    assert!(flags.is_set(RENAME_FREEZE));
     drop(freeze);
-    assert!(!flags.is_set(MIGRATION_FREEZE));
+    assert!(!flags.is_set(RENAME_FREEZE));
     assert!(flags.is_set(SCHEMA_ACTIVATION));
     drop(writer);
     table.set_schema_activation_barrier(false);
 
     let lock = table.unique_write_lock().lock_owned().await;
-    let mut freeze = Box::pin(table.begin_migration_freeze_impl());
+    let mut freeze = Box::pin(table.begin_rename_freeze_impl());
     assert!(poll!(freeze.as_mut()).is_pending());
-    assert!(flags.is_set(MIGRATION_FREEZE));
+    assert!(flags.is_set(RENAME_FREEZE));
     drop(freeze);
-    assert!(!flags.is_set(MIGRATION_FREEZE));
+    assert!(!flags.is_set(RENAME_FREEZE));
     assert!(table.ddl_admission.try_lock().is_ok());
     drop(lock);
-    let guard = table.begin_migration_freeze_impl().await.unwrap();
+    let guard = table.begin_rename_freeze_impl().await.unwrap();
     drop(guard);
     assert!(!table.needs_write_barrier());
 }
 
 #[tokio::test]
-async fn implicit_commit_maps_freeze_to_table_migrating() {
+async fn implicit_commit_maps_freeze_to_table_rename_in_progress() {
     let (repo, table, value) = fixture().await;
     let (mut tx, _snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     table.insert_tx(&value, Some(&mut tx)).await.unwrap();
-    let guard = table.begin_migration_freeze_impl().await.unwrap();
+    let guard = table.begin_rename_freeze_impl().await.unwrap();
     let error = repo
         .commit_implicit_batch_tx(tx, "write")
         .await
         .unwrap_err();
     assert!(
         matches!(&error, BatchError::QueryError { alias, code: Some(code), .. }
-            if alias == "write" && code == "table_migrating"),
+            if alias == "write" && code == "table_rename_in_progress"),
         "unexpected wire mapping: {error:?}",
     );
     assert_eq!(table.count().await.unwrap(), 0);
@@ -267,7 +267,7 @@ async fn implicit_commit_maps_freeze_to_table_migrating() {
 
 /// R8 non-tx: each writer is queued on an existing unique table BEFORE
 /// freeze raises its bit. A pre-lock-only check or any missing CRUD gate
-/// allows a mutation instead of returning the typed migration error.
+/// allows a mutation instead of returning the typed rename-freeze error.
 #[tokio::test]
 async fn r8_non_tx_crud_queued_before_freeze_rejects_without_mutation() {
     for operation in ["insert", "insert_many", "delete", "set"] {
@@ -296,19 +296,19 @@ async fn r8_non_tx_crud_queued_before_freeze_rejects_without_mutation() {
         });
         // In-memory setup is complete: this poll reaches the held mutex.
         assert!(poll!(write.as_mut()).is_pending(), "operation: {operation}");
-        let mut freeze = Box::pin(table.begin_migration_freeze_impl());
+        let mut freeze = Box::pin(table.begin_rename_freeze_impl());
         assert!(poll!(freeze.as_mut()).is_pending());
         assert!(table
             .index_manager_ref()
             .write_barrier_flags()
-            .is_set(MIGRATION_FREEZE));
+            .is_set(RENAME_FREEZE));
         drop(lock);
         let error = write.await.unwrap_err();
         assert!(
-            matches!(&error, DbError::MigrationFrozen { table } if table == "source"),
+            matches!(&error, DbError::RenameFrozen { table } if table == "source"),
             "operation {operation}: {error:?}",
         );
-        assert_eq!(error.code(), Some("table_migrating"));
+        assert_eq!(error.code(), Some("table_rename_in_progress"));
         let guard = freeze.await.unwrap();
         assert_eq!(table.count().await.unwrap(), 1, "operation: {operation}");
         assert_eq!(table.get(rid).await.unwrap(), original);
@@ -331,7 +331,7 @@ async fn r8_non_tx_crud_queued_before_freeze_rejects_without_mutation() {
         assert!(!table
             .index_manager_ref()
             .write_barrier_flags()
-            .is_set(MIGRATION_FREEZE));
+            .is_set(RENAME_FREEZE));
         table.set(rid, &changed).await.unwrap();
         assert_eq!(table.get(rid).await.unwrap(), changed);
     }
@@ -341,14 +341,14 @@ async fn r8_non_tx_crud_queued_before_freeze_rejects_without_mutation() {
 /// CAS and duplicate-key categories rather than erasing them into strings.
 #[test]
 fn tx_error_conversion_preserves_error_categories() {
-    let frozen = DbError::from(CommitError::MigrationFrozen {
+    let frozen = DbError::from(CommitError::RenameFrozen {
         table: "source".into(),
     });
     assert!(matches!(
         &frozen,
-        DbError::MigrationFrozen { table } if table == "source"
+        DbError::RenameFrozen { table } if table == "source"
     ));
-    assert_eq!(frozen.code(), Some("table_migrating"));
+    assert_eq!(frozen.code(), Some("table_rename_in_progress"));
     let storage = DbError::from(CommitError::Storage(DbError::IndexDrainInProgress(
         "index".into(),
     )));

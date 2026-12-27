@@ -278,8 +278,8 @@ operation runs the table was dropped and created again, or another table was
 renamed to this name, the operation is not executed: the denial is
 `access_denied` ("the authorized table registration changed during the
 request"). The same holds for `drop_table`, `rename_table`, index operations,
-buffer and history retention settings, `describe_table`, `get_table_schema` and
-engine migration. A repeated request checks the rights again. A batch that runs
+buffer and history retention settings, `describe_table` and `get_table_schema`.
+A repeated request checks the rights again. A batch that runs
 DDL itself may change its own names: then the rights on the new table under the
 name are checked again. `create_table` with `if_not_exists` does not grant the
 right to read an already existing table.
@@ -298,8 +298,7 @@ until access is granted (see below).
 A name without a catalogue record is open only while nothing runs under it: for
 example, a batch checks rights before it creates its table itself. A table or
 repository that already runs on the server without a catalogue row (between
-registration and the writing of the row, during a rename, as the target of an
-engine migration) is closed to everyone except the superuser. The exception is
+registration and the writing of the row, or during a rename) is closed to everyone except the superuser. The exception is
 registrations through the engine API (`DbInstance::create_table`,
 `DbInstance::add_repo`): they never have a row, and they are open. Only objects
 created by `ShamirDb` methods or by queries have rights.
