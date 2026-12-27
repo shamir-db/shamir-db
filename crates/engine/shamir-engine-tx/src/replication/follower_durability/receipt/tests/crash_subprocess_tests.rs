@@ -861,23 +861,41 @@ async fn stalled_child_is_killed_reaped_and_reported() {
     )
     .await;
 
-    assert!(child.timed_out, "stalled child must hit the local deadline");
-    let status = child
-        .status
-        .expect("stalled child must be reaped before spawn_child returns");
     assert!(
-        !status.success(),
-        "deadline-killed child must not exit cleanly: {status:?}"
+        child.timed_out,
+        "stalled child must hit the local deadline: {}",
+        child.diagnostics("prepared")
+    );
+    // `is_some_and` treats a missing status (child not reaped) as a failure,
+    // so the diagnostics are attached to that case too.
+    let status_ok = child
+        .status
+        .as_ref()
+        .is_some_and(|status| !status.success());
+    assert!(
+        status_ok,
+        "stalled child must be reaped before spawn_child returns and must not exit cleanly: {}",
+        child.diagnostics("prepared")
     );
     assert!(
         child.output.contains(READY_MARKER),
         "failure diagnostics must include the child's partial output: {}",
-        child.output
+        child.diagnostics("prepared")
     );
     assert!(
         !child.output.contains("SHAMIR_RECEIPT_ABORT_FIRED"),
         "a deadline kill is not the expected abort; output: {}",
-        child.output
+        child.diagnostics("prepared")
+    );
+    assert!(
+        child.kill_error.is_none(),
+        "kill must not fail: {}",
+        child.diagnostics("prepared")
+    );
+    assert!(
+        child.reap_error.is_none(),
+        "reap must not fail: {}",
+        child.diagnostics("prepared")
     );
 
     // The reaped child released the fjall Database lock: the parent can
