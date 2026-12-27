@@ -1,4 +1,4 @@
-use shamir_query_types::read::FieldTarget;
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath};
 
 use crate::query::filter::evaluation::planning::compile::try_compile_filter;
 use crate::query::filter::evaluation::semantics::pattern_guard::{
@@ -9,7 +9,15 @@ use shamir_types::core::interner::Interner;
 
 fn id(interner: &Interner) -> FieldTarget {
     FieldTarget::Source(
-        crate::query::filter::tests::eval_tests::shared::helpers::id_path(interner, &["name"]),
+        // Public construction (no private helper): ids start at 1, so every
+        // test interner id is a valid nonzero `FieldId`.
+        IdPath::new(
+            [interner.touch_ind("name").unwrap().into_key().id()]
+                .into_iter()
+                .map(|id| FieldId::new(id).expect("test interner ids are nonzero"))
+                .collect(),
+        )
+        .expect("test paths are nonempty"),
     )
 }
 

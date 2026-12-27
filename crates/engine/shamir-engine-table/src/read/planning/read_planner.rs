@@ -269,8 +269,8 @@ impl TableManager {
                     sets.extend(equality_lookups(v)?);
                 }
                 // #2725: dedup physical keys before the lookups, keeping the
-                // first-occurrence order and every distinct numeric form.
-                let sets = dedup_lookup_sets(sets);
+                // first-occurrence order.
+                let sets = idx.dedup(sets);
                 if sets.is_empty() {
                     return None;
                 }
@@ -411,8 +411,11 @@ impl TableManager {
         let (index, item) = [EqIndexKind::Unique, EqIndexKind::Hash, EqIndexKind::Sorted]
             .iter()
             .find_map(|kind| planned.iter().find(|(index, _)| index.kind() == *kind))?;
+        // #2725: dedup only here, at the point of use — the exact sets above
+        // keep the And compound (composite) eligibility checks unchanged.
+        let lookup_sets = index.dedup(item.lookup_sets.clone());
         let residual = Self::build_residual(filters, &[item.filter_idx]);
-        Some((*index, item.lookup_sets.clone(), residual))
+        Some((*index, lookup_sets, residual))
     }
 
     /// Build residual filter from And children, excluding consumed indices.

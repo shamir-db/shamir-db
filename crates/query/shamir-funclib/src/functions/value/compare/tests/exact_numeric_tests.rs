@@ -116,6 +116,8 @@ fn f64_sort_is_stable_for_equal_nan_and_zero_in_both_directions() {
     assert_eq!(f(&desc[0]), f(&nan_a));
     assert_eq!(f(&desc[1]), f(&nan_b));
     assert_eq!(desc[2], pos_one);
-    assert_eq!(desc[3], neg_zero);
-    assert_eq!(desc[4], pos_zero);
+    // Bits-wise like the ascending half: equal zeros may compare Equal but
+    // must keep their input order (no ±0 swap).
+    assert_eq!(f(&desc[3]), f(&neg_zero));
+    assert_eq!(f(&desc[4]), f(&pos_zero));
 }
