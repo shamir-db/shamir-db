@@ -343,8 +343,8 @@ fn create_function_rejects_wasm_lang_without_wasm() {
 #[test]
 fn check_function_rejects_wasm_lang_without_wasm() {
     let err = ddl::check_function()
-        .lang("wasm")
         .source("shamir", "pub fn main() {}")
+        .lang("wasm")
         .build()
         .unwrap_err();
     assert_eq!(err, BuilderError::InvalidFunctionLang);

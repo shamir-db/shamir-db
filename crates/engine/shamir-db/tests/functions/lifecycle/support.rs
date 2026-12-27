@@ -68,6 +68,25 @@ pub async fn double(_ctx: Ctx, _batch: Batch, params: Params) -> Result<Value> {
 }
 "#;
 
+/// Compile a Rust fixture to wasm; `None` when this machine has no toolchain
+/// and the run does not require one.
+pub(crate) async fn fixture_wasm_or_skip(name: &str, source: &str) -> Option<Vec<u8>> {
+    let src = source.to_string();
+    let compiled = tokio::task::spawn_blocking(move || compile_rust_source(&src))
+        .await
+        .expect("fixture compile task panicked");
+    match compiled {
+        Ok(bytes) => Some(bytes),
+        Err(TestCompileError::ToolchainUnavailable(msg))
+            if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        {
+            eprintln!("SKIP {name} — toolchain unavailable: {msg}");
+            None
+        }
+        Err(e) => panic!("compile fixture {name} failed: {e}"),
+    }
+}
+
 /// Helper: compile a Rust fixture to wasm with the test compiler (blocking,
 /// shells out to cargo for up to 120 s — run off the async runtime) and
 /// register it as a wasm function with `opts`, skipping on toolchain
@@ -79,19 +98,8 @@ pub(crate) async fn compile_fixture_with_opts(
     source: &str,
     opts: CreateFunctionOptions,
 ) -> bool {
-    let src = source.to_string();
-    let compiled = tokio::task::spawn_blocking(move || compile_rust_source(&src))
-        .await
-        .expect("fixture compile task panicked");
-    let bytes = match compiled {
-        Ok(bytes) => bytes,
-        Err(TestCompileError::ToolchainUnavailable(msg))
-            if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
-        {
-            eprintln!("SKIP {name} — toolchain unavailable: {msg}");
-            return false;
-        }
-        Err(e) => panic!("compile fixture {name} failed: {e}"),
+    let Some(bytes) = fixture_wasm_or_skip(name, source).await else {
+        return false;
     };
     db.create_function_with_opts(name, FunctionSource::Wasm(&bytes), opts)
         .await
