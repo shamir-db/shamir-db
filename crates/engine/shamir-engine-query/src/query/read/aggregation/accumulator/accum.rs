@@ -59,19 +59,34 @@ pub(in crate::query::read) enum AggState {
         sum_f: f64,
         has_float: bool,
     },
-    /// Avg: f64 accumulator + non-null numeric count.
+    /// Avg: TWO independent subtotals combined only at `finish`:
     ///
-    /// CR-C5 (#780): unlike `Sum`, `Avg`'s intermediate running total stays
-    /// `f64`-based even for pure-integer/`Big` inputs — deliberate, per the
-    /// task's own guidance ("Avg inherently produces a non-integer result;
-    /// the final division stays f64 regardless"). An exact-`BigInt`
-    /// intermediate would still have to divide down to a `QueryValue::F64`
-    /// at `finish()`, so it buys no precision at the only point precision is
-    /// ever observed — restructuring it here would be scope creep beyond
-    /// this task's Sum-focused exactness fix. `Big` inputs to Avg go through
-    /// the existing `agg_leaf_to_f64` fallback unchanged (still lossy,
-    /// tracked, matches `agg_leaf_to_f64`'s doc comment).
-    Avg { sum: f64, count: u64 },
+    /// - an EXACT integer subtotal (`sum_i` fast path, lifted EXACTLY to
+    ///   `sum_big` on `Big` values or `i64` overflow — the same lanes as
+    ///   `Sum`), fed by every integer input regardless of whether floats
+    ///   are also present — there is NO one-way float transition here;
+    /// - a scaled float subtotal (`sum_f` holds `Σ f_k / scale`, `scale` a
+    ///   power of two that doubles whenever an addition would overflow;
+    ///   halving is exact for binary floats).
+    ///
+    /// §B26: the old f64-only numerator lost representable results twice —
+    /// per-value `i as f64` rounding (two integers averaging 0.5 collapsed
+    /// to 0.0) and intermediate-sum overflow (two finite 1e308 values
+    /// averaged to Null). An exact integer subtotal DOES matter before the
+    /// final division: 9_007_199_254_740_993 + (-9_007_199_254_740_992) = 1
+    /// is exact in i64 but collapses to 0.0 in f64 accumulation. `finish`
+    /// divides each subtotal by the count separately and adds the two
+    /// quotients, so no intermediate ever re-overflows a representable
+    /// average.
+    Avg {
+        sum_i: i64,
+        sum_big: Option<BigInt>,
+        /// Scaled float subtotal: the true float total is `sum_f * scale`.
+        sum_f: f64,
+        /// Power-of-two factor; starts at 1.0 and only ever doubles.
+        scale: f64,
+        count: u64,
+    },
     /// Min: owns the running extreme (§5b boundary #2). Scalar leaves use
     /// the cheap `OwnedScalar` repr; container leaves (rare) own a
     /// `QueryValue` tree.
@@ -94,7 +109,13 @@ impl AggAccum {
                 sum_f: 0.0,
                 has_float: false,
             },
-            AggFunc::Avg => AggState::Avg { sum: 0.0, count: 0 },
+            AggFunc::Avg => AggState::Avg {
+                sum_i: 0,
+                sum_big: None,
+                sum_f: 0.0,
+                scale: 1.0,
+                count: 0,
+            },
             AggFunc::Min => AggState::Min { current: None },
             AggFunc::Max => AggState::Max { current: None },
         };
@@ -246,28 +267,34 @@ impl AggAccum {
                     }
                 }
             }
-            AggState::Avg { sum, count } => {
+            AggState::Avg {
+                sum_i,
+                sum_big,
+                sum_f,
+                scale,
+                count,
+            } => {
                 if let Some(s) = scalar {
                     match s {
                         ScalarRef::Int(i) => {
-                            *sum += i as f64;
+                            // Integers ALWAYS feed the exact subtotal —
+                            // even once floats are in play (no one-way
+                            // transition; §B26).
+                            avg_add_int(sum_i, sum_big, i);
                             *count += 1;
                         }
                         ScalarRef::F64(f) => {
-                            *sum += f;
+                            avg_push_float(sum_f, scale, f);
                             *count += 1;
                         }
                         _ => {}
                     }
                 } else {
-                    // Dec/Big/container fallback. CR-C5 (#780): UNLIKE Sum,
-                    // Avg's running total stays `f64`-based here on purpose
-                    // — see `AggState::Avg`'s doc comment for the reasoning
-                    // (the final division is always `f64` anyway, so an
-                    // exact intermediate buys nothing at the only point
-                    // precision is observed). Dec/Big values are converted
-                    // to f64 and flow into the same accumulator lane as F64
-                    // (documented, accepted precision-loss tradeoff).
+                    // Dec/Big/container fallback. Exact-integer leaves
+                    // (integer-valued `Dec`, `Big`) feed the exact
+                    // subtotal; genuinely fractional `Dec` feeds the
+                    // scaled float subtotal. Containers contribute
+                    // nothing (unchanged).
                     let owned = if self.all_field {
                         None
                     } else {
@@ -276,9 +303,20 @@ impl AggAccum {
                             .and_then(|p| record.materialize_at(p))
                     };
                     if let Some(v) = owned {
-                        if let Some(f) = agg_leaf_to_f64(&v) {
-                            *sum += f;
-                            *count += 1;
+                        match agg_leaf_exact(&v) {
+                            Some(AggLeafExact::Int(exact)) => {
+                                match sum_big {
+                                    Some(big) => *big += exact,
+                                    None => *sum_big = Some(BigInt::from(*sum_i) + exact),
+                                }
+                                *count += 1;
+                            }
+                            None => {
+                                if let Some(f) = agg_leaf_to_f64(&v) {
+                                    avg_push_float(sum_f, scale, f);
+                                    *count += 1;
+                                }
+                            }
                         }
                     }
                 }
@@ -428,11 +466,27 @@ impl AggAccum {
                     QueryValue::Int(sum_i)
                 }
             }
-            AggState::Avg { sum, count } => {
+            AggState::Avg {
+                sum_i,
+                sum_big,
+                sum_f,
+                scale,
+                count,
+            } => {
                 if count == 0 {
                     QueryValue::Null
                 } else {
-                    let avg = sum / count as f64;
+                    // §B26: divide EACH subtotal by the count separately
+                    // before re-applying its scale, so no intermediate can
+                    // re-overflow a representable average, then add the
+                    // two quotients (exact subtotal first).
+                    let (ef, esc) = match sum_big {
+                        Some(big) => exact_to_scaled_f64(&big),
+                        None => (sum_i as f64, 1.0),
+                    };
+                    let exact_part = (ef / count as f64) * esc;
+                    let float_part = (sum_f / count as f64) * scale;
+                    let avg = exact_part + float_part;
                     if avg.is_finite() {
                         QueryValue::F64(avg)
                     } else {
@@ -529,19 +583,73 @@ impl OwnedScalar {
 // Small helpers — keep the impl above readable.
 // ============================================================================
 
+/// Convert an exact `BigInt` subtotal to `(f64, scale)` with
+/// `value ≈ f * scale`, `scale` a power of two. ONE exact shift instead of
+/// a halving loop: keep the top window so the shifted value stays under
+/// `f64::MAX` (< 2^1024, so ≤ 1023 bits always convert finitely). The
+/// relative error stays at the `f64` rounding level — never the
+/// full-value collapse a raw `to_f64` overflow would produce (§B26).
+#[inline]
+fn exact_to_scaled_f64(v: &BigInt) -> (f64, f64) {
+    let shift = v.bits().saturating_sub(1023);
+    let mut cur = v.clone();
+    cur >>= shift;
+    let f = cur.to_f64().unwrap_or(f64::INFINITY);
+    // 2^shift is exact in f64 while shift ≤ 1023; beyond that the scale
+    // itself is unrepresentable and the average finalizes to Null (only
+    // reachable for subtotals above 2^2046 — no representable average
+    // anyway unless the count is astronomically large).
+    let sc = if shift <= 1023 {
+        2.0f64.powi(shift as i32)
+    } else {
+        f64::INFINITY
+    };
+    (f, sc)
+}
+
+/// Avg: fold one exact integer into the exact subtotal (i64 fast path,
+/// exact BigInt on overflow) — mirrors `Sum`'s integer handling; never
+/// touches the float subtotal.
+#[inline]
+fn avg_add_int(sum_i: &mut i64, sum_big: &mut Option<BigInt>, i: i64) {
+    if let Some(big) = sum_big {
+        *big += i;
+    } else if let Some(new_sum) = sum_i.checked_add(i) {
+        *sum_i = new_sum;
+    } else {
+        *sum_big = Some(BigInt::from(*sum_i) + i);
+    }
+}
+
+/// Avg: add one float contribution to the scaled float subtotal. Invariant:
+/// `sum_f = Σ f_k / scale`. If adding the new value at the current scale
+/// would overflow to ±inf, halve the running subtotal and double `scale` —
+/// halving is exact for binary floats and the contribution `f / scale`
+/// halves with it, preserving the invariant. Subsequent inputs are divided
+/// by the (larger) scale, keeping the total finite without a representable
+/// quotient being lost. Non-finite inputs propagate as before and still
+/// finalize to Null.
+#[inline]
+fn avg_push_float(sum_f: &mut f64, scale: &mut f64, value: f64) {
+    let f = value;
+    if f.is_finite() {
+        while sum_f.is_finite() && !(*sum_f + f / *scale).is_finite() {
+            *sum_f *= 0.5;
+            *scale *= 2.0;
+        }
+    }
+    *sum_f += f / *scale;
+}
+
 /// Extract a numeric `f64` from a materialised `InnerValue` leaf for the
 /// Sum/Avg container fallback. Only `Dec`/`Big` produce a value; all other
 /// leaves (containers, Null, Str, Bool, Bin) return `None` and contribute
 /// nothing — matching the pre-existing behaviour where non-numeric fields
 /// were silently skipped.
 ///
-/// CR-C5 (#780): `Avg`'s intermediate running total is deliberately kept
-/// `f64`-based for `Big`/non-integer-`Dec` inputs (see `AggState::Avg`'s doc
-/// comment) — this helper remains its accepted, documented precision-loss
-/// tradeoff. `Sum`, however, no longer calls this for `Big`/integer-`Dec`
-/// inputs while it is still in exact mode — see [`agg_leaf_exact`] and
-/// `AggAccum::step`'s `Sum` arm, which use this only once the aggregate has
-/// already transitioned to float mode (at which point exactness is moot).
+/// CR-C5 (#780): this helper is only reached once the aggregate has already
+/// transitioned to float mode (a genuine fractional `Dec` or `F64` row);
+/// `Big`/integer-`Dec` leaves use [`agg_leaf_exact`] before that.
 #[inline]
 fn agg_leaf_to_f64(v: &InnerValue) -> Option<f64> {
     match v {

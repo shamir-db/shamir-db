@@ -144,6 +144,41 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   from the `backup` block are unaffected (#2630).
 
 ### Fixed
+- A panic in a dispatched request now closes the affected connection at once.
+  Before, the panic released its in-flight slot without waking the
+  connection's request loop, so a client waiting for that one answer could
+  hang until the idle timeout closed the connection, and the recorded panic
+  reason was discarded. The loop now watches its in-flight tasks while
+  waiting for a slot and while reading the next frame (a task that ends
+  normally never interrupts a partly read frame), and teardown no longer
+  mistakes a panic for a quiet cancellation (#2667).
+- `AVG(field)` no longer loses a representable answer before dividing.
+  Previously two integers whose exact sum is 1 averaged to `0.0` instead of
+  `0.5` (each value was rounded while accumulating), and two equal finite
+  `1e308` values averaged to `Null` instead of `1e308` (the intermediate sum
+  overflowed, looking the same as no rows at all). Integers are now summed
+  exactly, the way `SUM` already does, and the float total is scaled by a
+  power of two when an addition would overflow, so the average of finite
+  inputs stays finite whenever the quotient is representable. Mixed integer
+  and float inputs and grouped averages behave the same; `AVG` over no rows
+  is still `Null` (#2667).
+- Full-text search now finds words written with a titlecase letter. A letter
+  such as `ǅ` (U+01C5) is not an uppercase letter, so the tokenizer's fast
+  path left a word containing only such letters unfolded: a document written
+  `ǅungla` was not found by the query `ǆungla`, although `ǄUNGLA` was. Every
+  word tokenizer (`whitespace`, `unicode`, `stemmed_*`) now folds titlecase
+  letters like any other letter. **Indexes filled by an earlier build can
+  still hold the old titlecase tokens and must be dropped and created again**
+  to become consistent; nothing marks such an index
+  as old. N-gram indexes were unaffected (#2667).
+- A removed repository's subscription caches are no longer kept for the life
+  of the server process. The static decode and deliver caches held the last
+  entries, dictionary views and serialised payloads of a repository whose
+  instance was gone, because only per-event eviction ever reached them; and
+  a subscription resuming from an older version could put already evicted
+  history back, where it stayed. The shared cache state is now released when
+  the repository's last subscription ends, and an insert at or below a
+  version already evicted is refused instead of stored (#2667).
 - `DROP USER` no longer deletes from the directory when the target's
   ownership cannot be resolved. Previously, with a user-administration port
   installed but no principal resolver (or a resolver that did not know the

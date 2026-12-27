@@ -418,6 +418,20 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
             // The shared caches are keyed by the repository instance.
             let repo_instances: Vec<Option<u64>> =
                 repos.iter().map(|repo| watch.repo_instance(repo)).collect();
+            // B10-1: tie the process-global decode/deliver caches to the
+            // bridge's lifetime. Each active bridge holds one guard per
+            // repository instance it reads; when the LAST guard of an
+            // instance drops (its last subscription ended), the instance's
+            // entries and eviction mark are purged from both caches, so a
+            // removed repository no longer parks record bytes, interner
+            // views and payloads for the rest of the process.
+            let _instance_guards: Vec<crate::subscriptions::instance_guard::InstanceGuard> =
+                repo_instances
+                    .iter()
+                    .filter_map(|instance| {
+                        instance.map(crate::subscriptions::instance_guard::acquire_instance_guard)
+                    })
+                    .collect();
             let deliver_event = |ri: usize, event: shamir_tx::ChangelogEvent| {
                 let liveness = liveness.clone();
                 let repo = &repos[ri];
