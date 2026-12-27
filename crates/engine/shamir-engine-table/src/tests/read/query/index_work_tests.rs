@@ -403,6 +403,64 @@ async fn a_later_snapshot_page_starts_after_the_previous_one() {
     }
 }
 
+// #2725: repeated IN keys re-search the index and re-walk the same id list;
+// the plan must keep one lookup per distinct physical key, in first-seen
+// order, with every distinct numeric representation kept.
+#[tokio::test]
+async fn a_duplicate_in_list_plans_one_lookup_per_distinct_key() {
+    let tbl = table(100, Index::Hash).await;
+    let interner = tbl.interner().get().await.unwrap();
+    let duplicated = vec![
+        FilterValue::Int(7),
+        FilterValue::Float(7.0), // distinct physical key: kept
+        FilterValue::Int(7),
+        FilterValue::Int(9),
+        FilterValue::Int(7),
+    ];
+
+    // Standalone In.
+    let standalone = Filter::In {
+        field: field_target(interner, "k"),
+        values: duplicated.clone(),
+    };
+    let (_, sets, residual) = tbl.try_plan_index_scan(&standalone, interner).unwrap();
+    assert_eq!(
+        sets,
+        vec![
+            vec![InnerValue::Int(7)],
+            vec![InnerValue::F64(7.0)],
+            vec![InnerValue::Int(9)]
+        ]
+    );
+    assert!(residual.is_none());
+
+    // In inside an And (the other condition has no index, so the In drives
+    // the scan).
+    let and = Filter::And {
+        filters: vec![
+            Filter::In {
+                field: field_target(interner, "k"),
+                values: duplicated,
+            },
+            Filter::Like {
+                field: field_target(interner, "group"),
+                pattern: "0007%".into(),
+            },
+        ],
+    };
+    let (_, sets, residual) = tbl.try_plan_index_scan(&and, interner).unwrap();
+    assert_eq!(
+        sets,
+        vec![
+            vec![InnerValue::Int(7)],
+            vec![InnerValue::F64(7.0)],
+            vec![InnerValue::Int(9)]
+        ]
+    );
+    // The non-indexed And child stays in the residual filter.
+    assert!(matches!(residual, Some(Filter::Like { .. })));
+}
+
 fn row_id(record: &QueryRecord) -> Option<RecordId> {
     match record {
         QueryRecord::Full(_, id) => *id,
