@@ -34,6 +34,8 @@ interface SnapshotVariant {
   readonly name: string;
   readonly wire: string;
   readonly shape: string;
+  // Optional: only the sparse family carries per-variant explicit ids.
+  readonly id?: number;
   readonly fields?: readonly {
     readonly wire: string;
     readonly type: string;
@@ -696,7 +698,7 @@ describe('nested slice tables drift', () => {
       if (!SLICE.has(name) || entry.kind !== 'enum') continue;
       const variants = entry.variants ?? [];
       if (!(variants.length > 0 && variants.every((variant) => variant.shape === 'unit'))) continue;
-      if (variants.length > 0 && variants.every((variant) => typeof (variant as { readonly id?: unknown }).id === 'number')) {
+      if (variants.length > 0 && variants.every((variant) => typeof variant.id === 'number')) {
         sparse.add(name);
       }
     }
@@ -724,10 +726,13 @@ describe('nested slice tables drift', () => {
     const expected: Record<string, readonly (readonly [string, number])[]> = {};
     for (const name of sparseEnumNames()) {
       const variants = snapshot.types[name]!.variants ?? [];
-      const pairs = variants.map((variant) => [variant.wire, (variant as { readonly id: number }).id] as readonly [string, number]);
-      // Independently pinned: unique ids, strictly increasing, and exactly the Rust discriminants (holes 22/51-53, the fixed 113).
-      pairs.forEach(([wire, id], index) => {
-        expect(Number.isSafeInteger(id) && id >= 0, `${name}.${wire} id`).toBe(true);
+      const pairs = variants.map((variant) => {
+        const id = variant.id;
+        if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0) throw new Error(`${name}.${variant.wire} id`);
+        return [variant.wire, id] as const;
+      });
+      // Independently pinned: strictly increasing (hence unique), and exactly the Rust discriminants (holes 22/51-53, the fixed 113).
+      pairs.forEach(([, id], index) => {
         if (index > 0) expect(id, `${name} id order at ${id}`).toBeGreaterThan(pairs[index - 1]![1]);
       });
       expected[name] = pairs;
@@ -736,16 +741,26 @@ describe('nested slice tables drift', () => {
     expect({ ...SLICE_SPARSE_ENUMS }).toEqual(expected);
   });
 
-  it('the sparse family pins the WireFaultCode holes and the renamed tail id', () => {
+  it('the sparse family excludes the retired ids and pins their boundary pairs plus the renamed tail id', () => {
     const pairs = (SLICE_SPARSE_ENUMS['WireFaultCode'] ?? []) as unknown as readonly (readonly [string, number])[];
     expect(pairs.length).toBeGreaterThan(0);
-    expect(pairs.map(([wire, id]) => [id, wire])).toEqual([
+    // Round fk-fault: the retired ids (22 and 51-53) are EXCLUDED from the
+    // pair table; pin the five boundary pairs around those holes plus the
+    // renamed tail (fixed id 113), not the full 110-pair list.
+    expect(
+      pairs
+        .filter(([wire]) => ['Cancelled', 'CallInTxNotSupported', 'BackupUnavailable', 'ReplicationDestinationBound', 'TableRenameInProgress'].includes(wire))
+        .map(([wire, id]) => [id, wire]),
+    ).toEqual([
       [21, 'Cancelled'],
       [23, 'CallInTxNotSupported'],
       [50, 'BackupUnavailable'],
       [54, 'ReplicationDestinationBound'],
       [113, 'TableRenameInProgress'],
     ]);
+    for (const retired of [22, 51, 52, 53]) {
+      expect(pairs.some(([, id]) => id === retired), `retired ${retired} excluded`).toBe(false);
+    }
   });
 
   it('SLICE_NEWTYPES holds exactly the transparent newtypes of the slice, over their inner terminal tag', () => {
@@ -854,7 +869,8 @@ describe('nested slice tables drift', () => {
       if (entry.kind === 'enum' && (entry.variants ?? []).length > 0 && (entry.variants ?? []).every((variant) => variant.shape === 'unit')) {
         // Round SW6a: PushKind/SubscriptionDataOp have no standalone serde impl (the hand-written subscription adapters project their ids).
         const impl = ['PushKind', 'SubscriptionDataOp', 'OrderDirection', 'NullsOrder', 'WireFaultCode', 'ReactiveEventField', 'TransactionStatus', 'UpdateReturnMode', 'AggFunc'].includes(name) ? 'hand_written' : 'derived';
-        expect(entry.verdict, name).toBe('indexed'); expect(entry.impl, name).toBe(impl); expect(Object.hasOwn(SLICE_ENUMS, name), name).toBe(true);
+        expect(entry.verdict, name).toBe('indexed'); expect(entry.impl, name).toBe(impl); // Round fk-fault: the seeded sparse family rides the SPARSE pair table, not the dense SLICE_ENUMS grid.
+        expect(Object.hasOwn(name === 'WireFaultCode' ? SLICE_SPARSE_ENUMS : SLICE_ENUMS, name), name).toBe(true);
         enums += 1; continue;
       }
       if (

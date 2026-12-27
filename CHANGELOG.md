@@ -57,6 +57,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   5-byte worst case) (#2625), so a single journal event that fits its real
   header is no longer refused as an empty page, and a full page that fits
   the budget is still returned as one whole encoding.
+- The TypeScript replication codec now rejects an unregistered fault id in a
+  `ReplResponse::error` frame on both the read and the write side, matching
+  the Rust and Node codecs, which already refuse unregistered numbers.
 - `shamir-server service install` on Windows now refuses to install, with a
   clear error and no change to the system, when the log file would be named
   like the server program or the configuration file, including the default

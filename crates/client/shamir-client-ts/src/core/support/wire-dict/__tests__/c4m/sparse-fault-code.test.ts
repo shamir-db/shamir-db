@@ -11,27 +11,27 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { sliceCodec } from '../adapters/slice-codec.js';
-import { WireStrictError } from '../primitives/errors.js';
-import { StrictReader } from '../primitives/reader.js';
-import { WireWriter } from '../primitives/writer.js';
+import { SLICE_CODEC } from '../../root/nested.js';
+import { WireStrictError } from '../../primitives/errors.js';
+import { StrictReader } from '../../primitives/reader.js';
+import { WireWriter } from '../../primitives/writer.js';
 
 function writeFault(value: unknown): Uint8Array {
   const writer = new WireWriter();
-  sliceCodec().write(writer, 'WireFaultCode', value, 8);
+  SLICE_CODEC.write(writer, 'WireFaultCode', value, 8);
   return writer.finish();
 }
 
 function readFault(bytes: Uint8Array): unknown {
   const reader = new StrictReader(bytes);
-  const value = sliceCodec().read(reader, 'WireFaultCode', 8);
+  const value = SLICE_CODEC.read(reader, 'WireFaultCode', 8);
   reader.finish();
   return value;
 }
 
 describe('the sparse WireFaultCode id table', () => {
   it('is owned by the slice codec', () => {
-    expect(sliceCodec().owns('WireFaultCode')).toBe(true);
+    expect(SLICE_CODEC.owns('WireFaultCode')).toBe(true);
   });
 
   it('writes the explicit ids, not declaration indices', () => {

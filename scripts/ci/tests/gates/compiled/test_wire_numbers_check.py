@@ -113,7 +113,10 @@ class WireNumbers(unittest.TestCase):
     def test_dropped_empty_register_row_fails(self):
         head = removed_dictionary({"Op": []})
         head["types"] = {}
-        self.assertEqual(check.compare(BASE, head), ["Op: number 0 (A) was removed"])
+        self.assertEqual(
+            check.compare(BASE, head),
+            ["Op: number 0 (A) was removed", "Op: number 1 (B) was removed"],
+        )
         gone = removed_dictionary({})
         self.assertEqual(
             check.compare(head, gone), ["Op: removed register row was dropped"]
@@ -124,7 +127,11 @@ class WireNumbers(unittest.TestCase):
         self.assertEqual(check.compare(BASE, head), [])
         broken = removed_dictionary({"Op": 5})
         self.assertEqual(
-            check.compare(head, broken), ["Op: removed register row was dropped"]
+            check.compare(head, broken),
+            [
+                "Op: removed register row must list numbers",
+                "Op: removed register row was dropped",
+            ],
         )
 
     def test_malformed_register_row_is_named(self):
