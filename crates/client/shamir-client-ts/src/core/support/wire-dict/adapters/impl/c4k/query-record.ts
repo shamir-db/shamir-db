@@ -127,10 +127,26 @@ function readDictionaryReceipt(reader: StrictReader, depth: number): DictionaryR
   let incSeen = false;
   let cursorSeen = false;
   let payloadSeen = false;
+  // Lane #2618(b): a success reply may gain optional members within one
+  // query-version major — an unknown member id is SKIPPED (every value
+  // nested inside it with it); a duplicated id, known or unknown, stays
+  // the `decode` refusal (readFieldMap semantics).
+  const unknownSeen = new Set<number>();
   for (let i = 0; i < count; i += 1) {
     const id = reader.readIdentifier('dictionary receipt member id');
-    if (typeof id !== 'number' || id < 0 || id > 3) {
+    if (typeof id !== 'number' || id < 0) {
       throw decodeError(`dictionary receipt has no member id ${id}`);
+    }
+    if (id > 3) {
+      if (id > 0xff) {
+        // The Rust visitor keys are `UnsignedU8`: an out-of-u8 member id is
+        // the `decode` refusal, never a skippable unknown member.
+        throw decodeError(`dictionary receipt member id ${id} is out of u8 range`);
+      }
+      if (unknownSeen.has(id)) throw decodeError(`duplicate dictionary receipt member id ${id}`);
+      unknownSeen.add(id);
+      reader.skipValue(depth - 1, 'dictionary receipt');
+      continue;
     }
     const key = String(id);
     if (key in members) throw decodeError(`duplicate dictionary receipt member id ${id}`);

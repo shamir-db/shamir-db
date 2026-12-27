@@ -14159,11 +14159,7 @@
    "impl": "derived",
    "verdict": "indexed",
    "reason": "typed export-start reply record DTO (reply id 0); named mode retains its existing DTO projection",
-   "serde": [
-    {
-     "name": "deny_unknown_fields"
-    }
-   ],
+   "serde": [],
    "fields": [
     {
      "name": "export_id",
@@ -14180,11 +14176,7 @@
    "impl": "derived",
    "verdict": "indexed",
    "reason": "typed export-status reply record DTO (reply id 1); named mode retains its existing DTO projection",
-   "serde": [
-    {
-     "name": "deny_unknown_fields"
-    }
-   ],
+   "serde": [],
    "fields": [
     {
      "name": "export_id",
@@ -14253,11 +14245,7 @@
    "impl": "derived",
    "verdict": "indexed",
    "reason": "typed export-cancel reply record DTO (reply id 2); named mode retains its existing DTO projection",
-   "serde": [
-    {
-     "name": "deny_unknown_fields"
-    }
-   ],
+   "serde": [],
    "fields": [
     {
      "name": "cancelled",

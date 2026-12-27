@@ -98,3 +98,188 @@ fn dependency_failure_has_stable_code_and_lossless_positions() {
     .unwrap();
     assert!(wire_decode::<QueryResult>(&malformed).is_err());
 }
+// #2618 compatibility-contract tests (moved here to keep
+// service_receipt_tests.rs within the 1000-line layout bound).
+
+use crate::read::receipts::{
+    AccessTreeReceipt, BackupReceiptDto, CancelBackupReceipt, TypedReplyDto,
+};
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("test hex literal"))
+        .collect::<Vec<u8>>()
+}
+
+fn repo_receipt() -> crate::read::receipts::RepoReceiptDto {
+    crate::read::receipts::RepoReceiptDto::DescribeRepo(
+        crate::read::receipts::DescribeRepoReceipt {
+            describe_repo: "r".into(),
+            repo: "d".into(),
+            engine: "engine".into(),
+            path: None,
+            durability: crate::read::receipts::RepoDurability {
+                wal_commit: Some(Some(crate::read::receipts::RepoWalCommit::Buffered)),
+                wal_retention_max_bytes: Some(Some(4096)),
+                on_wal_retention_exceeded: Some(Some(
+                    crate::read::receipts::RepoRetentionOverflow::RefuseWrites,
+                )),
+                replication_serve: Some(Some(crate::read::receipts::RepoReplicationServe::Durable)),
+                changelog_retention_max_age_secs: None,
+                changelog_retention_max_bytes: None,
+            },
+            durability_override: Some(None),
+            lineage_id: None,
+            history_epoch: None,
+        },
+    )
+}
+
+fn access_tree() -> crate::read::receipts::AccessTreeReceipt {
+    crate::read::receipts::AccessTreeReceipt {
+        resources: crate::read::receipts::AccessTreeNode {
+            name: "root".into(),
+            kind: "root".into(),
+            owner: 0,
+            owner_name: None,
+            group: None,
+            group_name: None,
+            mode: 511,
+            setuid: true,
+            children: Some(Some(vec![])),
+            builtin: None,
+        },
+        functions: vec![crate::read::receipts::AccessTreeNode {
+            name: "f".into(),
+            kind: "function".into(),
+            owner: 0,
+            owner_name: None,
+            group: None,
+            group_name: None,
+            mode: 511,
+            setuid: false,
+            children: None,
+            builtin: Some(Some(true)),
+        }],
+        principals: crate::read::receipts::AccessPrincipals {
+            users: vec![crate::read::receipts::AccessPrincipal {
+                id: 1,
+                name: "alice".into(),
+            }],
+            groups: vec![],
+        },
+    }
+}
+
+// #2618 tests: inside one query-version major a success reply only gains
+// OPTIONAL members, so every client SKIPS an unknown member (including the
+// whole value nested inside it) and refuses a duplicated member id, known
+// or unknown. Each test below is RED on the old code: the hand visitors
+// refused every id outside the known set, and the mirror structs refused
+// unknown ids via `deny_unknown_fields` (with last-won duplicates).
+
+#[test]
+fn repo_receipt_hand_visitor_skips_unknown_member_with_nested_value() {
+    // Golden repo receipt + unknown member id 9 whose value is a nested map
+    // {1: "z", 2: [4096]}: the old hand visitor refused id 9 outright.
+    let frame = hex("810f830000018500a17201a16402a6656e67696e650484000001cd10000200030005c0")
+        .into_iter()
+        .chain(hex("098201a17a0291cd1000"))
+        .collect::<Vec<u8>>();
+    assert_eq!(
+        wire_decode::<TypedReplyDto>(&frame).unwrap(),
+        TypedReplyDto::RepoReceipt(repo_receipt())
+    );
+}
+
+#[test]
+fn repo_receipt_hand_visitor_refuses_duplicate_unknown_and_known_members() {
+    let mut base = hex("810f830000018500a17201a16402a6656e67696e650484000001cd10000200030005c0");
+    // Repeated UNKNOWN id 9 — the seen-set must refuse it even though a
+    // single id 9 is now skippable (old code refused only via the catch-all
+    // `_` arm, i.e. also red, but for the wrong reason: the contract now
+    // requires the duplicate refusal specifically).
+    base[2] = 0x85; // receipt map grows 3 -> 5 entries
+    let dup_unknown = base.into_iter().chain(hex("09c009c2")).collect::<Vec<u8>>();
+    assert!(wire_decode::<TypedReplyDto>(&dup_unknown).is_err());
+    // Repeated KNOWN id 0 — must stay refused (old-code behaviour kept).
+    let mut base = hex("810f830000018500a17201a16402a6656e67696e650484000001cd10000200030005c0");
+    base[2] = 0x84; // receipt map grows 3 -> 4 entries
+    let dup_known = base.into_iter().chain(hex("0000")).collect::<Vec<u8>>();
+    assert!(wire_decode::<TypedReplyDto>(&dup_known).is_err());
+}
+
+#[test]
+fn backup_receipt_visitor_skips_unknown_member_with_nested_value() {
+    // Cancel receipt + unknown member id 9 whose value is a nested array
+    // [1, 2]: the old hand visitor refused id 9 outright.
+    let frame = hex("811b830002018100c3")
+        .into_iter()
+        .chain(hex("09920102"))
+        .collect::<Vec<u8>>();
+    assert_eq!(
+        wire_decode::<TypedReplyDto>(&frame).unwrap(),
+        TypedReplyDto::BackupReceipt(BackupReceiptDto::Cancel(CancelBackupReceipt {
+            cancelled: true
+        }))
+    );
+    // Repeated UNKNOWN id 9 must be refused by the seen-set.
+    let dup_unknown = hex("811b840002018100c309c309c2");
+    assert!(wire_decode::<TypedReplyDto>(&dup_unknown).is_err());
+    // Repeated KNOWN id 1 must stay refused (old-code behaviour kept).
+    let dup_known = hex("811b840002018100c301018100c3");
+    assert!(wire_decode::<TypedReplyDto>(&dup_known).is_err());
+}
+
+#[test]
+fn access_tree_mirror_skips_unknown_member_with_nested_value() {
+    // Direct mirror decode (wire_decode::<AccessTreeReceipt>): the golden
+    // tree map with an extra unknown member id 12 whose value is a nested
+    // map — the old `deny_unknown_fields` mirror refused it.
+    let golden = hex("83008600a4726f6f7401a4726f6f74020006cd01ff07c3089001918600a16601a866756e6374696f6e020006cd01ff07c209c30282009182000101a5616c6963650190");
+    let mut frame = vec![0x84];
+    frame.extend_from_slice(&golden);
+    frame.extend_from_slice(&hex("0c8105a17a"));
+    assert_eq!(
+        wire_decode::<AccessTreeReceipt>(&frame).unwrap(),
+        access_tree()
+    );
+    // Repeated UNKNOWN id 12 is refused by the unconditional seen-set —
+    // red on the old code, which refused all unknown ids wholesale.
+    let mut dup_unknown = vec![0x85];
+    dup_unknown.extend_from_slice(&golden);
+    dup_unknown.extend_from_slice(&hex("0cc20cc3"));
+    assert!(wire_decode::<AccessTreeReceipt>(&dup_unknown).is_err());
+    // Repeated KNOWN id 0 (resources) must stay refused.
+    let mut dup_known = vec![0x84];
+    dup_known.extend_from_slice(&golden);
+    dup_known.extend_from_slice(&hex("008600a4726f6f7401a4726f6f74020006cd01ff07c20890"));
+    assert!(wire_decode::<AccessTreeReceipt>(&dup_known).is_err());
+}
+
+#[test]
+fn changes_since_response_named_form_skips_unknown_member_with_nested_value() {
+    // Named (string-keyed) form of a no-deny reply type: an unknown member
+    // "extra" carrying a nested map is skipped; known members still decode.
+    // Under the old contract discussion this named encoding was already
+    // open, so this test pins the SKIP behaviour the numeric forms now
+    // share (red only while a deny attr existed on numeric DTOs).
+    let mut named = rmp_serde::to_vec_named(&crate::admin::ChangesSinceResponse {
+        changes_since: 7,
+        events: vec![],
+        gap_at: None,
+        visible_through: Some(9),
+    })
+    .expect("named encode");
+    named.extend_from_slice(&[
+        0xa5, b'e', b'x', b't', b'r', b'a', // unknown key "extra"
+        0x81, 0xa1, b'z', 0x01, // nested map {"z": 1}
+    ]);
+    let decoded: crate::admin::ChangesSinceResponse =
+        rmp_serde::from_slice(&named).expect("unknown member must be skipped");
+    assert_eq!(decoded.changes_since, 7);
+    assert!(decoded.events.is_empty());
+    assert_eq!(decoded.gap_at, None);
+    assert_eq!(decoded.visible_through, Some(9));
+}

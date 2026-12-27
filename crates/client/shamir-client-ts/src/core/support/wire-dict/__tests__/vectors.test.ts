@@ -212,11 +212,11 @@ describe('shared numeric vectors: fixture integrity', () => {
       'queryrecord-reject-typed-plan-empty-map',
       'queryrecord-reject-unknown-id-8',
     ]);
-    // The shared Rust JSON now carries 434 rejects (11 token accepts
-    // reclassified, two key-choice refusals added, the eight
-    // `*-network-refused` artifact rows are accept rows again, two REST
-    // session rows).
-    expect(rejects.length).toBe(434);
+    // The shared Rust JSON now carries 422 rejects (the lane #2618(b)
+    // reclassification flipped the 13 `typed-reply-*-unknown-member` rows
+    // to `accept` with the unknown member dropped — canonical re-encode —
+    // alongside the earlier reclassifications).
+    expect(rejects.length).toBe(422);
   });
 
   it('every vector name is unique', () => {
@@ -632,16 +632,13 @@ describe('shared numeric vectors: reject vectors throw the typed error', () => {
     }
   }
 
-  it('every reject vector throws WireStrictError with the JSON error kind, except legacy extensible payloads', () => {
-    // These shared rows still say reject; map-service-replies.test.ts checks
-    // their TypeScript decode and canonical re-encode as accept cases.
-    const legacyExtensiblePayloads = new Set([
-      'typed-reply-list-subscriptions-unknown-member',
-      'typed-reply-list-publications-unknown-member',
-    ]);
-    const currentRejects = rejects.filter((vector) => !legacyExtensiblePayloads.has(vector.name));
+  it('every reject vector throws WireStrictError with the JSON error kind', () => {
+    // No exclusions since lane #2618(b): the Rust JSON pins EVERY current
+    // reject row (the formerly legacy extensible payload rows are accept
+    // rows now, exercised by the accept tests above and by
+    // typed-reply-families.test.ts).
     const failures: string[] = [];
-    for (const vector of currentRejects) {
+    for (const vector of rejects) {
       const observed = observeReject(vector);
       if (observed.message !== undefined) {
         failures.push(`${vector.name}: ${observed.message}`);
@@ -651,7 +648,7 @@ describe('shared numeric vectors: reject vectors throw the typed error', () => {
         failures.push(`${vector.name}: expected kind ${String(vector.error)}, got ${observed.kind}`);
       }
     }
-    expect(failures, `${currentRejects.length} reject vectors`).toEqual([]);
+    expect(failures, `${rejects.length} reject vectors`).toEqual([]);
   });
 
   it('the thrown errors really are WireStrictError instances (spot check)', () => {

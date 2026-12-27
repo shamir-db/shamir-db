@@ -62,10 +62,60 @@ def self_findings(dictionary):
     return findings
 
 
+def reply_payload_types(dictionary):
+    """Types sitting at a TypedReplyDto variant site (reply-scoped DTOs)."""
+    entry = dictionary.get("types", {}).get("TypedReplyDto", {})
+    out = set()
+    for variant in entry.get("variants", []):
+        for field in variant.get("fields", []):
+            name = field.get("type")
+            if name:
+                out.add(name)
+    return out
+
+
+def reply_optionality_findings(base, head):
+    """#2618: inside one query-version major a SUCCESS reply only gains
+    OPTIONAL members. The dictionary marks optionality with `default` in the
+    field's serde array; a reply-scoped type that existed at the base revision
+    may not gain a required numbered field while the major is unchanged. A
+    brand-new reply type is a new variant and stays allowed."""
+    findings = []
+    if base.get("numbering") != head.get("numbering"):
+        return findings
+    replies = reply_payload_types(head)
+    head_types = head.get("types", {})
+    base_types = base.get("types", {})
+    for scope in sorted(replies):
+        entry = head_types.get(scope)
+        old = base_types.get(scope)
+        if entry is None or old is None or "fields" not in entry:
+            continue
+        base_numbers = numbers(old.get("fields", []))
+        by_number = {}
+        for position, field in enumerate(entry["fields"]):
+            number = field.get("id", field.get("numeric_id", position))
+            by_number.setdefault(number, []).append(field)
+        for number, fields in sorted(by_number.items()):
+            if number in base_numbers:
+                continue
+            for field in fields:
+                serde = field.get("serde") or []
+                if not any(attr.get("name") == "default" for attr in serde):
+                    findings.append(
+                        "%s: new reply member %d (%s) is required — a success "
+                        "reply inside one query-version major only gains "
+                        "optional members; give it a default or take a new "
+                        "query_version" % (scope, number, field.get("name"))
+                    )
+    return findings
+
+
 def compare(base, head):
     findings = self_findings(head)
     if "numbering" not in base:
         return findings
+    findings.extend(reply_optionality_findings(base, head))
     now = {scope: (numbers(e), set(r)) for scope, e, r in scopes(head)}
     for scope, entries, reserved in scopes(base):
         live, retired = now.get(scope, ({}, set()))

@@ -98,7 +98,6 @@ mod numeric {
     use super::{RepoDurability, RepoReplicationServe, RepoRetentionOverflow, RepoWalCommit};
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorDescribeRepo {
         pub describe_repo: String,
         pub repo: String,
@@ -131,7 +130,6 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorAlterRepoDurability {
         pub altered_repo: String,
         pub altered: bool,
@@ -139,7 +137,6 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorRepoDurability {
         #[serde(
             default,
@@ -250,6 +247,10 @@ impl<'de> Visitor<'de> for RepoReceiptVisitor {
     fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut op_kind: Option<u8> = None;
         let mut payload: Option<RepoReceiptPayload> = None;
+        // Unconditional seen-set (#2618): a repeated member id is refused,
+        // known or unknown; an UNKNOWN id's whole value is drained with
+        // IgnoredAny and skipped (success replies only gain optional members).
+        let mut seen: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
         while let Some(key) = map.next_key::<StrictU8>()? {
             match key.0 {
                 0 if op_kind.is_none() => op_kind = Some(map.next_value::<StrictU8>()?.0),
@@ -262,6 +263,13 @@ impl<'de> Visitor<'de> for RepoReceiptVisitor {
                         1 => RepoReceiptPayload::AlterRepoDurability(map.next_value()?),
                         _ => return Err(de::Error::custom("unknown repo receipt op-kind")),
                     });
+                }
+                other if other != 0 && other != 1 && seen.insert(other) => {
+                    // Old code refused any id outside {0, 1} (and let the
+                    // `_` arm swallow duplicates by last-won silence); the
+                    // compatibility contract now skips an unknown member's
+                    // value while still refusing a repeated id.
+                    let _: serde::de::IgnoredAny = map.next_value()?;
                 }
                 _ => {
                     return Err(de::Error::custom(

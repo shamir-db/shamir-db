@@ -215,6 +215,73 @@ fn newer_buffer_receipt_survives_native_reply_encoding() {
     );
 }
 
+/// A newer server buffer may also add members to the list-directory receipt
+/// (reply id 26); the shared reader must skip the unknown member's nested
+/// value, keep the known members, and refuse a repeated member id.
+#[test]
+fn newer_list_directory_receipt_skips_unknown_and_refuses_duplicates() {
+    // Typed reply id 26 (`ListDirectory`): `{0: 4 (Users), 1: [entry]}` with
+    // one `{0: name, 1: principal64, 2: superuser}` entry (member 3 omitted
+    // when the database is `None`).
+    let canonical: [u8; 17] = [
+        0x81, 0x1a, 0x82, 0x00, 0x04, 0x01, 0x91, 0x83, 0x00, 0xa1, 0x75, 0x01, 0xcd, 0x04, 0x00,
+        0x02, 0xc3,
+    ];
+    let QueryRecord::TypedReply(reply) = wire_decode::<QueryRecord>(&canonical)
+        .unwrap_or_else(|error| panic!("fixture record must decode: {error}"))
+    else {
+        panic!("fixture must be a typed reply record")
+    };
+    assert!(
+        matches!(&*reply, TypedReplyDto::ListDirectory(_)),
+        "{reply:?}"
+    );
+    let record = QueryRecord::TypedReply(reply);
+
+    let baseline = wire_encode(&DbResponse::Batch {
+        response: response(vec![rows(vec![record])]),
+    })
+    .expect("encode the baseline frame");
+    let at = baseline
+        .windows(canonical.len())
+        .position(|window| window == canonical)
+        .expect("canonical record embedded in the baseline frame");
+
+    // Same record plus a newer member `{9: {"x": [null]}}` before the known
+    // members (payload header 82 -> 83): the unknown member's nested map and
+    // array must be drained, the known members decoded, and the re-encoded
+    // reply byte-identical to the baseline.
+    let mut newer = canonical.to_vec();
+    newer[2] = 0x83;
+    newer.splice(3..3, [0x09, 0x81, 0xa1, 0x78, 0x91, 0xc0]);
+    let mut frame = baseline.clone();
+    frame.splice(at..at + canonical.len(), newer);
+
+    let DbResponse::Batch { response } =
+        wire_decode::<DbResponse>(&frame).expect("the newer frame must decode")
+    else {
+        panic!("expected a batch reply")
+    };
+    let encoded = encode_batch_reply(response, &[]).expect("re-encode the decoded reply");
+    assert_eq!(
+        encoded, baseline,
+        "the unknown newer member is dropped and the known record survives"
+    );
+
+    // The same record with the unknown id 9 repeated (`{9: {"x": [null]},
+    // 9: 1}`, payload header 82 -> 84): the duplicate member id is refused
+    // even though neither occurrence is a known id.
+    let mut duplicated = canonical.to_vec();
+    duplicated[2] = 0x84;
+    duplicated.splice(3..3, [0x09, 0x81, 0xa1, 0x78, 0x91, 0xc0, 0x09, 0x01]);
+    let mut frame = baseline;
+    frame.splice(at..at + canonical.len(), duplicated);
+    assert!(
+        wire_decode::<DbResponse>(&frame).is_err(),
+        "a duplicated unknown member id must be refused"
+    );
+}
+
 #[test]
 fn replayed_replies_are_what_this_side_encodes() {
     assert_golden("ack", response(Vec::new()));

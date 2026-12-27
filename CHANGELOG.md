@@ -83,13 +83,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   hook between the two catalogue writes), verify fail-closed reads in the
   window plus catalogue/registry names, artifact identity and invocation
   before and after a real restart.
-- Numeric outer buffer-configuration receipt (reply id 20): first-party clients
-  now skip members of the id-20 reply record they do not know — including
-  values nested inside a skipped member — do not return them to the caller and
-  do not write them back in any later request. Requests remain strict (an
-  unknown request member is refused) and a duplicate receipt id remains
-  invalid. This documents only the implemented id-20 behavior; it does not
-  imply that the remaining receipts or the named encodings are fixed.
+- Success replies within one query-version major (#2618): every first-party
+  client (Rust, TypeScript, Node) now skips members of any success reply it
+  does not know — including values nested inside a skipped member — does not
+  return them to the caller and does not write them back in any later
+  request. Requests remain strict (an unknown request member is refused) and
+  a duplicate member id — known or unknown — remains invalid, as do a wrong
+  member type, a missing required member, an unknown variant and trailing
+  bytes. A schema change an older peer cannot name still takes a new
+  `query_version`.
 
 ### Vector search during a quantization transition no longer stalls the runtime
 - Fixed: while an SQ8 quantization fit was settling, filtered and unfiltered

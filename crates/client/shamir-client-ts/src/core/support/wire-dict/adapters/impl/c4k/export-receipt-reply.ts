@@ -197,6 +197,11 @@ function readOpKindRecord(
   const count = readRecordHeader(reader, what);
   let opKind: number | undefined;
   let payload: Record<string, unknown> | undefined;
+  // Lane #2618(b): a success reply may gain optional members within one
+  // query-version major — an unknown member id is SKIPPED (every value
+  // nested inside it with it); a duplicated id, known or unknown, stays the
+  // `decode` refusal (readFieldMap semantics).
+  const unknownSeen = new Set<number>();
   for (let i = 0; i < count; i += 1) {
     const member = readStrictU8(reader, `${what} member id`);
     if (member === 0) {
@@ -209,7 +214,9 @@ function readOpKindRecord(
       if (opKind === undefined) throw decodeError(`${what} op-kind must precede payload`);
       payload = (opKinds[opKind] as OpKindPayload).read(reader, depth);
     } else {
-      throw decodeError(`${what} invalid or duplicate member ${member}`);
+      if (unknownSeen.has(member)) throw decodeError(`${what} duplicate member ${member}`);
+      unknownSeen.add(member);
+      reader.skipValue(depth - 1, what);
     }
   }
   if (opKind === undefined || payload === undefined) throw decodeError(`${what} incomplete`);
@@ -299,8 +306,9 @@ export function writeRepoReceiptReply(writer: WireWriter, value: Record<string, 
 //
 // Rust `read/receipts/service/access_tree.rs` (task #2377): the payload is
 // the keyed op-kind envelope `{0: op_kind, 1: payload}` — op-kind 0 the
-// access tree, 1 chmod ack, 2 chown ack, 3 chgrp ack. Every mirror struct
-// is `deny_unknown_fields`; `ResourceRef` rides the published slice codec;
+// access tree, 1 chmod ack, 2 chown ack, 3 chgrp ack. Unknown envelope
+// member ids are skipped within the depth budget (lane #2618b);
+// `ResourceRef` rides the published slice codec;
 // the chgrp group member is a present-nil `Option<u64>`.
 
 const ACCESS_PRINCIPAL_FIELDS: readonly ReplyField[] = [
@@ -401,11 +409,14 @@ const DESCRIBE_FUNCTION_TIER_FIELDS: readonly ReplyField[] = [
   { index: 3, wire: 'upgrade_state', kind: { bareNames: FUNCTION_UPGRADE_STATE_NAMES }, req: true },
 ];
 
-function readDescribeFunctionState(reader: StrictReader, what: string, _depth: number): Record<string, unknown> {
+function readDescribeFunctionState(reader: StrictReader, what: string, depth: number): Record<string, unknown> {
   const count = readRecordHeader(reader, what);
   let kind: number | undefined;
   let first: string | undefined;
   let second: string | undefined;
+  // Lane #2618(b): unknown member ids are skipped (duplicate ids refused);
+  // the loaded/unloadable/corrupt shape checks below stay strict.
+  const unknownSeen = new Set<number>();
   for (let i = 0; i < count; i += 1) {
     const member = readStrictU8(reader, `${what} member id`);
     if (member === 0) {
@@ -418,7 +429,9 @@ function readDescribeFunctionState(reader: StrictReader, what: string, _depth: n
       if (second !== undefined) throw decodeError(`${what} duplicate member 2`);
       second = reader.readStr();
     } else {
-      throw decodeError(`${what} invalid or duplicate member ${member}`);
+      if (unknownSeen.has(member)) throw decodeError(`${what} duplicate member ${member}`);
+      unknownSeen.add(member);
+      reader.skipValue(depth - 1, what);
     }
   }
   if (kind === 0 && first === undefined && second === undefined) return { kind: 'loaded' };
@@ -582,6 +595,9 @@ export function readListDirectoryReply(reader: StrictReader, depth: number): Rec
   const count = readRecordHeader(reader, 'list directory receipt');
   let tag: number | undefined;
   let entries: unknown[] | undefined;
+  // Lane #2618(b): unknown member ids are skipped (duplicate ids refused);
+  // the target/entries shape checks stay strict.
+  const unknownSeen = new Set<number>();
   for (let i = 0; i < count; i += 1) {
     const member = readStrictU8(reader, 'list directory receipt member id');
     if (member === 0) {
@@ -603,7 +619,9 @@ export function readListDirectoryReply(reader: StrictReader, depth: number): Rec
       }
       entries = items;
     } else {
-      throw decodeError(`list directory receipt invalid or duplicate member ${member}`);
+      if (unknownSeen.has(member)) throw decodeError(`list directory receipt duplicate member ${member}`);
+      unknownSeen.add(member);
+      reader.skipValue(depth - 1, 'list directory receipt');
     }
   }
   if (tag === undefined || entries === undefined) throw decodeError('incomplete list directory receipt');
