@@ -428,8 +428,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          minimal=$(cargo tree --locked -e normal --format '{p}|{f}' --prefix none -p shamir-query-builder --no-default-features)
-          defaults=$(cargo tree --locked -e normal --format '{p}|{f}' --prefix none -p shamir-query-builder)
+          minimal=$(cargo tree --locked -e normal --format '{p}|{f}' --prefix none --target wasm32-unknown-unknown -p shamir-query-builder --no-default-features)
+          defaults=$(cargo tree --locked -e normal --format '{p}|{f}' --prefix none --target wasm32-unknown-unknown -p shamir-query-builder)
           if ! grep -q '^shamir-types ' <<< "$minimal" || ! grep -q '^shamir-types ' <<< "$defaults"; then
             echo "shamir-types missing from builder graph" >&2
             exit 1
