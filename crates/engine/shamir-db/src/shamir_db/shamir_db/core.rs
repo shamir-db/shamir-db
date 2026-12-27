@@ -388,6 +388,7 @@ impl ShamirDb {
             group_id_lock: Arc::new(Mutex::new(())),
             db_create_lock: Arc::new(Mutex::new(())),
             ownership_gate: Arc::new(tokio::sync::RwLock::new(())),
+            #[cfg(test)]
             ownership_gate_probe: Arc::new(std::sync::OnceLock::new()),
             repo_create_locks: Arc::new(DashMap::with_hasher(THasher::default())),
             validators,

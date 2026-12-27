@@ -10,6 +10,7 @@
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::sync::{Arc, RwLock};
 
 use crate::engine::repo::repo_types::BoxRepoFactory;
@@ -150,10 +151,12 @@ impl UserAdminPort for GatedDropPort {
 ///     create was blocked at the gate while the drop was parked (and fail
 ///     loudly if the create completes inside that window instead). After
 ///     `notify_one()` the drop commits, alice stops resolving, so the
-///     create's `ensure_owner_alive` refuses with the typed `validation`
-///     refusal BEFORE its `save_table` — no row, no orphan. The test then
+///     create's `ensure_owner_alive` refuses BEFORE its `save_table` — no
+///     row, no orphan. The refusal is an UNTYPED `QueryError` (`code: None`):
+///     the admin create-table handler strips the inner `DbError` code
+///     (`admin_ddl/admin_table_index.rs`'s `err` closure). The test then
 ///     requires ALL FOUR outcomes: the gate-blocked proof, DROP success,
-///     the typed create refusal, and NO catalogue row for the table.
+///     the create refusal, and NO catalogue row for the table.
 #[tokio::test]
 async fn drop_user_racing_concurrent_object_creation_must_not_leave_an_orphaned_owner() {
     let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -253,7 +256,7 @@ async fn drop_user_racing_concurrent_object_creation_must_not_leave_an_orphaned_
                      at the exclusive gate — expected outcome: {res:?}"
             );
         }
-        std::task::Poll::Pending
+        std::task::Poll::<()>::Pending
     });
     tokio::select! {
         _ = gate_blocked.notified() => {
@@ -271,8 +274,10 @@ async fn drop_user_racing_concurrent_object_creation_must_not_leave_an_orphaned_
                  exclusive across the whole owned-objects check and port drop",
     );
 
-    // Required outcome 2: the create must be REFUSED, TYPED as the owner-
-    // liveness `validation` refusal, not any other error.
+    // Required outcome 2: the create must be REFUSED with the owner-liveness
+    // message. The admin create-table handler maps the inner `DbError` to an
+    // UNTYPED `QueryError` (`code: None` — `admin_table_index.rs`'s `err`
+    // closure), so the code must be `None`, not `Some("validation")`.
     let refusal = creator_fut.await.expect_err(
         "defect: the drop committed but the concurrent CREATE TABLE as the \
                      dropped principal still succeeded — the owner-stamping create is \
@@ -280,9 +285,9 @@ async fn drop_user_racing_concurrent_object_creation_must_not_leave_an_orphaned_
     );
     assert_eq!(
         refusal.code(),
-        Some("validation"),
-        "the create must be refused with the typed owner-liveness `validation` code, \
-         got: {refusal}"
+        None,
+        "the admin create-table handler strips the error code; the refusal \
+         must be an untyped QueryError, got: {refusal}"
     );
     assert!(
         refusal.to_string().contains("no longer exists"),
@@ -418,5 +423,207 @@ async fn admin_recovery_chown_reassigns_a_stale_table_owner_to_a_live_principal(
         Actor::User(bob),
         "the chown must be PERSISTED: the system-store catalogue record's \
          owner field must decode to bob, not the stale alice owner"
+    );
+}
+
+// ============================================================================
+// Internal invariants (task #2630 round-4): Admin principals and group
+// creation are covered by the same owner-liveness re-validation. Admin is
+// persisted identically to User (`Actor::to_owner_id`), and groups appear
+// in `drop user`'s ownership scan — both must be refused instead of
+// stamping a dead owner.
+// ============================================================================
+
+/// `Actor::Admin(p64)` is owner-liveness-checked exactly like `Actor::User`:
+/// a LIVE admin id may create a database under its own id, and an admin id
+/// the directory no longer resolves is REFUSED instead of stamping an
+/// orphaned owner. RED on the pre-fix code: `ensure_owner_alive` matched
+/// only `Actor::User`, so an already-authorized admin creation queued
+/// behind a drop stamped a removed principal.
+#[tokio::test]
+async fn owner_liveness_covers_admin_principals_like_user_principals() {
+    let dropped = DroppedDirectory::default();
+    let alice = principal64_from_username("alice");
+    let shamir = ShamirDb::init_memory()
+        .await
+        .unwrap()
+        .with_principal_resolver(Arc::new(RaceResolver {
+            dropped: dropped.clone(),
+        }));
+
+    // Positive control: a live admin id stamps its own ownership.
+    shamir
+        .create_db_as_checked("admin-live", Actor::Admin(alice))
+        .await
+        .expect("a live admin principal may create a database under its id");
+    assert!(
+        shamir.get_db("admin-live").is_some(),
+        "the positive-control database must exist"
+    );
+
+    // The directory entry disappears (a concurrent or prior drop committed);
+    // the admin id must now be refused.
+    dropped.drop_principal(alice);
+    let err = shamir
+        .create_db_as_checked("admin-orphan", Actor::Admin(alice))
+        .await
+        .expect_err(
+            "defect: an admin principal the directory no longer resolves \
+                     stamped its ownership — Admin is not owner-liveness-checked",
+        );
+    assert!(
+        matches!(err, crate::DbError::Validation(_)),
+        "the admin-owner refusal must be the typed liveness validation, got: {err}"
+    );
+    assert!(
+        err.to_string().contains("no longer exists"),
+        "the admin-owner refusal must name the dropped owner, got: {err}"
+    );
+    assert!(
+        shamir.get_db("admin-orphan").is_none(),
+        "no database row may exist for the refused admin owner"
+    );
+}
+
+/// Group creation is covered by the same owner-liveness gate: groups are
+/// stamped with `actor.to_owner_id()` and counted by `drop user`'s
+/// ownership scan (`admin_users_roles.rs::owned_objects`). A live admin id
+/// may create a group; a dead one is REFUSED and leaves NO group row.
+/// RED on the pre-fix code: `create_group_as` stamped the owner under the
+/// `group_id_lock` alone, without the ownership gate or any liveness
+/// re-validation.
+#[tokio::test]
+async fn group_creation_revalidates_owner_liveness_under_the_ownership_gate() {
+    let dropped = DroppedDirectory::default();
+    let alice = principal64_from_username("alice");
+    let shamir = ShamirDb::init_memory()
+        .await
+        .unwrap()
+        .with_principal_resolver(Arc::new(RaceResolver {
+            dropped: dropped.clone(),
+        }));
+
+    // Positive control: a live admin id creates a group it owns.
+    shamir
+        .create_group_as("live", &Actor::Admin(alice))
+        .await
+        .expect("a live admin principal may create a group under its id");
+
+    // The directory entry disappears; group creation must refuse.
+    dropped.drop_principal(alice);
+    let err = shamir
+        .create_group_as("orphan", &Actor::Admin(alice))
+        .await
+        .expect_err(
+            "defect: group creation stamped a principal the directory no \
+                     longer resolves — groups are not owner-liveness-checked",
+        );
+    assert!(
+        matches!(err, crate::DbError::Validation(_)),
+        "the group-creation refusal must be the typed liveness validation, got: {err}"
+    );
+    assert!(
+        err.to_string().contains("no longer exists"),
+        "the group-creation refusal must name the dropped owner, got: {err}"
+    );
+
+    // No group row may exist for the refused creation (checked directly in
+    // the system store, not inferred from a meta read-back default).
+    let groups = shamir
+        .system_store()
+        .load_groups()
+        .await
+        .expect("reading groups must not error");
+    assert!(
+        groups
+            .iter()
+            .all(|g| g.get("name").and_then(|v| v.as_str()) != Some("orphan")),
+        "no group row may exist for the refused owner-stamping creation"
+    );
+}
+
+/// Group creation queues at the ownership gate exactly like every other
+/// owner-stamping create: with an EXCLUSIVE holder parked on the gate, the
+/// create's SHARED acquisition suspends (the per-instance probe fires) and
+/// the create makes NO progress until the holder releases. A mutation that
+/// removes the group create's gate acquisition while keeping the liveness
+/// check completes inside the parked window and fails the poll-guard panic.
+#[tokio::test]
+async fn group_creation_shares_the_ownership_gate_behind_an_exclusive_holder() {
+    let dropped = DroppedDirectory::default();
+    let alice = principal64_from_username("alice");
+    let shamir = ShamirDb::init_memory()
+        .await
+        .unwrap()
+        .with_principal_resolver(Arc::new(RaceResolver {
+            dropped: dropped.clone(),
+        }));
+
+    // Arm the per-instance gate probe (cfg(test) seam, task #2630).
+    let gate_blocked = Arc::new(tokio::sync::Notify::new());
+    shamir
+        .ownership_gate_probe()
+        .set(gate_blocked.clone())
+        .expect("arming the per-instance gate probe must succeed exactly once");
+
+    // Park an EXCLUSIVE holder on the gate: signals when held, waits for the
+    // test's release, then drops the guard.
+    let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let holder = tokio::spawn({
+        let shamir = shamir.clone();
+        let release = release.clone();
+        async move {
+            let guard = shamir.ownership_gate().write().await;
+            let _ = held_tx.send(());
+            release.notified().await;
+            drop(guard);
+        }
+    });
+    held_rx
+        .recv()
+        .await
+        .expect("the exclusive holder must acquire the gate");
+
+    // Group creation as a LIVE admin principal: only the gate can stop it.
+    let mut create_fut = {
+        let shamir = shamir.clone();
+        async move { shamir.create_group_as("gated", &Actor::Admin(alice)).await }
+    };
+    tokio::pin!(create_fut);
+    let create_blocked_at_gate = std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(res) = create_fut.as_mut().poll(cx) {
+            panic!(
+                "defect: group creation completed while the ownership gate was \
+                     held EXCLUSIVE — expected outcome: {res:?}"
+            );
+        }
+        std::task::Poll::<()>::Pending
+    });
+    tokio::select! {
+        _ = gate_blocked.notified() => {
+            // The create is deterministically parked at the ownership gate.
+        }
+        _ = create_blocked_at_gate => unreachable!("early completion panics above"),
+    }
+
+    release.notify_one();
+    holder
+        .await
+        .expect("the exclusive-holder task must not panic");
+    let gid = create_fut
+        .await
+        .expect("group creation must succeed once the gate frees");
+    let groups = shamir
+        .system_store()
+        .load_groups()
+        .await
+        .expect("reading groups must not error");
+    assert!(
+        groups.iter().any(|g| {
+            g.get("name").and_then(|v| v.as_str()) == Some("gated")
+                && g.get("group_id").and_then(|v| v.as_u64()) == Some(gid)
+        }),
+        "the group created after the gate freed must be persisted with its id"
     );
 }

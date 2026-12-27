@@ -737,11 +737,21 @@ async fn a_schema_refusal_stops_the_whole_subscription_until_repaired() {
         message.contains("table 'items'") && message.contains("index 'by_id'"),
         "{message}"
     );
-    // Nothing is applied in either repository, but reads are still served.
+    // Nothing is applied in the refused repository, but reads are still
+    // served there. The healthy repository may already have progressed: the
+    // supervisor spawns independent target tasks (`supervisor/start.rs`), so
+    // `other` can deliver its pre-stop event before the sibling refusal
+    // stops the subscription. Assert a consistent PREFIX of the leader's
+    // rows, not emptiness — the healthy repository must hold only rows the
+    // leader published, never more.
     assert!(repo_ids(&follower, "main").await.is_empty(), "m-1 refused");
     assert_eq!(repo_bookmark(&follower, "main").await, 0);
-    assert!(repo_ids(&follower, "other").await.is_empty());
-    assert_eq!(repo_bookmark(&follower, "other").await, 0);
+    let other_applied = repo_ids(&follower, "other").await;
+    let leader_other = repo_ids(&leader, "other").await;
+    assert!(
+        other_applied.iter().all(|id| leader_other.contains(id)),
+        "the healthy repository applied rows the leader never published: {other_applied:?}"
+    );
 
     // New leader writes while stopped stay undelivered.
     put_repo(&leader, "main", "m-2").await;

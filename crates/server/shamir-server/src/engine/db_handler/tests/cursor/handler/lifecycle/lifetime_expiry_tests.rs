@@ -107,7 +107,10 @@ async fn control_unlimited_lifetime_cursor_survives_same_clock_advance() {
     );
 }
 
-const EXAMPLE: &str = include_str!("../../../../../../../../../deploy/server.example.ktav");
+const EXAMPLE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../deploy/server.example.ktav"
+));
 
 /// End-to-end through the REAL config surface: parse a ktav document that
 /// sets `security.cursors.max_lifetime_secs` to the config floor (1), pin

@@ -7,10 +7,11 @@
 //! valid stages all N vectors (they are what commit promotes).
 //!
 //! Staging/rollback mechanism (read before writing these):
-//!  * `insert_tx_many` loops rows and calls `tx.stage_vector` per row
-//!    (`shamir-engine-table/src/table_manager/transactions/tx_insert.rs`,
-//!    the `for (rid, v) in ids.iter().zip(values.iter())` loop) — an error
-//!    on a later row returns via `?` WITHOUT un-staging the earlier rows.
+//!  * `insert_tx_many` COLLECTS the vectors during its fallible per-row
+//!    planning loop (`shamir-engine-table/src/table_manager/transactions/
+//!    tx_insert.rs`) and stages them — with the rows — only AFTER the last
+//!    fallible step of the statement, so a mid-statement refusal via `?`
+//!    leaves neither the rows nor their vectors (#2601).
 //!  * The only refusal coverage elsewhere is the engine batch runner's
 //!    `finish_batch(false)` → `rollback_only` flag
 //!    (`shamir-tx/src/tx/tx_context.rs::finish_batch` /
@@ -129,7 +130,8 @@ async fn tx_batch_insert_refused_midway_rolls_back_staged_vectors() {
         result.map(|ids| ids.len())
     );
 
-    // …and NO staged vectors from rows 1..k-1 may survive it.
+    // …and NEITHER half of the statement may survive it: no staged vectors
+    // from rows 1..k-1 (#2601) and no staged rows either.
     let staged = tx.staged_vectors_for(token).unwrap_or(&[]);
     assert!(
         staged.is_empty(),
@@ -145,6 +147,69 @@ async fn tx_batch_insert_refused_midway_rolls_back_staged_vectors() {
             .unwrap_or(true),
         "no staged vector deletes may survive the refused statement either"
     );
+    assert!(
+        tx.write_set
+            .get(&token)
+            .is_none_or(shamir_tx::StagingStore::is_empty),
+        "#2601: the refused statement must leave neither its rows nor its \
+         vectors — no row staging may survive it"
+    );
+    drop(tx);
+    drop(guard);
+}
+
+/// #2601 (statement scoping): an EARLIER, fully-valid statement of the SAME
+/// transaction keeps its staging when a LATER statement is refused half way.
+/// Statement 1 stages 3 rows + 3 vectors; statement 2 (rows 4-6, row 6
+/// wrong-dim) refuses; statement 1's 3 rows and 3 vectors must still be
+/// present — the repair scopes the vector staging to the statement, not to
+/// the transaction.
+#[tokio::test]
+async fn tx_earlier_statement_keeps_staging_when_later_statement_refused() {
+    let (repo, tbl) = vecs_table().await;
+    let emb_id = field_id(&tbl, "embedding").await;
+    let token = tbl.table_token();
+
+    let ok_rows = vec![
+        vec_record(emb_id, &[1.0, 0.0, 0.0]),
+        vec_record(emb_id, &[0.0, 1.0, 0.0]),
+        vec_record(emb_id, &[0.0, 0.0, 1.0]),
+    ];
+    let bad_rows = vec![
+        vec_record(emb_id, &[0.5, 0.5, 0.5]),
+        vec_record(emb_id, &[0.9, 0.1]), // wrong dim — refused mid-statement
+    ];
+
+    let (mut tx, guard) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    let ids1 = tbl.insert_tx_many(&ok_rows, &mut tx).await.unwrap();
+    assert_eq!(ids1.len(), 3);
+
+    assert!(
+        tbl.insert_tx_many(&bad_rows, &mut tx).await.is_err(),
+        "the wrong-dim row of statement 2 must refuse it"
+    );
+
+    // Statement 1 keeps its rows AND its vectors.
+    let staged = tx.staged_vectors_for(token).unwrap_or(&[]);
+    assert_eq!(
+        staged.len(),
+        3,
+        "#2601: an earlier statement's staged vectors survive a later \
+         statement's refusal"
+    );
+    for rid in &ids1 {
+        assert!(
+            staged.iter().any(|(srid, _)| srid == rid),
+            "earlier statement's rid {rid:?} must keep its staged vector"
+        );
+    }
+    let staging = tx.write_set.get(&token).expect("statement 1 staged rows");
+    for rid in &ids1 {
+        assert!(
+            staging.staged_op(rid.as_bytes()).is_some(),
+            "earlier statement's row {rid:?} must remain staged"
+        );
+    }
     drop(tx);
     drop(guard);
 }

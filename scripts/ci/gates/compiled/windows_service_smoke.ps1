@@ -143,9 +143,52 @@ observability: { addr: 127.0.0.1:$healthPort }
     }
 
     # The openssl key existed before the install, so the recursive /T walk
-    # must have reached it.
-    $dump = icacls.exe $key | Out-String
-    Assert-True ($dump.Contains('NT SERVICE\shamir-server')) "recursive grant did not reach the TLS key: $dump"
+    # must have reached it. The key is a SECRET: mere presence of the account
+    # on the ACL is not enough — every Allow entry for the service account
+    # must hold READ rights only. Any right beyond read (the installer's
+    # `Modify` at `service/mod.rs:150` would be one) fails the gate with the
+    # EXACT rights granted, so an installer defect is reported, not accepted.
+    # The account is matched by its actual virtual-account SID, translated
+    # from `NT SERVICE\shamir-server`, not by name or by any service SID.
+    $account = [System.Security.Principal.NTAccount]'NT SERVICE\shamir-server'
+    $accountSid = $account.Translate(
+        [System.Security.Principal.SecurityIdentifier]).Value
+    $keyAcl = Get-Acl -LiteralPath $key
+    $keyAces = @($keyAcl.Access | Where-Object {
+        $_.IdentityReference -is [System.Security.Principal.SecurityIdentifier] -and
+        $_.IdentityReference.Value -eq $accountSid
+    })
+    # Some renders give the translated name; translate back and compare.
+    if ($keyAces.Count -eq 0) {
+        $keyAces = @($keyAcl.Access | Where-Object {
+            try {
+                $_.IdentityReference.Translate(
+                    [System.Security.Principal.SecurityIdentifier]).Value -eq $accountSid
+            } catch { $false }
+        })
+    }
+    Assert-True ($keyAces.Count -gt 0) "no ACL entry for the service account ($accountSid) on the TLS key: $($keyAcl.AccessToString)"
+    $fr = [System.Security.AccessControl.FileSystemRights]
+    $granted = 0
+    foreach ($ace in ($keyAces | Where-Object {
+            $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow
+        })) {
+        $granted = $granted -bor [int]$ace.FileSystemRights
+    }
+    # Whitelist, not a blacklist of composites: only the atomic read rights
+    # (plus Synchronize and GenericRead) are allowed. Composite enums such as
+    # Modify or FullControl contain read bits and would wrongly flag a plain
+    # read grant if ORed into a forbidden mask.
+    $readOnly = [int]$fr::ReadData -bor [int]$fr::ListDirectory -bor
+        [int]$fr::ReadExtendedAttributes -bor [int]$fr::ReadAttributes -bor
+        [int]$fr::ReadPermissions -bor [int]$fr::ReadAndExecute -bor
+        [int]$fr::Synchronize -bor 0x80000000
+    $extra = $granted -band (-bnot $readOnly)
+    Assert-True (($extra -eq 0) -and (($granted -band [int]$fr::ReadData) -ne 0)) (
+        "TLS key is not read-only for the service account ($accountSid); " +
+        "exact rights granted: $([System.Security.AccessControl.FileSystemRights]$granted); " +
+        "rights beyond read: $([System.Security.AccessControl.FileSystemRights]$extra); " +
+        "raw ACL: $($keyAcl.AccessToString)")
 
     # The installer must never grant on the program or config folders.
     foreach ($d in @($prog, $conf)) {

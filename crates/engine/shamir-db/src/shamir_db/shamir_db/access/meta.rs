@@ -1,6 +1,13 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+#[cfg(test)]
+use std::future::poll_fn;
+#[cfg(test)]
+use std::future::Future;
+#[cfg(test)]
+use std::task::Poll;
+
 use shamir_engine::function::Security;
 use shamir_types::types::value::QueryValue;
 
@@ -51,16 +58,45 @@ impl ShamirDb {
         &self.ownership_gate_probe
     }
 
+    /// Acquire the ownership gate SHARED via the real acquisition future, and
+    /// when the per-instance test probe is armed, notify it the FIRST time
+    /// the acquisition suspends (`Poll::Pending` — i.e. the create is
+    /// genuinely queued behind the gate's EXCLUSIVE holder). Deterministic
+    /// test seam for task #2630: cfg(test) only, per-instance probe,
+    /// identical poll result.
+    #[cfg(test)]
+    pub(in crate::shamir_db) async fn read_ownership_gate_notifying(
+        &self,
+    ) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        let read_fut = self.ownership_gate.read();
+        tokio::pin!(read_fut);
+        poll_fn(|cx| match read_fut.as_mut().poll(cx) {
+            Poll::Pending => {
+                if let Some(probe) = self.ownership_gate_probe.get() {
+                    probe.notify_one();
+                }
+                Poll::Pending
+            }
+            ready @ Poll::Ready(_) => ready,
+        })
+        .await
+    }
+
     /// Task #2630 — owner-liveness re-validation performed under the SHARED
     /// ownership gate just before an owner-stamping catalogue save: with a
-    /// resolver installed, an `Actor::User` owner must still resolve, or the
-    /// create is refused instead of committing a row owned by a principal a
-    /// concurrent `drop user` is removing. `Actor::System` / `Admin` bypass;
-    /// with NO resolver installed the check is a no-op — the documented
-    /// permissive fallback for embedded/no-directory deployments (§1),
+    /// resolver installed, an `Actor::User` or `Actor::Admin` owner must
+    /// still resolve, or the create is refused instead of committing a row
+    /// owned by a principal a concurrent `drop user` is removing. Admin
+    /// owners are validated like User owners because `Actor::to_owner_id`
+    /// persists `Admin(id)` and `User(id)` identically
+    /// (`shamir-types/src/entries/access/identity.rs`) — the drop's owner
+    /// scan cannot tell them apart, so a stale Admin id would orphan exactly
+    /// like a stale User id. `Actor::System` bypass; with NO resolver
+    /// installed the check is a no-op — the documented permissive fallback
+    /// for embedded/no-directory deployments (§1),
     /// where `drop user` itself is `not_supported`.
     pub(in crate::shamir_db) async fn ensure_owner_alive(&self, actor: &Actor) -> DbResult<()> {
-        let Actor::User(p64) = actor else {
+        let (Actor::Admin(p64) | Actor::User(p64)) = actor else {
             return Ok(());
         };
         let Some(resolver) = self.principal_resolver() else {

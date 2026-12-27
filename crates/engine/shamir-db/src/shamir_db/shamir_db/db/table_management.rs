@@ -9,36 +9,7 @@ use shamir_types::types::record_id::RecordId;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-#[cfg(test)]
-use std::future::poll_fn;
-#[cfg(test)]
-use std::task::Poll;
-
 use super::super::ShamirDb;
-
-/// Acquire the ownership gate SHARED via the real acquisition future, and
-/// when a per-instance test probe is armed, notify it the FIRST time the
-/// acquisition suspends (`Poll::Pending` — i.e. the create is genuinely
-/// queued behind the gate's EXCLUSIVE holder). Deterministic test seam for
-/// task #2630: cfg(test) only, per-instance probe, identical poll result.
-#[cfg(test)]
-async fn read_ownership_gate_notifying<'a>(
-    gate: &'a std::sync::Arc<tokio::sync::RwLock<()>>,
-    probe: Option<&std::sync::Arc<tokio::sync::Notify>>,
-) -> tokio::sync::RwLockReadGuard<'a, ()> {
-    let read_fut = gate.read();
-    tokio::pin!(read_fut);
-    poll_fn(|cx| match read_fut.as_mut().poll(cx) {
-        Poll::Pending => {
-            if let Some(probe) = probe {
-                probe.notify_one();
-            }
-            Poll::Pending
-        }
-        ready @ Poll::Ready(_) => ready,
-    })
-    .await
-}
 
 impl ShamirDb {
     /// Create a table in a repo and persist it to the table catalogue so it
@@ -127,10 +98,7 @@ impl ShamirDb {
         // below) BEFORE `repo.add_table_admitted` so the admission tail never
         // runs under the gate.
         #[cfg(test)]
-        let _ownership_gate = {
-            let probe = self.ownership_gate_probe.get().cloned();
-            read_ownership_gate_notifying(&self.ownership_gate, probe.as_ref()).await
-        };
+        let _ownership_gate = self.read_ownership_gate_notifying().await;
         #[cfg(not(test))]
         let _ownership_gate = self.ownership_gate().read().await;
         self.ensure_owner_alive(&actor).await?;
