@@ -313,6 +313,7 @@ async fn function_receipts_project_reply_17() {
     let described = DescribeFunctionReceipt {
         name: "f".into(),
         lang: "wasm".into(),
+        lang_version: Some(Some(1)),
         origin: Some(None),
         abi: None,
         hash: None,

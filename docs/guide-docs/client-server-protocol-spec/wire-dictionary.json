@@ -19975,7 +19975,7 @@
    "kind": "struct",
    "impl": "hand_written",
    "verdict": "indexed",
-   "reason": "reply id 17 op-kind 0: members 0-8 name, lang, origin, abi, hash, size, optimize, tier, state",
+   "reason": "reply id 17 op-kind 0: members 0-9 name, lang, origin, abi, hash, size, optimize, tier, state, lang_version (optional member 9, absent for rows compiled before the language version was recorded)",
    "serde": []
   },
   "DescribeFunctionState": {

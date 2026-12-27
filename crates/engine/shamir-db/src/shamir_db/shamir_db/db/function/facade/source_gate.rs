@@ -4,6 +4,7 @@ use crate::shamir_db::shamir_db::{ArtifactKind, FunctionSource, ShamirDb};
 use crate::{DbError, DbResult};
 use shamir_engine::function::{
     CompileOptions, ModuleHash, ModuleReport, ShamirStage, TierMode, WasmFunction, WasmLimits,
+    LANGUAGE_VERSION,
 };
 use shamir_types::core::own_frame::on_heap;
 use shamir_types::types::value::QueryValue;
@@ -94,14 +95,16 @@ impl ShamirDb {
         Ok(catalog)
     }
 
-    /// Turn a [`FunctionSource`] into `(wasm bytes, lang tag, source text,
-    /// ready-built function, callable signature)`.
+    /// Turn a [`FunctionSource`] into `(wasm bytes, lang tag, language
+    /// version, source text, ready-built function, callable signature)`.
     ///
     /// For `Shamir`, the host source service compiles AND gate-admits in one
-    /// step, so the fourth element carries the ready-built
+    /// step, so the fifth element carries the ready-built
     /// `(WasmFunction, ModuleReport)` — callers skip
     /// `from_binary_admitted_blocking` to avoid compiling twice under two
     /// separate gate acquisitions. The `Wasm` arm returns `None`.
+    /// The language version is `Some` for `shamir` rows only, stamped into
+    /// the catalogue row so stored sources record what compiled them.
     pub(in crate::shamir_db::shamir_db) async fn materialize_function_source(
         &self,
         source: FunctionSource<'_>,
@@ -110,12 +113,13 @@ impl ShamirDb {
     ) -> DbResult<(
         Vec<u8>,
         &'static str,
+        Option<u32>,
         Option<String>,
         Option<(WasmFunction, ModuleReport)>,
         Option<Vec<u8>>,
     )> {
         match source {
-            FunctionSource::Wasm(bytes) => Ok((bytes.to_vec(), "wasm", None, None, None)),
+            FunctionSource::Wasm(bytes) => Ok((bytes.to_vec(), "wasm", None, None, None, None)),
             FunctionSource::Source(_) => Err(DbError::Function(
                 "Rust source is not supported; build the module and upload wasm".into(),
             )),
@@ -147,6 +151,7 @@ impl ShamirDb {
                 Ok((
                     wasm,
                     "shamir",
+                    Some(LANGUAGE_VERSION),
                     Some(src.to_string()),
                     Some((wf, report)),
                     signature,

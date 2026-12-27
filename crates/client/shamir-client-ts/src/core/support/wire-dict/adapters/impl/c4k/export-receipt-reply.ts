@@ -508,6 +508,9 @@ const DESCRIBE_FUNCTION_FIELDS: readonly ReplyField[] = [
     kind: { custom: { read: readDescribeFunctionState, write: writeDescribeFunctionState } },
     req: true,
   },
+  // Member 9 is optional: absent for rows compiled before the language
+  // version was recorded and for non-shamir artifacts.
+  { index: 9, wire: 'lang_version', kind: 'doubleU32', req: false },
 ];
 
 const VALIDATOR_BINDING_ROW_FIELDS: readonly ReplyField[] = [

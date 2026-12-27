@@ -163,6 +163,7 @@ impl ShamirAdminExecutor {
             FunctionValidatorReceiptDto::DescribeFunction(DescribeFunctionReceipt {
                 name: d.name.clone(),
                 lang: d.lang.clone(),
+                lang_version: d.lang_version.map(Some),
                 origin: d.origin_claim.clone().map(Some),
                 abi: d.abi_version.map(Some),
                 hash: d.hash.clone().map(Some),

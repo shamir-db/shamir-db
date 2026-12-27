@@ -244,6 +244,7 @@ Cranelift, компиляция дольше, код быстрее. В режи
 |---|---|
 | `name` | имя функции |
 | `lang` | производный сервером: `wasm` / `shamir` (строки, созданные раньше из Rust-исходника, сохраняют записанный `lang`, например `rust`) |
+| `lang_version` | версия языка `shamir`, которым скомпилирован сохранённый исходник; поле отсутствует (в TS-клиенте `undefined`) для строк, записанных до появления поля, и не-shamir артефактов |
 | `origin` | заявка загрузившего: `rust-cargo`, `shamir-lang` или `external`. Только заявка — на валидацию, лимиты и права не влияет |
 | `abi` | номер ABI или `null` |
 | `hash` | 32 строчных hex-символа или `null` |
@@ -260,7 +261,7 @@ Cranelift, компиляция дольше, код быстрее. В режи
 const resp = await Batch.create('describe-fn')
   .add('d', ddl.describeFunction('my_fn'))
   .execute(client, 'my_app');
-resp.results.d.records[0]; // { name, lang, origin, abi, hash, size, optimize, tier, state }
+resp.results.d.records[0]; // { name, lang, lang_version, origin, abi, hash, size, optimize, tier, state }
 ```
 
 ### Выгрузка: `export_function`
