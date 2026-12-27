@@ -139,7 +139,10 @@ const C4M_ADAPTER_CONTROL_NAMES = new Set(C4M_ADAPTER_CONTROL_ACCEPTS.map((row) 
  * (`readSliceValue` routes the type to `QUERY_RECORD_ADAPTER`), never through
  * this standalone table: the numeric-fk merge added the ten numeric row
  * accepts (tags 22/23/24), the wn8 merge the three typed reply rows (reply
- * ids 5/6/7) and the fkts31 merge the status-error row. Explicit and
+ * ids 5/6/7) and the fkts31 merge the status-error row; lane #2618(b) then
+ * flipped the three `queryrecord-reject-*-unknown-member` rows from reject
+ * to the same adapter control (the canonical re-encode drops the skipped
+ * unknown member). Explicit and
  * count-checked exactly like the C4m inventory above.
  */
 const QUERY_RECORD_ADAPTER_CONTROL_ACCEPTS: ReadonlyArray<{ name: string; type: string }> = [
@@ -158,6 +161,9 @@ const QUERY_RECORD_ADAPTER_CONTROL_ACCEPTS: ReadonlyArray<{ name: string; type: 
   { name: 'queryrecord-typed-plan-result', type: 'QueryRecord' },
   { name: 'queryrecord-typed-status-result', type: 'QueryRecord' },
   { name: 'typed-reply-status-error', type: 'QueryRecord' },
+  { name: 'queryrecord-reject-full-unknown-member', type: 'QueryRecord' },
+  { name: 'queryrecord-reject-projection-unknown-member', type: 'QueryRecord' },
+  { name: 'queryrecord-reject-result-unknown-member', type: 'QueryRecord' },
 ];
 const QUERY_RECORD_ADAPTER_CONTROL_NAMES = new Set(QUERY_RECORD_ADAPTER_CONTROL_ACCEPTS.map((row) => row.name));
 
@@ -625,9 +631,11 @@ describe('round C3 nested slice: standalone family accept vectors (item-4 gap)',
     // Shared-vector counts (recomputed from the shared Rust JSON): the tree
     // has grown through rounds C4a/C4c/C4d/C4f/C4gh/C4hi/C4j/C4j2/C4k, the
     // wn8/SW6a/replication merges and the round-373 InsertOp closure to the
-    // CURRENT totals asserted below (1063 vectors = 641 accept / 422 reject
-    // after lane #2618(b) flipped the 13 `typed-reply-*-unknown-member` rows
-    // to accept; 73 root accepts / 53 root rejects; the standalone table is
+    // CURRENT totals asserted below (1063 vectors = 644 accept / 419 reject
+    // after lane #2618(b) flipped 16 rows to accept — the 13
+    // `typed-reply-*-unknown-member` rows plus the 3
+    // `queryrecord-reject-{full,projection,result}-unknown-member` rows;
+    // 73 root accepts / 53 root rejects; the standalone table is
     // 326 rows).
     const accepts = vectors.filter((vector) => vector.kind === 'accept');
     const acceptVectorNames = accepts.map((vector) => vector.name);
@@ -652,7 +660,7 @@ describe('round C3 nested slice: standalone family accept vectors (item-4 gap)',
         .map((vector) => vector.name),
     ];
     expect([...new Set(expectedAcceptNames)].sort()).toEqual([...acceptVectorNames].sort());
-    expect(accepts.length).toBe(641); // 1063 vectors = 641 accept / 422 reject, recomputed from the shared Rust JSON (lane #2618b).
+    expect(accepts.length).toBe(644); // 1063 vectors = 644 accept / 419 reject, recomputed from the shared Rust JSON (lane #2618b).
     const rootRejects = vectors.filter((candidate) => candidate.kind === 'reject' && candidate.family === 'root');
     expect(rootRejects.length).toBe(53); // recomputed from the shared Rust JSON
     expect(vectors.length).toBe(1063);

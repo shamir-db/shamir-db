@@ -227,8 +227,10 @@ fn backup_receipt_visitor_skips_unknown_member_with_nested_value() {
     // Repeated UNKNOWN id 9 must be refused by the seen-set.
     let dup_unknown = hex("811b840002018100c309c309c2");
     assert!(wire_decode::<TypedReplyDto>(&dup_unknown).is_err());
-    // Repeated KNOWN id 1 must stay refused (old-code behaviour kept).
-    let dup_known = hex("811b840002018100c301018100c3");
+    // Repeated KNOWN id 1 must stay refused (old-code behaviour kept):
+    // receipt map 0x83 declares 3 entries — (0 -> 2), (1 -> {0: true}),
+    // (1 -> true).
+    let dup_known = hex("811b830002018100c30101");
     assert!(wire_decode::<TypedReplyDto>(&dup_known).is_err());
 }
 
@@ -238,8 +240,12 @@ fn access_tree_mirror_skips_unknown_member_with_nested_value() {
     // tree map with an extra unknown member id 12 whose value is a nested
     // map — the old `deny_unknown_fields` mirror refused it.
     let golden = hex("83008600a4726f6f7401a4726f6f74020006cd01ff07c3089001918600a16601a866756e6374696f6e020006cd01ff07c209c30282009182000101a5616c6963650190");
-    let mut frame = vec![0x84];
-    frame.extend_from_slice(&golden);
+    // The golden bytes open with the tree map's OWN fixmap 0x83 (3 members:
+    // resources, functions, principals); REPLACE it rather than prepending
+    // another map header. Accept: 0x84 = 4 entries — the golden 3 plus
+    // 12 -> {5: "z"} (nested map of 1 entry).
+    let mut frame = golden.clone();
+    frame[0] = 0x84;
     frame.extend_from_slice(&hex("0c8105a17a"));
     assert_eq!(
         wire_decode::<AccessTreeReceipt>(&frame).unwrap(),
@@ -247,13 +253,15 @@ fn access_tree_mirror_skips_unknown_member_with_nested_value() {
     );
     // Repeated UNKNOWN id 12 is refused by the unconditional seen-set —
     // red on the old code, which refused all unknown ids wholesale.
-    let mut dup_unknown = vec![0x85];
-    dup_unknown.extend_from_slice(&golden);
+    // 0x85 = 5 entries: the golden 3 plus 12 -> true and 12 -> false.
+    let mut dup_unknown = golden.clone();
+    dup_unknown[0] = 0x85;
     dup_unknown.extend_from_slice(&hex("0cc20cc3"));
     assert!(wire_decode::<AccessTreeReceipt>(&dup_unknown).is_err());
-    // Repeated KNOWN id 0 (resources) must stay refused.
-    let mut dup_known = vec![0x84];
-    dup_known.extend_from_slice(&golden);
+    // Repeated KNOWN id 0 (resources) must stay refused: 0x84 = 4 entries —
+    // the golden 3 plus the full re-encoding of member 0.
+    let mut dup_known = golden;
+    dup_known[0] = 0x84;
     dup_known.extend_from_slice(&hex("008600a4726f6f7401a4726f6f74020006cd01ff07c20890"));
     assert!(wire_decode::<AccessTreeReceipt>(&dup_known).is_err());
 }
@@ -272,9 +280,13 @@ fn changes_since_response_named_form_skips_unknown_member_with_nested_value() {
         visible_through: Some(9),
     })
     .expect("named encode");
+    // The named form of ChangesSinceResponse has 4 members, so the leading
+    // fixmap 0x84 grows to 0x85 BEFORE the extra entry is appended: the new
+    // entry must land INSIDE the map, not after it.
+    named[0] += 1;
     named.extend_from_slice(&[
         0xa5, b'e', b'x', b't', b'r', b'a', // unknown key "extra"
-        0x81, 0xa1, b'z', 0x01, // nested map {"z": 1}
+        0x81, 0xa1, b'z', 0x01, // nested map {"z": 1} (1 entry)
     ]);
     let decoded: crate::admin::ChangesSinceResponse =
         rmp_serde::from_slice(&named).expect("unknown member must be skipped");
@@ -282,4 +294,22 @@ fn changes_since_response_named_form_skips_unknown_member_with_nested_value() {
     assert!(decoded.events.is_empty());
     assert_eq!(decoded.gap_at, None);
     assert_eq!(decoded.visible_through, Some(9));
+    // A duplicated UNKNOWN key is refused too (symmetry with the numeric
+    // wire): the fixmap 0x84 grows to 0x86 and "extra" appears twice.
+    let mut duplicate = rmp_serde::to_vec_named(&crate::admin::ChangesSinceResponse {
+        changes_since: 7,
+        events: vec![],
+        gap_at: None,
+        visible_through: Some(9),
+    })
+    .expect("named encode");
+    duplicate[0] += 2;
+    duplicate.extend_from_slice(&[
+        0xa5, b'e', b'x', b't', b'r', b'a', 0xc0, // "extra" -> nil
+        0xa5, b'e', b'x', b't', b'r', b'a', 0xc3, // "extra" -> true
+    ]);
+    assert!(
+        rmp_serde::from_slice::<crate::admin::ChangesSinceResponse>(&duplicate).is_err(),
+        "a duplicated unknown key must be refused"
+    );
 }

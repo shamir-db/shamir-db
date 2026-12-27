@@ -64,7 +64,9 @@ export function readExportReply(reader: StrictReader, id: number, depth: number)
   if (fields === undefined) {
     throw invalidIdentifier(`no export reply owns this reply_type_id (${String(id)})`);
   }
-  const payload = readFieldMap(reader, fields, `typed reply ${id}`, depth - 1);
+  // The payload map is the family's own map: it consumes `depth` (the
+  // envelope map was charged by the caller, readFieldMap convention).
+  const payload = readFieldMap(reader, fields, `typed reply ${id}`, depth);
   return { typedReply: id, ...payload };
 }
 
@@ -75,7 +77,7 @@ export function writeExportReply(writer: WireWriter, id: number, payload: Record
   if (fields === undefined) {
     throw new TypeError(`QueryRecord typed reply value carries no export reply id`);
   }
-  writeFieldMap(writer, fields, payload, depth - 1);
+  writeFieldMap(writer, fields, payload, depth);
 }
 
 
@@ -160,27 +162,31 @@ const LIST_PUBLICATIONS_FIELDS: readonly ReplyField[] = [
 
 /** Read reply 11 (`ListSubscriptionsReceipt`) after the envelope id. */
 export function readListSubscriptionsReply(reader: StrictReader, depth: number): Record<string, unknown> {
-  const payload = readFieldMap(reader, LIST_SUBSCRIPTIONS_FIELDS, 'typed reply 11', depth - 1);
+  const payload = readFieldMap(reader, LIST_SUBSCRIPTIONS_FIELDS, 'typed reply 11', depth);
   return { typedReply: 11, ...payload };
 }
 
 /** Write reply 11; the envelope header `{11: ...}` is the caller's. */
 export function writeListSubscriptionsReply(writer: WireWriter, payload: Record<string, unknown>, depth: number): void {
-  writeFieldMap(writer, LIST_SUBSCRIPTIONS_FIELDS, payload, depth - 1);
+  writeFieldMap(writer, LIST_SUBSCRIPTIONS_FIELDS, payload, depth);
 }
 
 /** Read reply 12 (`ListPublicationsReceipt`) after the envelope id. */
 export function readListPublicationsReply(reader: StrictReader, depth: number): Record<string, unknown> {
-  const payload = readFieldMap(reader, LIST_PUBLICATIONS_FIELDS, 'typed reply 12', depth - 1);
+  const payload = readFieldMap(reader, LIST_PUBLICATIONS_FIELDS, 'typed reply 12', depth);
   return { typedReply: 12, ...payload };
 }
 
 /** Write reply 12; the envelope header `{12: ...}` is the caller's. */
 export function writeListPublicationsReply(writer: WireWriter, payload: Record<string, unknown>, depth: number): void {
-  writeFieldMap(writer, LIST_PUBLICATIONS_FIELDS, payload, depth - 1);
+  writeFieldMap(writer, LIST_PUBLICATIONS_FIELDS, payload, depth);
 }
 
-// ── the op-kind envelope of ids 15 and 17 ───────────────────────────────────
+// ── the op-kind envelope of ids 15 and 17 ──────────────────────────────
+//
+// The op-kind receipt map `{0: op_kind, 1: payload}` is a physical
+// container: it consumes `depth`, and the op-kind payload map sits one
+// level under it (`depth - 1`).
 
 interface OpKindPayload {
   readonly tag: string;
@@ -212,7 +218,9 @@ function readOpKindRecord(
     } else if (member === 1) {
       if (payload !== undefined) throw decodeError(`${what} duplicate member 1`);
       if (opKind === undefined) throw decodeError(`${what} op-kind must precede payload`);
-      payload = (opKinds[opKind] as OpKindPayload).read(reader, depth);
+      // The receipt map consumed `depth`; the payload map sits one level
+      // under it (`depth - 1`).
+      payload = (opKinds[opKind] as OpKindPayload).read(reader, depth - 1);
     } else {
       if (unknownSeen.has(member)) throw decodeError(`${what} duplicate member ${member}`);
       unknownSeen.add(member);
@@ -243,7 +251,9 @@ function writeOpKindRecord(
   writer.writeUnsigned(0);
   writer.writeUnsigned(index);
   writer.writeUnsigned(1);
-  (opKinds[index] as OpKindPayload).write(writer, payload as Record<string, unknown>, depth);
+  // Mirror of the read side: the receipt map consumes `depth`, the payload
+  // map `depth - 1`.
+  (opKinds[index] as OpKindPayload).write(writer, payload as Record<string, unknown>, depth - 1);
 }
 
 // ── id 15: DescribeRepo / AlterRepoDurability ───────────────────────────────
@@ -293,13 +303,14 @@ const REPO_RECEIPT_OP_KINDS: readonly OpKindPayload[] = [
 
 /** Read reply 15 (`RepoReceiptDto`) after the envelope id. */
 export function readRepoReceiptReply(reader: StrictReader, depth: number): Record<string, unknown> {
-  const record = readOpKindRecord(reader, 'repo receipt', REPO_RECEIPT_OP_KINDS, depth - 1);
+  // The receipt map itself consumes the level (`depth`).
+  const record = readOpKindRecord(reader, 'repo receipt', REPO_RECEIPT_OP_KINDS, depth);
   return { typedReply: 15, ...record };
 }
 
 /** Write reply 15; the envelope header `{15: ...}` is the caller's. */
 export function writeRepoReceiptReply(writer: WireWriter, value: Record<string, unknown>, depth: number): void {
-  writeOpKindRecord(writer, 'repo receipt', value, REPO_RECEIPT_OP_KINDS, depth - 1);
+  writeOpKindRecord(writer, 'repo receipt', value, REPO_RECEIPT_OP_KINDS, depth);
 }
 
 // ── id 16: AccessReceiptDto (op-kind envelope) ──────────────────────────────
@@ -387,13 +398,14 @@ const ACCESS_RECEIPT_OP_KINDS: readonly OpKindPayload[] = [
 
 /** Read reply 16 (`AccessReceiptDto`) after the envelope id. */
 export function readAccessTreeReply(reader: StrictReader, depth: number): Record<string, unknown> {
-  const record = readOpKindRecord(reader, 'access receipt', ACCESS_RECEIPT_OP_KINDS, depth - 1);
+  // The receipt map itself consumes the level (`depth`).
+  const record = readOpKindRecord(reader, 'access receipt', ACCESS_RECEIPT_OP_KINDS, depth);
   return { typedReply: 16, ...record };
 }
 
 /** Write reply 16; the envelope header `{16: ...}` is the caller's. */
 export function writeAccessTreeReply(writer: WireWriter, value: Record<string, unknown>, depth: number): void {
-  writeOpKindRecord(writer, 'access receipt', value, ACCESS_RECEIPT_OP_KINDS, depth - 1);
+  writeOpKindRecord(writer, 'access receipt', value, ACCESS_RECEIPT_OP_KINDS, depth);
 }
 
 // ── id 17: DescribeFunction / ListValidators ────────────────────────────────
@@ -523,13 +535,14 @@ const FUNCTION_VALIDATOR_OP_KINDS: readonly OpKindPayload[] = [
 
 /** Read reply 17 (`FunctionValidatorReceiptDto`) after the envelope id. */
 export function readFunctionValidatorReply(reader: StrictReader, depth: number): Record<string, unknown> {
-  const record = readOpKindRecord(reader, 'function validator receipt', FUNCTION_VALIDATOR_OP_KINDS, depth - 1);
+  // The receipt map itself consumes the level (`depth`).
+  const record = readOpKindRecord(reader, 'function validator receipt', FUNCTION_VALIDATOR_OP_KINDS, depth);
   return { typedReply: 17, ...record };
 }
 
 /** Write reply 17; the envelope header `{17: ...}` is the caller's. */
 export function writeFunctionValidatorReply(writer: WireWriter, value: Record<string, unknown>, depth: number): void {
-  writeOpKindRecord(writer, 'function validator receipt', value, FUNCTION_VALIDATOR_OP_KINDS, depth - 1);
+  writeOpKindRecord(writer, 'function validator receipt', value, FUNCTION_VALIDATOR_OP_KINDS, depth);
 }
 
 // ── id 20: BufferConfig ─────────────────────────────────────────────────────
@@ -553,13 +566,13 @@ const BUFFER_CONFIG_RECEIPT_FIELDS: readonly ReplyField[] = [
 
 /** Read reply 20 (`BufferConfigReceipt`) after the envelope id. */
 export function readBufferConfigReply(reader: StrictReader, depth: number): Record<string, unknown> {
-  const payload = readFieldMap(reader, BUFFER_CONFIG_RECEIPT_FIELDS, 'typed reply 20', depth - 1);
+  const payload = readFieldMap(reader, BUFFER_CONFIG_RECEIPT_FIELDS, 'typed reply 20', depth);
   return { typedReply: 20, ...payload };
 }
 
 /** Write reply 20; the envelope header `{20: ...}` is the caller's. */
 export function writeBufferConfigReply(writer: WireWriter, payload: Record<string, unknown>, depth: number): void {
-  writeFieldMap(writer, BUFFER_CONFIG_RECEIPT_FIELDS, payload, depth - 1);
+  writeFieldMap(writer, BUFFER_CONFIG_RECEIPT_FIELDS, payload, depth);
 }
 
 // ── id 26: ListDirectory ────────────────────────────────────────────────────
@@ -611,10 +624,12 @@ export function readListDirectoryReply(reader: StrictReader, depth: number): Rec
       if (tag === undefined) throw decodeError('list directory receipt target must precede entries');
       const itemCount = reader.readArrayHeader();
       const items: unknown[] = [];
+      // The entries array consumes `depth - 1`; each entry map sits at
+      // `depth - 2`.
       for (let e = 0; e < itemCount; e += 1) {
-        if (tag === 4) items.push(readFieldMap(reader, USER_DIRECTORY_FIELDS, 'user directory entry', depth - 1));
-        else if (tag === 5) items.push(readFieldMap(reader, FUNCTION_DIRECTORY_FIELDS, 'function directory entry', depth - 1));
-        else if (tag === 6) items.push(readFieldMap(reader, VALIDATOR_DIRECTORY_FIELDS, 'validator directory entry', depth - 1));
+        if (tag === 4) items.push(readFieldMap(reader, USER_DIRECTORY_FIELDS, 'user directory entry', depth - 2));
+        else if (tag === 5) items.push(readFieldMap(reader, FUNCTION_DIRECTORY_FIELDS, 'function directory entry', depth - 2));
+        else if (tag === 6) items.push(readFieldMap(reader, VALIDATOR_DIRECTORY_FIELDS, 'validator directory entry', depth - 2));
         else items.push(reader.readStr());
       }
       entries = items;
@@ -648,10 +663,12 @@ export function writeListDirectoryReply(writer: WireWriter, value: Record<string
   writer.writeUnsigned(target.tag);
   writer.writeUnsigned(1);
   writer.writeArrayHeader(entries.length);
+  // Mirror of the read side: the entries array consumes `depth - 1`, each
+  // entry map sits at `depth - 2`.
   for (const entry of entries) {
-    if (target.tag === 4) writeFieldMap(writer, USER_DIRECTORY_FIELDS, entry, depth - 1);
-    else if (target.tag === 5) writeFieldMap(writer, FUNCTION_DIRECTORY_FIELDS, entry, depth - 1);
-    else if (target.tag === 6) writeFieldMap(writer, VALIDATOR_DIRECTORY_FIELDS, entry, depth - 1);
+    if (target.tag === 4) writeFieldMap(writer, USER_DIRECTORY_FIELDS, entry, depth - 2);
+    else if (target.tag === 5) writeFieldMap(writer, FUNCTION_DIRECTORY_FIELDS, entry, depth - 2);
+    else if (target.tag === 6) writeFieldMap(writer, VALIDATOR_DIRECTORY_FIELDS, entry, depth - 2);
     else {
       if (typeof entry !== 'string') {
         throw new TypeError('QueryRecord function folder directory entry must be a string');
@@ -756,11 +773,12 @@ const BACKUP_RECEIPT_OP_KINDS: readonly OpKindPayload[] = [
 
 /** Read reply 27 (`BackupReceiptDto`) after the envelope id. */
 export function readBackupReceiptReply(reader: StrictReader, depth: number): Record<string, unknown> {
-  const record = readOpKindRecord(reader, 'backup receipt', BACKUP_RECEIPT_OP_KINDS, depth - 1);
+  // The receipt map itself consumes the level (`depth`).
+  const record = readOpKindRecord(reader, 'backup receipt', BACKUP_RECEIPT_OP_KINDS, depth);
   return { typedReply: 27, ...record };
 }
 
 /** Write reply 27; the envelope header `{27: ...}` is the caller's. */
 export function writeBackupReceiptReply(writer: WireWriter, value: Record<string, unknown>, depth: number): void {
-  writeOpKindRecord(writer, 'backup receipt', value, BACKUP_RECEIPT_OP_KINDS, depth - 1);
+  writeOpKindRecord(writer, 'backup receipt', value, BACKUP_RECEIPT_OP_KINDS, depth);
 }

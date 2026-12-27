@@ -352,6 +352,8 @@ function writeStatusRow(writer: WireWriter, value: unknown, depth: number): void
 /** Read the seed-status payload (reply id 8) after the envelope id was
  * consumed; returns the full `{typedReply: 8, subscriptions: [...]}`. */
 export function readSeedStatusReply(reader: StrictReader, depth: number): Record<string, unknown> {
+  // Mirror of readFieldMap: the family's payload map consumes `depth`.
+  if (depth <= 0) throw decodeError('nested slice depth budget exceeded');
   const count = reader.readMapHeader();
   let rows: unknown;
   let seen = false;
@@ -381,7 +383,11 @@ export function readSeedStatusReply(reader: StrictReader, depth: number): Record
     const itemCount = reader.readArrayHeader();
     const items: Record<string, unknown>[] = [];
     for (let i = 0; i < itemCount; i += 1) {
-      items.push(readStatusRow(reader, depth - 1));
+      // Every physical container costs one level: the payload map consumes
+      // `depth`, the subscriptions array `depth - 1`, and each row tag map
+      // sits at `depth - 2` (`readStatusRow`'s parameter is its row-tag-map
+      // level; it already reads the row body at `param - 1`).
+      items.push(readStatusRow(reader, depth - 2));
     }
     rows = items;
   }
@@ -401,5 +407,7 @@ export function writeSeedStatusReply(writer: WireWriter, payload: Record<string,
   writer.writeMapHeader(1);
   writer.writeUnsigned(0);
   writer.writeArrayHeader(rows.length);
-  for (const row of rows) writeStatusRow(writer, row, depth - 1);
+  // Mirror of the read side: the subscriptions array consumes `depth - 1`,
+  // each row tag map sits at `depth - 2`.
+  for (const row of rows) writeStatusRow(writer, row, depth - 2);
 }

@@ -15282,11 +15282,7 @@
    "impl": "derived",
    "verdict": "indexed",
    "reason": "recorded/observed upstream identity: named {lineage_id: [u8;16], history_epoch: u64}, numeric declaration indexes 0/1",
-   "serde": [
-    {
-     "name": "deny_unknown_fields"
-    }
-   ],
+   "serde": [],
    "fields": [
     {
      "name": "lineage_id",
@@ -15309,11 +15305,7 @@
    "impl": "derived",
    "verdict": "indexed",
    "reason": "the enriched 23-field repository row: every named key is always present, absent facts are present nil, declaration order is the lane-C named byte order, positions/epochs are u64-exact",
-   "serde": [
-    {
-     "name": "deny_unknown_fields"
-    }
-   ],
+   "serde": [],
    "fields": [
     {
      "name": "db",
@@ -15500,12 +15492,8 @@
    "kind": "struct",
    "impl": "derived",
    "verdict": "indexed",
-   "reason": "the live reply-record ID 8 envelope {subscriptions: [row...]}; the strict derive denies unknown keys, and the numeric projection carries exactly one member at declaration index 0",
-   "serde": [
-    {
-     "name": "deny_unknown_fields"
-    }
-   ],
+   "reason": "the live reply-record ID 8 envelope {subscriptions: [row...]}; an unknown member is skipped and a duplicate member id is refused, and the numeric projection carries exactly one member at declaration index 0",
+   "serde": [],
    "fields": [
     {
      "name": "subscriptions",

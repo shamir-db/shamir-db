@@ -390,10 +390,11 @@ impl<'de> Visitor<'de> for BackupReceiptVisitor {
                         _ => return Err(de::Error::custom("unknown backup receipt op-kind")),
                     });
                 }
-                other if other != 0 && other != 1 && other != 2 && seen.insert(other) => {
-                    // Old code refused any id outside {0, 1, 2}; the
-                    // compatibility contract now skips an unknown member's
-                    // value while still refusing a repeated id.
+                other if other != 0 && other != 1 && seen.insert(other) => {
+                    // Member ids are only 0 and 1; the op-kind VALUES 0, 1
+                    // and 2 live inside member 0. The compatibility contract
+                    // skips an unknown member's value while still refusing a
+                    // repeated id.
                     let _: serde::de::IgnoredAny = map.next_value()?;
                 }
                 _ => {

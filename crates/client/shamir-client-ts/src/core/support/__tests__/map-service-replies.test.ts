@@ -23,7 +23,7 @@ import { QUERY_RECORD_ADAPTER } from '../wire-dict/adapters/impl/c4k/query-recor
 // the wire dictionary root must be loaded before the adapter runs.
 import '../wire-dict/root/request.js';
 import { WireStrictError } from '../wire-dict/primitives/errors.js';
-import { MAX_SKIP_DEPTH, StrictReader } from '../wire-dict/primitives/reader.js';
+import { MAX_SKIP_DEPTH, StrictReader, type WireMap, type WireMapEntry, type WireValue } from '../wire-dict/primitives/reader.js';
 import { WireWriter } from '../wire-dict/primitives/writer.js';
 
 interface VectorRecord {
@@ -71,14 +71,17 @@ function adapterRead(bytes: Uint8Array): unknown {
 /** Structurally decode a frame with the generic reader (integer map keys
  * preserved), mutate it, and re-encode — the lane #2618(b) tests never
  * hand-copy the mutated bytes. */
-function readGeneric(bytes: Uint8Array): { entries: { key: unknown; value: unknown }[] } & Record<string, unknown> {
+function readGeneric(bytes: Uint8Array): WireMap {
   const reader = new StrictReader(bytes);
-  const value = reader.readValue() as { entries: { key: unknown; value: unknown }[] } & Record<string, unknown>;
+  const value = reader.readValue();
   reader.finish();
-  return value;
+  if (typeof value !== 'object' || value === null || !Array.isArray((value as WireMap).entries)) {
+    throw new Error(`fixture ${hexOf(bytes)} is not a MessagePack map`);
+  }
+  return value as WireMap;
 }
 
-function writeGeneric(value: unknown): string {
+function writeGeneric(value: WireValue): string {
   const writer = new WireWriter();
   writer.writeValue(value);
   return hexOf(writer.finish());
@@ -88,19 +91,26 @@ function writeGeneric(value: unknown): string {
  * (the duplicated-unknown-id refusal frame). */
 function withDuplicatedLastEntry(hex: string): string {
   const value = readGeneric(bytesOf(hex));
-  const payload = value.entries[0]!.value as { entries: { key: unknown; value: unknown }[] };
-  const last = payload.entries[payload.entries.length - 1]!;
-  payload.entries.push({ key: last.key, value: last.value });
-  return writeGeneric(value);
+  const entries: WireMapEntry[] = [...value.entries];
+  const payload = entries[0]!.value as WireMap;
+  const payloadEntries: WireMapEntry[] = [...payload.entries];
+  const last = payloadEntries[payloadEntries.length - 1]!;
+  payloadEntries.push({ key: last.key, value: last.value });
+  entries[0] = { key: entries[0]!.key, value: { entries: payloadEntries } };
+  return writeGeneric({ entries });
 }
 
 /** Replace the payload's last entry value (the unknown member's value)
  * with the given bytes. */
 function withReplacedLastValue(hex: string, valueBytes: Uint8Array): string {
   const value = readGeneric(bytesOf(hex));
-  const payload = value.entries[0]!.value as { entries: { key: unknown; value: unknown }[] };
-  payload.entries[payload.entries.length - 1]!.value = readGeneric(valueBytes);
-  return writeGeneric(value);
+  const entries: WireMapEntry[] = [...value.entries];
+  const payload = entries[0]!.value as WireMap;
+  const payloadEntries: WireMapEntry[] = [...payload.entries];
+  const last = payloadEntries[payloadEntries.length - 1]!;
+  payloadEntries[payloadEntries.length - 1] = { key: last.key, value: readGeneric(valueBytes) };
+  entries[0] = { key: entries[0]!.key, value: { entries: payloadEntries } };
+  return writeGeneric({ entries });
 }
 
 /** `'91' * k + '90'` built with the writer, never a hex literal. */

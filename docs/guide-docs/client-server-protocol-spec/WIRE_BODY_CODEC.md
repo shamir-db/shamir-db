@@ -52,8 +52,7 @@ Requests stay strict: an unknown request member is refused, and an optional
 request member travels only when its feature is used. An optional reply
 member may be added at any time, also to replies to existing requests; only
 a new reply variant is sent in response to a new request variant or option.
-A duplicate member id remains invalid. This contract does not fix the
-remaining receipts or the named encodings, and it establishes no version
+A duplicate member id remains invalid. The contract establishes no version
 negotiation: a schema change an older peer cannot name still takes a new
 `query_version`.
 

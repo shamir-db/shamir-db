@@ -403,17 +403,19 @@ describe('replies as the Rust serializer writes them', () => {
 // Per major typed-reply family: (a) an unknown member id carrying a nested
 // map/array is skipped, (b) the known members decode to their values, (c) a
 // duplicate of the UNKNOWN id is refused, and (d) a frame whose unknown
-// value nests exactly one level past the ADJUSTED budget (every physical
-// container costs one level — the `vec`/`doubleVecStruct` member branches
-// now pass `depth - 1`) throws the decode-class depth error while the same
-// frame at the bound decodes. All frames are built programmatically; every
-// test is red on the old code, which refused ANY unknown member outright
-// (so (a)/(b) threw and (c)/(d) had no tolerant path to exercise).
+// value nests exactly one level past the UNIFIED budget throws the
+// decode-class depth error while the same frame at the bound decodes. The
+// budget is the same for EVERY family: the envelope map and the payload map
+// each consumed one physical container (every physical container counts
+// once), so every family skips at MAX_SKIP_DEPTH - 2. All frames are built
+// programmatically; every test is red on the old code, which refused ANY
+// unknown member outright (so (a)/(b) threw and (c)/(d) had no tolerant
+// path to exercise).
 
-/** Depth budget left at the unknown-member skip of each family. */
-const SKIP_BUDGET_EXPORT = MAX_SKIP_DEPTH - 2; // envelope + payload field map
-const SKIP_BUDGET_SEED = MAX_SKIP_DEPTH - 1; // the seed-status top-level loop
-const SKIP_BUDGET_FIELD_MAP = MAX_SKIP_DEPTH - 1; // describe-table enters readFieldMap at `depth`
+/** Budget left at the unknown-member skip of EVERY typed-reply family:
+ * the envelope map and the payload map each consumed one level (every
+ * physical container counts once). */
+const SKIP_BUDGET = MAX_SKIP_DEPTH - 2;
 
 function unsigned(value: number | bigint) {
   return (writer: WireWriter): void => {
@@ -484,11 +486,7 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
     // unknown member 9 with a nested map/array value.
     const atBound = typedFrame(1, [
       [0, text('e')], [1, unsigned(3)], [2, unsigned(1)], [3, unsigned(2)], [4, unsigned(3)],
-      [9, (writer) => {
-        writer.writeMapHeader(1);
-        writer.writeUnsigned(1);
-        nestedArrays(SKIP_BUDGET_EXPORT - 1)(writer);
-      }],
+      [9, nestedArrays(SKIP_BUDGET)],
     ]);
     const canonical = typedFrame(1, [
       [0, text('e')], [1, unsigned(3)], [2, unsigned(1)], [3, unsigned(2)], [4, unsigned(3)],
@@ -506,13 +504,13 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
     expect(() => adapterRead(duplicated)).toThrowError(
       expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
     );
-    // (d): one level past the adjusted budget throws, at the bound decodes.
+    // (d): one level past the unified budget throws, at the bound decodes.
     expectDepthBound(
       canonical,
       atBound,
       typedFrame(1, [
         [0, text('e')], [1, unsigned(3)], [2, unsigned(1)], [3, unsigned(2)], [4, unsigned(3)],
-        [9, nestedArrays(SKIP_BUDGET_EXPORT)],
+        [9, nestedArrays(SKIP_BUDGET + 1)],
       ]),
       {
         typedReply: 1, export_id: 'e', phase: 'done', sections: 1, items: 2, bytes: 3,
@@ -526,7 +524,7 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
       [0, unsigned(7)], [1, (writer) => writer.writeArrayHeader(0)], [3, unsigned(8)],
     ];
     const expected = { typedReply: 4, changes_since: 7, events: [], gap_at: null, visible_through: 8 };
-    const atBound = typedFrame(4, [...known, [9, nestedArrays(SKIP_BUDGET_EXPORT - 1)]]);
+    const atBound = typedFrame(4, [...known, [9, nestedArrays(SKIP_BUDGET)]]);
     // `gap_at` is a plain `Option` (present-nil `c0`), so the canonical
     // re-encode writes it even though the input omitted it.
     const canonical = typedFrame(4, [
@@ -542,7 +540,7 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
     expectDepthBound(
       canonical,
       atBound,
-      typedFrame(4, [...known, [9, nestedArrays(SKIP_BUDGET_EXPORT)]]),
+      typedFrame(4, [...known, [9, nestedArrays(SKIP_BUDGET + 1)]]),
       expected,
     );
   });
@@ -552,9 +550,9 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
       [0, (writer) => writer.writeArrayHeader(0)],
     ];
     const expected = { typedReply: 8, subscriptions: [] };
-    // The seed-status top-level loop skips at `depth - 1` (one level less
-    // consumed than the readFieldMap families).
-    const atBound = typedFrame(8, [...known, [9, nestedArrays(SKIP_BUDGET_SEED - 1)]]);
+    // The seed-status top-level loop skips at the same unified budget as
+    // every other family (envelope + payload map + rows array charged).
+    const atBound = typedFrame(8, [...known, [9, nestedArrays(SKIP_BUDGET)]]);
     const canonical = typedFrame(8, known);
     expect(adapterRead(atBound)).toEqual(expected);
     expect(adapterRoundTrip(atBound)).toBe(hexOf(canonical));
@@ -565,7 +563,7 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
     expectDepthBound(
       canonical,
       atBound,
-      typedFrame(8, [...known, [9, nestedArrays(SKIP_BUDGET_SEED)]]),
+      typedFrame(8, [...known, [9, nestedArrays(SKIP_BUDGET + 1)]]),
       expected,
     );
   });
@@ -579,7 +577,7 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
       checksum: new Uint8Array(32), status: 'done', applied_at_unix_micros: null,
       fence_generation: null, error: null,
     };
-    const applyAtBound = typedFrame(5, [...applyKnown, [9, nestedArrays(SKIP_BUDGET_EXPORT - 1)]]);
+    const applyAtBound = typedFrame(5, [...applyKnown, [9, nestedArrays(SKIP_BUDGET)]]);
     const applyCanonical = typedFrame(5, applyKnown);
     expect(adapterRead(applyAtBound)).toEqual(applyExpected);
     expect(adapterRoundTrip(applyAtBound)).toBe(hexOf(applyCanonical));
@@ -590,7 +588,7 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
     expectDepthBound(
       applyCanonical,
       applyAtBound,
-      typedFrame(5, [...applyKnown, [9, nestedArrays(SKIP_BUDGET_EXPORT)]]),
+      typedFrame(5, [...applyKnown, [9, nestedArrays(SKIP_BUDGET + 1)]]),
       applyExpected,
     );
     // The schema receipt `{0: tag, 1: payload}` skips an unknown member id
@@ -606,7 +604,7 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
       }],
     ];
     const schemaExpected = { typedReply: 18, schemaTag: 55, table: 't', repo: 'r', schema: [], schema_version: 1 };
-    const schemaAtBound = typedFrame(18, [...schemaKnown, [9, nestedArrays(SKIP_BUDGET_SEED - 1)]]);
+    const schemaAtBound = typedFrame(18, [...schemaKnown, [9, nestedArrays(SKIP_BUDGET)]]);
     const schemaCanonical = typedFrame(18, schemaKnown);
     expect(adapterRead(schemaAtBound)).toEqual(schemaExpected);
     expect(adapterRoundTrip(schemaAtBound)).toBe(hexOf(schemaCanonical));
@@ -617,7 +615,7 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
     expectDepthBound(
       schemaCanonical,
       schemaAtBound,
-      typedFrame(18, [...schemaKnown, [9, nestedArrays(SKIP_BUDGET_SEED)]]),
+      typedFrame(18, [...schemaKnown, [9, nestedArrays(SKIP_BUDGET + 1)]]),
       schemaExpected,
     );
   });
@@ -634,7 +632,7 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
       typedReply: 25, table: 't', repo: 'r', schema: [], schema_version: 1,
       indexes: [], validators: [],
     };
-    const atBound = typedFrame(25, [...known, [9, nestedArrays(SKIP_BUDGET_FIELD_MAP - 1)]]);
+    const atBound = typedFrame(25, [...known, [9, nestedArrays(SKIP_BUDGET)]]);
     const canonical = typedFrame(25, known);
     expect(adapterRead(atBound)).toEqual(expected);
     expect(adapterRoundTrip(atBound)).toBe(hexOf(canonical));
@@ -643,7 +641,7 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
     expectDepthBound(
       canonical,
       atBound,
-      typedFrame(25, [...known, [9, nestedArrays(SKIP_BUDGET_FIELD_MAP)]]),
+      typedFrame(25, [...known, [9, nestedArrays(SKIP_BUDGET + 1)]]),
       expected,
     );
   });

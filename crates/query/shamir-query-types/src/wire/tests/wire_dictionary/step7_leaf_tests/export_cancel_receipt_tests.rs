@@ -52,7 +52,9 @@ fn export_cancel_receipt_strict_decoder_rejects_bad_keys_and_values() {
     // #2618: an unknown numeric member id carrying a nested map value is
     // SKIPPED — the old `deny_unknown_fields` mirror decoded `Decode` here,
     // so this accept assertion is red on the old code.
-    let unknown_field_id_with_nested_map = [0x82, 0x00, 0xc3, 0x01, 0x82, 0x02, 0x91, 0x01];
+    // Entry counts: outer map 0x82 = 2 entries ((0 -> true), (1 -> {2:[1]}));
+    // the nested map 0x81 = 1 entry ({2: [1]}, array of 1 element).
+    let unknown_field_id_with_nested_map = [0x82, 0x00, 0xc3, 0x01, 0x81, 0x02, 0x91, 0x01];
     assert_eq!(
         wire_decode::<ExportCancelReceipt>(&unknown_field_id_with_nested_map).unwrap(),
         ExportCancelReceipt { cancelled: true }
