@@ -3,8 +3,10 @@ use crate::{
     FnBatch, FnCtx, FunctionError, Params, ShamirFunction, WasmEngine, WasmFunction, WasmLimits,
 };
 use shamir_types::types::value::QueryValue;
+#[cfg(unix)]
+use shamir_wasm_test_compiler::cargo_build_args;
 use shamir_wasm_test_compiler::{
-    cargo_build_args, compile_rust_source, compile_rust_source_with_timeout, find_forbidden_macro,
+    compile_rust_source, compile_rust_source_with_timeout, find_forbidden_macro,
     maybe_wasm_opt_with_tool, TestCompileError, WASM_COMPILE_TIMEOUT,
 };
 #[cfg(unix)]
@@ -592,7 +594,7 @@ async fn blocking_compile_join_failure_maps_to_compute_error() {
         .await;
 
     match result {
-        Err(TestCompileError::Compile(msg)) => {
+        Err(FunctionError::Compute(msg)) => {
             assert!(
                 msg.contains("blocking compile join failure"),
                 "expected join-failure message, got: {msg}"
