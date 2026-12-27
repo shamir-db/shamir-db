@@ -109,7 +109,12 @@ describe('hostile: byte substitutions 00/ff/7f/80 at every offset', () => {
     // (530 accept / 434 reject). The password-change key choice adds one
     // accept and two rejects, the fault codes 60..84 add 25 accepts, and
     // the eight artifact rows moved from reject to accept; with the login-key
-    // rows, later reply rows, the fault codes 98..111 and the journal holds: 1063 (629 / 434).
+    // rows, later reply rows, the fault codes 98..111 and the journal holds
+    // the corpus sat at 1063 (629 / 434); lane #2618(b) then flipped 16
+    // rows from reject to accept — the 13 `typed-reply-*-unknown-member`
+    // rows plus the 3 `queryrecord-reject-{full,projection,result}-unknown-
+    // member` rows (canonical re-encode with the unknown member dropped):
+    // 1063 (644 / 419).
     expect(
       corpusSize,
       `corpus size mismatch: expected 1063 vectors, got ${corpusSize}; ` +
@@ -117,8 +122,8 @@ describe('hostile: byte substitutions 00/ff/7f/80 at every offset', () => {
     ).toBe(1063);
     expect(
       accepts.length,
-      `accept seed count mismatch: expected 629, got ${accepts.length}; ` +
+      `accept seed count mismatch: expected 644, got ${accepts.length}; ` +
         `${diagnostic(meta, input)}`,
-    ).toBe(629);
+    ).toBe(644);
   });
 });

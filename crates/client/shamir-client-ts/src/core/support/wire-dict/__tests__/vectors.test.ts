@@ -61,6 +61,10 @@ interface VectorRecord {
   readonly type: string;
   readonly kind: 'accept' | 'reject';
   readonly hex: string;
+  /** Canonical re-encode of a lane #2618(b) flipped accept row whose `hex`
+   * still carries the unknown member the TS client skips (the adapter
+   * re-encode drops it); absent when the row is already canonical. */
+  readonly canonicalHex?: string;
   readonly error?: string;
   /** Wire name of the sampled root variant (root-family accept vectors). */
   readonly variant?: string;
@@ -190,7 +194,6 @@ describe('shared numeric vectors: fixture integrity', () => {
       'queryrecord-reject-full-bin-trailing',
       'queryrecord-reject-full-duplicate-member',
       'queryrecord-reject-full-named-slot',
-      'queryrecord-reject-full-unknown-member',
       'queryrecord-reject-infinity',
       'queryrecord-reject-named-tag22',
       'queryrecord-reject-named-tag23',
@@ -199,24 +202,24 @@ describe('shared numeric vectors: fixture integrity', () => {
       'queryrecord-reject-negative-infinity',
       'queryrecord-reject-projection-duplicate-member',
       'queryrecord-reject-projection-scalar',
-      'queryrecord-reject-projection-unknown-member',
       'queryrecord-reject-raw-outer-bin',
       'queryrecord-reject-reserved-id-3',
       'queryrecord-reject-result-duplicate-member',
       'queryrecord-reject-result-map',
       'queryrecord-reject-result-trailing',
-      'queryrecord-reject-result-unknown-member',
       'queryrecord-reject-tag22-raw-bin-value',
       'queryrecord-reject-tag23-bin-value',
       'queryrecord-reject-tag24-binary-map-row',
       'queryrecord-reject-typed-plan-empty-map',
       'queryrecord-reject-unknown-id-8',
     ]);
-    // The shared Rust JSON now carries 434 rejects (11 token accepts
-    // reclassified, two key-choice refusals added, the eight
-    // `*-network-refused` artifact rows are accept rows again, two REST
-    // session rows).
-    expect(rejects.length).toBe(434);
+    // The shared Rust JSON now carries 419 rejects: the lane #2618(b)
+    // reclassification flipped 16 rows to accept now — the 13
+    // `typed-reply-*-unknown-member` rows plus the 3
+    // `queryrecord-reject-{full,projection,result}-unknown-member` rows —
+    // each re-encoded canonically with the unknown member dropped,
+    // alongside the earlier reclassifications.
+    expect(rejects.length).toBe(419);
   });
 
   it('every vector name is unique', () => {
@@ -283,7 +286,9 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
       // Regenerated from the shared JSON against the committed SLICE_ADAPTERS
       // table (round C4m adapter membership + the serde_bytes::ByteBuf spell +
       // `batch-request-minimal`, the three `DVal` rows and the nine
-      // `WireFault` rows).
+      // `WireFault` rows), plus the three lane #2618(b) flipped
+      // `queryrecord-reject-*-unknown-member` rows (type `QueryRecord`;
+      // canonical re-encode drops the skipped unknown member).
       'batch-op-cancel-cursor-admin',
       'batch-op-cancel-journal-hold',
       'batch-op-cancel-request',
@@ -362,15 +367,18 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
       'queryrecord-full-map-absent-id',
       'queryrecord-full-map-present-id',
       'queryrecord-full-row-id-with-i-and-o',
+      'queryrecord-full-unknown-member',
       'queryrecord-projection-absent-slot',
       'queryrecord-projection-nested-reflective-key',
       'queryrecord-projection-present-id',
       'queryrecord-projection-present-nil',
+      'queryrecord-projection-unknown-member',
       'typed-reply-status-error',
       'queryrecord-result-binary-scalar',
       'queryrecord-result-nested-reflective-key',
       'queryrecord-result-scalar-absent-id',
       'queryrecord-result-scalar-present-id',
+      'queryrecord-result-unknown-member',
       'queryrecord-typed-apply-result',
       'queryrecord-typed-plan-result',
       'queryrecord-typed-status-result',
@@ -474,8 +482,12 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
         const writer = new WireWriter();
         adapter.write(writer, decoded, budget);
         const actual = hexOf(writer.finish());
-        if (actual !== vector.hex) {
-          failures.push(`${vector.name}: adapter re-encoded ${actual} != ${vector.hex}`);
+        // A lane #2618(b) flipped row carries the unknown member its client
+        // skips, so its canonical re-encode drops it: compare against the
+        // row's `canonicalHex` when the row carries one.
+        const expected = vector.canonicalHex ?? vector.hex;
+        if (actual !== expected) {
+          failures.push(`${vector.name}: adapter re-encoded ${actual} != ${expected}`);
         }
       } catch (error) {
         failures.push(`${vector.name} (${vector.type}): ${String(error)}`);
@@ -632,16 +644,13 @@ describe('shared numeric vectors: reject vectors throw the typed error', () => {
     }
   }
 
-  it('every reject vector throws WireStrictError with the JSON error kind, except legacy extensible payloads', () => {
-    // These shared rows still say reject; map-service-replies.test.ts checks
-    // their TypeScript decode and canonical re-encode as accept cases.
-    const legacyExtensiblePayloads = new Set([
-      'typed-reply-list-subscriptions-unknown-member',
-      'typed-reply-list-publications-unknown-member',
-    ]);
-    const currentRejects = rejects.filter((vector) => !legacyExtensiblePayloads.has(vector.name));
+  it('every reject vector throws WireStrictError with the JSON error kind', () => {
+    // No exclusions since lane #2618(b): the Rust JSON pins EVERY current
+    // reject row (the formerly legacy extensible payload rows are accept
+    // rows now, exercised by the accept tests above and by
+    // typed-reply-families.test.ts).
     const failures: string[] = [];
-    for (const vector of currentRejects) {
+    for (const vector of rejects) {
       const observed = observeReject(vector);
       if (observed.message !== undefined) {
         failures.push(`${vector.name}: ${observed.message}`);
@@ -651,7 +660,7 @@ describe('shared numeric vectors: reject vectors throw the typed error', () => {
         failures.push(`${vector.name}: expected kind ${String(vector.error)}, got ${observed.kind}`);
       }
     }
-    expect(failures, `${currentRejects.length} reject vectors`).toEqual([]);
+    expect(failures, `${rejects.length} reject vectors`).toEqual([]);
   });
 
   it('the thrown errors really are WireStrictError instances (spot check)', () => {

@@ -177,8 +177,11 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for StructMapVisitor<V> {
             fields,
             member: &member,
             wrapped: &wrapped,
-            seen: (type_name == "MirrorBufferConfig" || type_name == "BufferConfigReceipt")
-                .then(shamir_collections::TSet::default),
+            // Unconditional duplicate detection (#2618): every struct under
+            // StrictIds (requests and replies alike) refuses a repeated member
+            // id, known or unknown. TSet::default() allocates only on first
+            // insert — the same cost precedent the buffer-config types had.
+            seen: Some(shamir_collections::TSet::default()),
         });
         match result {
             Err(error) if !wrapped.get() => {

@@ -455,8 +455,14 @@ fn buffer_config_receipt_reads_members_after_an_unknown_value() {
 #[test]
 #[rustfmt::skip]
 fn set_buffer_config_still_rejects_unknown_request_member() {
-    assert!(wire_decode::<crate::admin::SetBufferConfigOp>(&hex("8200a17402840001010103010401")).is_ok());
-    assert!(wire_decode::<crate::admin::SetBufferConfigOp>(&hex("8300a1740284000101010301040109c0")).is_err());
+    assert!(
+        wire_decode::<crate::admin::SetBufferConfigOp>(&hex("8200a17402840001010103010401"))
+            .is_ok()
+    );
+    assert!(wire_decode::<crate::admin::SetBufferConfigOp>(&hex(
+        "8300a1740284000101010301040109c0"
+    ))
+    .is_err());
 }
 
 #[test]
@@ -467,20 +473,12 @@ fn service_receipt_strict_member_refusals() {
             "810b8200918800a17301a17502a17003a1660401050106918200a16401a17207a661637469766500918800a17301a17502a17003a1660401050106918200a16401a17207a6616374697665",
         ),
         (
-            "list-subscriptions-unknown",
-            "810b8200918800a17301a17502a17003a1660401050106918200a16401a17207a66163746976650900",
-        ),
-        (
             "list-subscriptions-wrong-role",
             "810b810005",
         ),
         (
             "list-publications-duplicate",
             "810c8200918200a17001918100a16400918200a17001918100a164",
-        ),
-        (
-            "list-publications-unknown",
-            "810c8200918200a17001918100a1640900",
         ),
         (
             "list-publications-wrong-role",
@@ -491,10 +489,6 @@ fn service_receipt_strict_member_refusals() {
             "810f830000018500a17201a16402a6656e67696e650484000001cd10000200030005c00000",
         ),
         (
-            "repo-receipt-unknown",
-            "810f830000018500a17201a16402a6656e67696e650484000001cd10000200030005c00900",
-        ),
-        (
             "repo-receipt-wrong-role",
             "810f8200070180",
         ),
@@ -503,20 +497,12 @@ fn service_receipt_strict_member_refusals() {
             "81108300000183008600a4726f6f7401a4726f6f74020006cd01ff07c3089001918600a16601a866756e6374696f6e020006cd01ff07c209c30282009182000101a5616c69636501900000",
         ),
         (
-            "access-tree-unknown",
-            "81108300000183008600a4726f6f7401a4726f6f74020006cd01ff07c3089001918600a16601a866756e6374696f6e020006cd01ff07c209c30282009182000101a5616c69636501900900",
-        ),
-        (
             "access-tree-wrong-role",
             "81108200000100",
         ),
         (
             "function-validator-duplicate",
             "8111830000018500a16601a47761736d0600078400010102020303030882000101a46f6f70730000",
-        ),
-        (
-            "function-validator-unknown",
-            "8111830000018500a16601a47761736d0600078400010102020303030882000101a46f6f70730900",
         ),
         (
             "function-validator-wrong-role",
@@ -535,20 +521,12 @@ fn service_receipt_strict_member_refusals() {
             "811a83000401918300a5616c696365010702c30004",
         ),
         (
-            "list-directory-unknown",
-            "811a83000401918300a5616c696365010702c30900",
-        ),
-        (
             "list-directory-wrong-role",
             "811a8200000190",
         ),
         (
             "access-chmod-ack-duplicate",
             "81108300010182008102810093a26462a46d61696ea5757365727301cd01e80001",
-        ),
-        (
-            "access-chmod-ack-unknown",
-            "81108300010182008102810093a26462a46d61696ea5757365727301cd01e80900",
         ),
         (
             "access-chmod-ack-wrong-role",
@@ -559,20 +537,12 @@ fn service_receipt_strict_member_refusals() {
             "811083000201820081008100a26462012a0002",
         ),
         (
-            "access-chown-ack-unknown",
-            "811083000201820081008100a26462012a0900",
-        ),
-        (
             "access-chown-ack-wrong-role",
             "81108200020100",
         ),
         (
             "access-chgrp-ack-duplicate",
             "811083000301820081038100a16601030003",
-        ),
-        (
-            "access-chgrp-ack-unknown",
-            "811083000301820081038100a16601030900",
         ),
         (
             "access-chgrp-ack-wrong-role",
@@ -583,10 +553,6 @@ fn service_receipt_strict_member_refusals() {
             "811b830000018200a46f622d3101a82f6261636b7570730000",
         ),
         (
-            "backup-start-unknown",
-            "811b830000018200a46f622d3101a82f6261636b7570730900",
-        ),
-        (
             "backup-start-wrong-role",
             "811b8200000100",
         ),
@@ -595,20 +561,12 @@ fn service_receipt_strict_member_refusals() {
             "811b830001018c00a46f622d3101a82f6261636b75707302aa2f6261636b7570732f6403a331323304c305c206a448617368078300a44861736802a331323303918300a46d61696e010a02020891a3746d7009030a010bc00001",
         ),
         (
-            "backup-status-unknown",
-            "811b830001018c00a46f622d3101a82f6261636b75707302aa2f6261636b7570732f6403a331323304c305c206a448617368078300a44861736802a331323303918300a46d61696e010a02020891a3746d7009030a010bc00900",
-        ),
-        (
             "backup-status-wrong-role",
             "811b8200010100",
         ),
         (
             "backup-cancel-duplicate",
             "811b830002018100c30002",
-        ),
-        (
-            "backup-cancel-unknown",
-            "811b830002018100c30900",
         ),
         (
             "backup-cancel-wrong-role",

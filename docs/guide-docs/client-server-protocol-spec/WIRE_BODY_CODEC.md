@@ -36,16 +36,9 @@ A variant or field has the number in its `id` (or `numeric_id`) where the dictio
 
 ## Success replies within one query-version major (compatibility contract)
 
-This is the normative compatibility contract for one query-version major. The
-observed coverage in the code today is broader than a single reply: both
-implementations already read the numeric root reply payloads this way — the
-TypeScript typed-reply reader skips unknown member ids within the depth
-budget and refuses duplicate ones
-(`crates/client/shamir-client-ts/src/core/support/wire-dict/adapters/impl/c4k/typed-reply-shared.ts`),
-and the Rust numeric payload structs ignore unknown map keys, while serde's
-derived decode refuses a duplicated member. The two `query_version_*` members
-the reply id 33 `RestSessionOpened` gained are concrete instances of the
-optional-addition rule below.
+This is the normative compatibility contract for EVERY success reply of the
+numeric protocol, in every client (Rust, TypeScript, Node), for the whole
+query-version major.
 
 A success reply is read leniently toward additions and strictly toward
 corruption. Leniently: an unknown optional member is skipped — including
@@ -59,9 +52,7 @@ Requests stay strict: an unknown request member is refused, and an optional
 request member travels only when its feature is used. An optional reply
 member may be added at any time, also to replies to existing requests; only
 a new reply variant is sent in response to a new request variant or option.
-A duplicate receipt id remains invalid. Nothing here states that the
-remaining receipts or the named encodings are fixed, and nothing here
-establishes version negotiation: a schema change an older peer cannot name
+A duplicate member id remains invalid. A schema change an older peer cannot name
 still takes a new `query_version`.
 
 ## Function and validator artifacts

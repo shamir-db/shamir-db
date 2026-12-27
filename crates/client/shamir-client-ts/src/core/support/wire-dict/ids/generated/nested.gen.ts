@@ -1092,13 +1092,13 @@ export const SLICE_STRUCTS = Object.freeze({
     ]),
   }),
   'ExportStartReceipt': Object.freeze({
-    deny: true,
+    deny: false,
     fields: Object.freeze([
       Object.freeze({ index: 0, wire: 'export_id', type: 'string', option: false, serde: [] }),
     ]),
   }),
   'ExportStatusReceipt': Object.freeze({
-    deny: true,
+    deny: false,
     fields: Object.freeze([
       Object.freeze({ index: 0, wire: 'export_id', type: 'string', option: false, serde: [] }),
       Object.freeze({ index: 1, wire: 'phase', type: 'ExportPhase', option: false, serde: [] }),
@@ -1110,7 +1110,7 @@ export const SLICE_STRUCTS = Object.freeze({
     ]),
   }),
   'ExportCancelReceipt': Object.freeze({
-    deny: true,
+    deny: false,
     fields: Object.freeze([
       Object.freeze({ index: 0, wire: 'cancelled', type: 'bool', option: false, serde: [] }),
     ]),
