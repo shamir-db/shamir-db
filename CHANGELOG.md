@@ -156,15 +156,12 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   Previously two integers whose exact sum is 1 averaged to `0.0` instead of
   `0.5` (each value was rounded while accumulating), and two equal finite
   `1e308` values averaged to `Null` instead of `1e308` (the intermediate sum
-  overflowed, looking the same as no rows at all). Integers are now summed
-  exactly, the way `SUM` already does, and the float total is scaled by a
-  power of two when an addition would overflow, so the average of finite
-  inputs stays finite whenever the quotient is representable. Mixed integer
-  and float inputs combine their integer digits before the single division —
-  a large integer beside a cancelling float no longer loses the offset (the
-  float subtotal's fractional remainder keeps ordinary float precision) —
-  and grouped averages behave the same; `AVG` over no rows is still `Null`
-  (#2667).
+  overflowed, looking the same as no rows at all). The mean is now computed
+  exactly over all numeric inputs — integers, floats and decimals share one
+  exact unit total, so a cancelling float pair no longer swallows a
+  neighbouring value — and the quotient is rounded ONCE, to nearest with
+  ties to even, staying finite whenever it is representable. Grouped
+  averages behave the same; `AVG` over no rows is still `Null` (#2667).
 - Full-text search now finds words written with a titlecase letter. A letter
   such as `ǅ` (U+01C5) is not an uppercase letter, so the tokenizer's fast
   path left a word containing only such letters unfolded: a document written

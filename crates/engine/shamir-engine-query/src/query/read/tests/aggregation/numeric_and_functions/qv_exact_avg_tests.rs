@@ -1,11 +1,15 @@
-//! Avg exact-numerator / overflow-scaling regressions (§B26 / #2667).
+//! Avg exact-numerator / overflow regressions (§B26 / #2667).
+//!
+//! Contract under test: the mean of the exact inputs is computed exactly
+//! and rounded ONCE, to nearest with ties to even — pure-integer,
+//! pure-float, mixed and grouped inputs alike.
 //!
 //! Before the fix, `AVG` accumulated every value through a single `f64`:
 //! two integers whose exact sum was 1 averaged to `0.0` (per-value `i as
 //! f64` rounding), and two finite `F64(1e308)` values averaged to `Null`
 //! (intermediate-sum overflow to inf). Both quotients are representable;
-//! the exact `i64`/`BigInt` lanes of `SUM` and power-of-two scaling of the
-//! float lane now preserve them.
+//! the exact per-row unit total now preserves them, and the quotient is
+//! rounded once.
 
 use shamir_funclib::scalar_resolver::ScalarResolver;
 use shamir_types::core::interner::{Interner, InternerKey};
@@ -118,13 +122,13 @@ fn avg_int_numerator_overflow_uses_exact_big_lane() {
 }
 
 // ============================================================================
-// Float-lane overflow scaling (§B26 case 2): Null → 1e308
+// Float-lane overflow (§B26 case 2): Null → 1e308
 // ============================================================================
 
 /// Two identical finite `F64(1e308)` rows: the intermediate sum overflowed
-/// to inf and AVG returned `Null` (indistinguishable from no rows). With
-/// power-of-two scaling the representable quotient `F64(1e308)` survives.
-/// Both row orders.
+/// to inf and AVG returned `Null` (indistinguishable from no rows). The
+/// exact total keeps the representable quotient `F64(1e308)`. Both row
+/// orders.
 #[test]
 fn avg_finite_floats_overflow_scaled_not_null() {
     let interner = Interner::default();
@@ -140,8 +144,8 @@ fn avg_finite_floats_overflow_scaled_not_null() {
     assert_eq!(avg_over(&interner, &rev), QueryValue::F64(1e308));
 }
 
-/// Opposite-sign huge floats never overflow the running total — the
-/// scaling loop must stay out of the way and the plain sum divide holds.
+/// Opposite-sign huge floats cancel exactly in the unit total — the plain
+/// quotient divide holds.
 #[test]
 fn avg_opposite_sign_huge_floats_unchanged() {
     let interner = Interner::default();
@@ -153,7 +157,7 @@ fn avg_opposite_sign_huge_floats_unchanged() {
 }
 
 /// A non-finite float input still finalizes to Null (documented
-/// non-finite-result policy, unchanged by the scaling).
+/// non-finite-result policy, unchanged).
 #[test]
 fn avg_infinite_input_still_null() {
     let interner = Interner::default();
@@ -217,8 +221,7 @@ fn avg_float_cancellation_beside_large_integers() {
 }
 
 /// Four finite `F64(1e308)` rows: the true total (4e308) overflows f64,
-/// yet the average (1e308) is representable. The scaled subtotal must
-/// divide every subsequent input by the growing scale and stay finite.
+/// yet the average (1e308) is representable and must come out finite.
 #[test]
 fn avg_four_overflowing_floats_scaled() {
     let interner = Interner::default();
@@ -347,4 +350,200 @@ fn aggregate_all_avg_empty_and_exact_pair() {
     let mut expected = new_map_wc(1);
     expected.insert("avg_v".to_string(), QueryValue::F64(0.5));
     assert_eq!(result[0], QueryValue::Map(expected));
+}
+
+// ============================================================================
+// Contract: exact mean, rounded ONCE (nearest, ties to even)
+// ============================================================================
+
+/// `9007199254740993 + 3 + (-1.5) = 9007199254740994.5`, and
+/// `9007199254740994.5 / 3 = 3002399751580331.5` — the quotient itself is
+/// exactly representable, so ONE rounding must land on it. The odd low bit
+/// of the numerator must survive the mixed-subtotal combination; losing it
+/// to a premature f64 rounding yields `3002399751580332.0` instead. Row
+/// order must not matter.
+#[test]
+fn avg_exact_mean_rounds_once_nearest_even() {
+    let interner = Interner::default();
+    let hi = 9_007_199_254_740_993i64;
+    let orders = vec![
+        vec![
+            make_int_record(&interner, hi),
+            make_int_record(&interner, 3),
+            make_f64_record(&interner, -1.5),
+        ],
+        vec![
+            make_int_record(&interner, 3),
+            make_f64_record(&interner, -1.5),
+            make_int_record(&interner, hi),
+        ],
+        vec![
+            make_f64_record(&interner, -1.5),
+            make_int_record(&interner, hi),
+            make_int_record(&interner, 3),
+        ],
+    ];
+    for records in &orders {
+        assert_eq!(
+            avg_over(&interner, records),
+            QueryValue::F64(3002399751580331.5),
+            "exact mean must round once, nearest-even"
+        );
+    }
+}
+
+/// Same numerator through the grouped pipeline.
+#[test]
+fn grouped_avg_exact_mean_rounds_once() {
+    let interner = Interner::default();
+    let refs = new_map();
+    let ctx = FilterContext::new(&interner, &refs);
+    let city_key = InternerKey::new(intern(&interner, "city"));
+    let v_key = InternerKey::new(intern(&interner, "v"));
+    let make = |city: &str, v: InnerValue| {
+        let mut map = new_map();
+        map.insert(city_key.clone(), InnerValue::Str(city.to_string()));
+        map.insert(v_key.clone(), v);
+        InnerValue::Map(map)
+    };
+    let records = vec![
+        make("m", InnerValue::Int(9_007_199_254_740_993)),
+        make("m", InnerValue::Int(3)),
+        make("m", InnerValue::F64(-1.5)),
+    ];
+    let group_by = GroupBy {
+        fields: vec![field_path(&interner, &["city"])],
+        having: None,
+        output_slots: vec![OutputSlot(0)],
+    };
+    let select = Select {
+        items: vec![
+            sel_field(intern(&interner, "city"), 101),
+            sel_agg(AggFunc::Avg, intern(&interner, "v"), 107),
+        ],
+        distinct: false,
+    };
+    let result = apply_group_by(
+        &to_bytes_records(&with_ids(records)),
+        &group_by,
+        &select,
+        &interner,
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(
+        result[0]["avg_v"],
+        QueryValue::F64(3002399751580331.5),
+        "grouped exact mean must round once, nearest-even"
+    );
+}
+
+/// Float cancellation beside a lone float row: the `±1e308` pair cancels in
+/// any f64 running total (adding 1.0 to `1e308` is a no-op), so only the
+/// exact per-row units keep the `1` — mean `1/3` (single rounding of the
+/// exact quotient).
+#[test]
+fn avg_float_cancellation_leaves_integer_mean() {
+    let interner = Interner::default();
+    let records = vec![
+        make_f64_record(&interner, 1e308),
+        make_f64_record(&interner, 1.0),
+        make_f64_record(&interner, -1e308),
+    ];
+    assert_eq!(avg_over(&interner, &records), QueryValue::F64(1.0 / 3.0));
+}
+
+/// Subnormal ties: doubling the smallest subnormal halves back exactly;
+/// odd-unit averages tie and resolve to the EVEN neighbour (bits 2, not 1
+/// or 3); boundary pairs with the smallest normal round to it.
+#[test]
+fn avg_subnormal_ties_round_half_to_even() {
+    let interner = Interner::default();
+    let sub1 = f64::from_bits(1);
+    let sub2 = f64::from_bits(2);
+    let sub3 = f64::from_bits(3);
+    let pair = |a: f64, b: f64| vec![make_f64_record(&interner, a), make_f64_record(&interner, b)];
+    // (sub1 + sub1)/2 = sub1 exactly.
+    assert_eq!(
+        avg_over(&interner, &pair(sub1, sub1)),
+        QueryValue::F64(sub1)
+    );
+    // (sub1 + sub2)/2 = 1.5 units → tie → even → sub2.
+    assert_eq!(
+        avg_over(&interner, &pair(sub1, sub2)),
+        QueryValue::F64(sub2)
+    );
+    // (sub1 + sub3)/2 = 2 units → exact, no rounding.
+    assert_eq!(
+        avg_over(&interner, &pair(sub1, sub3)),
+        QueryValue::F64(sub2)
+    );
+    // Largest subnormal with the smallest normal: the exact mean is the
+    // midpoint; the tie resolves to the normal (even neighbour).
+    let max_sub = f64::from_bits(0x000F_FFFF_FFFF_FFFF);
+    let min_normal = f64::MIN_POSITIVE;
+    assert_eq!(
+        avg_over(&interner, &pair(max_sub, min_normal)),
+        QueryValue::F64(min_normal)
+    );
+}
+
+/// Normal ties around 1 and above 1: a tie must go to the neighbour with
+/// the even significand — down at `1 + eps/2`, up at `1 + 1.5*eps`.
+#[test]
+fn avg_normal_ties_round_half_to_even() {
+    let interner = Interner::default();
+    let eps = f64::EPSILON; // 2^-52
+    let one_plus = 1.0 + eps; // odd significand
+    let one_plus2 = 1.0 + 2.0 * eps; // even significand
+    let pair = |a: f64, b: f64| vec![make_f64_record(&interner, a), make_f64_record(&interner, b)];
+    // (0.5 + (0.5 + eps/2))/2: midpoint tie → even → 0.5. The subtotal sum
+    // is itself a tie; both roundings agree on 0.5.
+    assert_eq!(
+        avg_over(&interner, &pair(0.5, 0.5 + eps / 2.0)),
+        QueryValue::F64(0.5)
+    );
+    // (1+eps + 1+2eps)/2 = 1+1.5eps: an exact midpoint tie between the odd
+    // `1+eps` and the even `1+2eps` → up to the even neighbour.
+    assert_eq!(
+        avg_over(&interner, &pair(one_plus, one_plus2)),
+        QueryValue::F64(one_plus2)
+    );
+    // (1.0 + (1 - 2^-53))/2 = 1 - 2^-54: a midpoint tie at the very top of
+    // the significand range — rounding up must carry into the exponent and
+    // land exactly on 1.0.
+    let below_one = f64::from_bits(1.0f64.to_bits() - 1);
+    assert_eq!(
+        avg_over(&interner, &pair(1.0, below_one)),
+        QueryValue::F64(1.0)
+    );
+}
+
+/// At the extreme: two `f64::MAX` rows average back to exactly `f64::MAX`
+/// (the exact total halves exactly); no `Null` at the boundary.
+#[test]
+fn avg_max_boundary_stays_max() {
+    let interner = Interner::default();
+    let records = vec![
+        make_f64_record(&interner, f64::MAX),
+        make_f64_record(&interner, f64::MAX),
+    ];
+    assert_eq!(avg_over(&interner, &records), QueryValue::F64(f64::MAX));
+}
+
+/// NaN poisons the mean in any position → `Null` (non-finite policy).
+#[test]
+fn avg_nan_in_any_position_is_null() {
+    let interner = Interner::default();
+    let first = vec![
+        make_f64_record(&interner, f64::NAN),
+        make_f64_record(&interner, 1.0),
+    ];
+    let last = vec![
+        make_f64_record(&interner, 1.0),
+        make_f64_record(&interner, f64::NAN),
+    ];
+    assert_eq!(avg_over(&interner, &first), QueryValue::Null);
+    assert_eq!(avg_over(&interner, &last), QueryValue::Null);
 }

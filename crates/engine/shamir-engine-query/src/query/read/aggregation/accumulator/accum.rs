@@ -2,8 +2,9 @@
 
 use std::cmp::Ordering;
 
-use num_bigint::BigInt;
-use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use num_bigint::{BigInt, Sign};
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
 
 use crate::query::filter::eval::compare_values;
 use crate::query::filter::numeric_cmp::cmp_i64_f64;
@@ -59,38 +60,19 @@ pub(in crate::query::read) enum AggState {
         sum_f: f64,
         has_float: bool,
     },
-    /// Avg: TWO independent subtotals combined only at `finish`:
-    ///
-    /// - an EXACT integer subtotal (`sum_i` fast path, lifted EXACTLY to
-    ///   `sum_big` on `Big` values or `i64` overflow — the same lanes as
-    ///   `Sum`), fed by every integer input regardless of whether floats
-    ///   are also present — there is NO one-way float transition here;
-    /// - a scaled float subtotal (`sum_f` holds `Σ f_k / scale`, `scale` a
-    ///   power of two that doubles whenever an addition would overflow;
-    ///   halving is exact for binary floats).
-    ///
-    /// §B26: the old f64-only numerator lost representable results twice —
-    /// per-value `i as f64` rounding (two integers averaging 0.5 collapsed
-    /// to 0.0) and intermediate-sum overflow (two finite 1e308 values
-    /// averaged to Null). An exact integer subtotal DOES matter before the
-    /// final division: 9_007_199_254_740_993 + (-9_007_199_254_740_992) = 1
-    /// is exact in i64 but collapses to 0.0 in f64 accumulation. `finish`
-    /// combines the integer digits of both subtotals into one numerator
-    /// before the single division (the float total's integer part joins
-    /// the `BigInt` subtotal via `BigInt::from_f64(sum_f)` shifted by
-    /// the scale exponent) — so rounding cannot eat a cross-subtotal
-    /// cancellation. The float subtotal's fractional remainder is
-    /// folded in with ordinary f64 precision, and pure-integer /
-    /// pure-float aggregates take fast paths that keep a representable
-    /// average finite.
+    /// Avg: ONE bounded exact running total `sum`, in units of `2^-1074 *
+    /// 5^-28` — every contribution is scaled onto the common denominator
+    /// `D = 2^1074 * 5^28` (#2667). Bound: 2228 bits for f64/i64/Dec across
+    /// a `u64` count; `Big` inputs add the largest input's width plus fixed
+    /// overhead. A non-finite float input poisons the aggregate
+    /// (`nonfinite`); `finish` rounds the exact mean `sum / (count * D)`
+    /// ONCE to the nearest f64, ties to even.
     Avg {
-        sum_i: i64,
-        sum_big: Option<BigInt>,
-        /// Scaled float subtotal: the true float total is `sum_f * scale`.
-        sum_f: f64,
-        /// Power-of-two factor; starts at 1.0 and only ever doubles.
-        scale: f64,
+        /// Exact total in `2^-1074 * 5^-28` units (see above).
+        sum: BigInt,
         count: u64,
+        /// A non-finite float entered the aggregate → result is Null.
+        nonfinite: bool,
     },
     /// Min: owns the running extreme (§5b boundary #2). Scalar leaves use
     /// the cheap `OwnedScalar` repr; container leaves (rare) own a
@@ -115,11 +97,9 @@ impl AggAccum {
                 has_float: false,
             },
             AggFunc::Avg => AggState::Avg {
-                sum_i: 0,
-                sum_big: None,
-                sum_f: 0.0,
-                scale: 1.0,
+                sum: BigInt::from(0),
                 count: 0,
+                nonfinite: false,
             },
             AggFunc::Min => AggState::Min { current: None },
             AggFunc::Max => AggState::Max { current: None },
@@ -273,33 +253,24 @@ impl AggAccum {
                 }
             }
             AggState::Avg {
-                sum_i,
-                sum_big,
-                sum_f,
-                scale,
+                sum,
                 count,
+                nonfinite,
             } => {
                 if let Some(s) = scalar {
                     match s {
                         ScalarRef::Int(i) => {
-                            // Integers ALWAYS feed the exact subtotal —
-                            // even once floats are in play (no one-way
-                            // transition; §B26).
-                            avg_add_int(sum_i, sum_big, i);
+                            *sum += avg_units_int(i);
                             *count += 1;
                         }
-                        ScalarRef::F64(f) => {
-                            avg_push_float(sum_f, scale, f);
-                            *count += 1;
-                        }
+                        ScalarRef::F64(f) => avg_step_float(sum, count, nonfinite, f),
                         _ => {}
                     }
                 } else {
-                    // Dec/Big/container fallback. Exact-integer leaves
-                    // (integer-valued `Dec`, `Big`) feed the exact
-                    // subtotal; genuinely fractional `Dec` feeds the
-                    // scaled float subtotal. Containers contribute
-                    // nothing (unchanged).
+                    // Dec/Big/container fallback. `Big` and `Dec` (any
+                    // scale, fractional or not) feed the exact total via
+                    // their own integer representations; containers
+                    // contribute nothing (unchanged).
                     let owned = if self.all_field {
                         None
                     } else {
@@ -308,20 +279,16 @@ impl AggAccum {
                             .and_then(|p| record.materialize_at(p))
                     };
                     if let Some(v) = owned {
-                        match agg_leaf_exact(&v) {
-                            Some(AggLeafExact::Int(exact)) => {
-                                match sum_big {
-                                    Some(big) => *big += exact,
-                                    None => *sum_big = Some(BigInt::from(*sum_i) + exact),
-                                }
+                        match &v {
+                            InnerValue::Big(b) => {
+                                *sum += avg_units_big(b);
                                 *count += 1;
                             }
-                            None => {
-                                if let Some(f) = agg_leaf_to_f64(&v) {
-                                    avg_push_float(sum_f, scale, f);
-                                    *count += 1;
-                                }
+                            InnerValue::Dec(d) => {
+                                *sum += avg_units_dec(d);
+                                *count += 1;
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -472,55 +439,14 @@ impl AggAccum {
                 }
             }
             AggState::Avg {
-                sum_i,
-                sum_big,
-                sum_f,
-                scale,
+                sum,
                 count,
+                nonfinite,
             } => {
-                if count == 0 {
+                if count == 0 || nonfinite {
                     QueryValue::Null
                 } else {
-                    let count_f = count as f64;
-                    // §B26: combine the integer digits of BOTH subtotals
-                    // exactly before the ONE division, so rounding cannot
-                    // eat a cancellation (e.g. Int(9_007_199_254_740_993)
-                    // and F64(-9_007_199_254_740_992.0) total exactly 1;
-                    // per-part division would round the integer subtotal
-                    // to f64 first and lose the offset).
-                    let avg = if sum_f == 0.0 {
-                        // Pure-integer fast path (exact i64/BigInt lane).
-                        let (f, sc) = match sum_big {
-                            Some(big) => exact_to_scaled_f64(&big),
-                            None => (sum_i as f64, 1.0),
-                        };
-                        (f / count_f) * sc
-                    } else if sum_i == 0 && sum_big.is_none() {
-                        // Pure-float fast path (nothing to combine); the
-                        // scaled subtotal keeps overflow away.
-                        (sum_f / count_f) * scale
-                    } else {
-                        // Mixed: the float total's integer digits join the
-                        // exact integer subtotal — `BigInt::from_f64(sum_f)`
-                        // (truncating) shifted by the scale exponent, never
-                        // an f64 `sum_f * scale` product that could
-                        // overflow. A non-finite float total (NaN/±inf) has
-                        // no representable integer part: Null. The
-                        // fractional remainder is folded back with float
-                        // precision relative to the scaled numerator.
-                        let Some(int_part) = BigInt::from_f64(sum_f) else {
-                            return QueryValue::Null;
-                        };
-                        let total = sum_big.unwrap_or_else(|| BigInt::from(sum_i))
-                            + (int_part << ((scale.to_bits() >> 52) - 1023));
-                        let (f, sc) = exact_to_scaled_f64(&total);
-                        ((f + sum_f.fract() * (scale / sc)) / count_f) * sc
-                    };
-                    if avg.is_finite() {
-                        QueryValue::F64(avg)
-                    } else {
-                        QueryValue::Null
-                    }
+                    avg_finish(&sum, count)
                 }
             }
             AggState::Min { current } | AggState::Max { current } => current
@@ -612,66 +538,99 @@ impl OwnedScalar {
 // Small helpers — keep the impl above readable.
 // ============================================================================
 
-/// Convert an exact `BigInt` subtotal to `(f64, scale)` with
-/// `value ≈ f * scale`, `scale` a power of two. ONE exact shift instead of
-/// a halving loop: keep the top window so the shifted value stays under
-/// `f64::MAX` (< 2^1024, so ≤ 1023 bits always convert finitely). The
-/// relative error stays at the `f64` rounding level — never the
-/// full-value collapse a raw `to_f64` overflow would produce (§B26).
+/// `5^28` — the odd factor of `10^28`, the maximal `rust_decimal` scale;
+/// the `5^28` multiplier of the common AVG denominator `D = 2^1074 * 5^28`.
+const AVG_POW5_28: u128 = 5u128.pow(28);
+
+/// Common-denominator exponent of the AVG lane: one f64 subnormal ULP.
+const AVG_SHIFT: u64 = 1074;
+
+/// AVG: exact contribution of an integer, in `D = 2^1074 * 5^28` units.
 #[inline]
-fn exact_to_scaled_f64(v: &BigInt) -> (f64, f64) {
-    let shift = v.bits().saturating_sub(1023);
-    let mut cur = v.clone();
-    cur >>= shift;
-    let f = cur.to_f64().unwrap_or(f64::INFINITY);
-    // 2^shift is exact in f64 while shift ≤ 1023; beyond that the scale
-    // itself is unrepresentable and the average finalizes to Null (only
-    // reachable for subtotals above 2^2046 — no representable average
-    // anyway unless the count is astronomically large).
-    let sc = if shift <= 1023 {
-        2.0f64.powi(shift as i32)
+fn avg_units_int(i: i64) -> BigInt {
+    (BigInt::from(i) << AVG_SHIFT) * BigInt::from(AVG_POW5_28)
+}
+
+/// AVG: exact contribution of a `Big` integer, same units.
+#[inline]
+fn avg_units_big(b: &BigInt) -> BigInt {
+    (b << AVG_SHIFT) * BigInt::from(AVG_POW5_28)
+}
+
+/// AVG: exact contribution of a `Dec` value `mantissa / 10^scale`
+/// (`scale ≤ 28`): `mantissa * 2^(1074-s) * 5^(28-s)` — the same `D`
+/// units, no f64 round-trip (fractional decimals stay exact).
+#[inline]
+fn avg_units_dec(d: &Decimal) -> BigInt {
+    let s = d.scale().min(28);
+    (BigInt::from(d.mantissa()) << (AVG_SHIFT - s as u64)) * BigInt::from(5u32).pow(28 - s)
+}
+
+/// AVG: exact contribution of a finite `f64`, in `D` units. Every finite
+/// f64 is `m * 2^(exp-1075)` (normals, `m` with implicit bit) or `frac *
+/// 2^-1074` (subnormals), so `f * 2^1074` is an exact integer; times
+/// `5^28` lands on the common denominator.
+#[inline]
+fn avg_units_f64(f: f64) -> BigInt {
+    let bits = f.to_bits();
+    let exp = ((bits >> 52) & 0x7FF) as i64;
+    let frac = bits & ((1u64 << 52) - 1);
+    let units = if exp == 0 {
+        BigInt::from(frac)
     } else {
-        f64::INFINITY
+        BigInt::from(frac | (1u64 << 52)) << (exp - 1) as u64
     };
-    (f, sc)
-}
-
-/// Avg: fold one exact integer into the exact subtotal (i64 fast path,
-/// exact BigInt on overflow) — mirrors `Sum`'s integer handling; never
-/// touches the float subtotal.
-#[inline]
-fn avg_add_int(sum_i: &mut i64, sum_big: &mut Option<BigInt>, i: i64) {
-    if let Some(big) = sum_big {
-        *big += i;
-    } else if let Some(new_sum) = sum_i.checked_add(i) {
-        *sum_i = new_sum;
+    let units = units * BigInt::from(AVG_POW5_28);
+    if bits >> 63 == 1 {
+        -units
     } else {
-        *sum_big = Some(BigInt::from(*sum_i) + i);
+        units
     }
 }
 
-/// Avg: add one float contribution to the scaled float subtotal. Invariant:
-/// `sum_f = Σ f_k / scale`. If adding the new value at the current scale
-/// would overflow to ±inf, halve the running subtotal and double `scale` —
-/// halving is exact for binary floats and the contribution `f / scale`
-/// halves with it, preserving the invariant. Subsequent inputs are divided
-/// by the (larger) scale, keeping the total finite without a representable
-/// quotient being lost. Non-finite inputs propagate as before and still
-/// finalize to Null.
+/// AVG: fold one float contribution. Non-finite input poisons the
+/// aggregate (result Null at `finish`); finite values feed the exact
+/// total and count.
 #[inline]
-fn avg_push_float(sum_f: &mut f64, scale: &mut f64, value: f64) {
-    let f = value;
+fn avg_step_float(sum: &mut BigInt, count: &mut u64, nonfinite: &mut bool, f: f64) {
     if f.is_finite() {
-        while sum_f.is_finite() && !(*sum_f + f / *scale).is_finite() {
-            *sum_f *= 0.5;
-            *scale *= 2.0;
-        }
+        *sum += avg_units_f64(f);
+        *count += 1;
+    } else {
+        *nonfinite = true;
     }
-    *sum_f += f / *scale;
+}
+
+/// AVG `finish`: the mean `sum / (count * 5^28)` is exact in f64
+/// subnormal-ULP units; round it ONCE to nearest, ties to even (#2667).
+fn avg_finish(sum: &BigInt, count: u64) -> QueryValue {
+    // Any f64/i64/Dec mean stays below 2^2228 units; an arbitrary Big adds
+    // only the largest input's width plus fixed overhead.
+    let m = sum.magnitude();
+    let den = num_bigint::BigUint::from(count) * AVG_POW5_28;
+    let shift = (m / &den).bits().saturating_sub(53);
+    if shift > 2045 {
+        return QueryValue::Null;
+    }
+    let den = den << shift;
+    let q = m / &den;
+    let twice = (m - &q * &den) << 1usize;
+    let rounded = q.to_u64().expect("significand fits u64")
+        + u64::from(twice > den || (twice == den && q.bit(0)));
+    let bits = (shift << 52) + rounded;
+    if bits >= f64::INFINITY.to_bits() {
+        return QueryValue::Null;
+    }
+    let bits = if sum.sign() == Sign::Minus {
+        bits | (1u64 << 63)
+    } else {
+        bits
+    };
+    QueryValue::F64(f64::from_bits(bits))
 }
 
 /// Extract a numeric `f64` from a materialised `InnerValue` leaf for the
-/// Sum/Avg container fallback. Only `Dec`/`Big` produce a value; all other
+/// Sum container fallback. Only `Dec`/`Big` produce a value; all other
 /// leaves (containers, Null, Str, Bool, Bin) return `None` and contribute
 /// nothing — matching the pre-existing behaviour where non-numeric fields
 /// were silently skipped.
