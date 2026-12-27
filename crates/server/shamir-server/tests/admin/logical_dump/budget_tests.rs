@@ -182,6 +182,37 @@ fn walk_artifact(path: &Path) -> FrameWalk {
     }
 }
 
+/// Failure report for an import that ran past its budget: names the budget
+/// and the phase the driver's active-phase register captured (or that the
+/// run was between phases). Extracted from the failure path so the report
+/// itself is testable without running an import to a timeout.
+fn import_timeout_report(budget: Duration, active: Option<&str>) -> String {
+    let phase = active.unwrap_or("between import phases");
+    format!("import phase exceeded its {budget:?} budget while running the '{phase}' phase")
+}
+
+/// The timeout report of [`run_streaming_budget_checks`] must name the phase
+/// the driver was running when the budget ran out (read from the driver's
+/// active-phase register), and say so explicitly when it fired between
+/// phases — not only the total budget.
+#[test]
+fn import_timeout_report_names_the_running_phase() {
+    let report = import_timeout_report(Duration::from_secs(60), Some("validate"));
+    assert!(
+        report.contains("60s"),
+        "report must name the budget: {report}"
+    );
+    assert!(
+        report.contains("'validate'"),
+        "report must name the running phase: {report}"
+    );
+    let between = import_timeout_report(Duration::from_secs(600), None);
+    assert!(
+        between.contains("between import phases"),
+        "a register miss must be said, not guessed: {between}"
+    );
+}
+
 /// Per-phase time caps of one streaming budget run.
 struct PhaseCaps {
     build: Duration,
@@ -308,20 +339,27 @@ fn run_streaming_budget_checks(
             // The import driver's end-of-phase line never prints for the
             // phase the timeout killed, so name the phase the register
             // captured at its start (see docs dev-artifacts design
-            // flake-failure-logs.md, the streaming budget row).
-            let active = logical_import::active_import_phase()
-                .map(|phase| phase.to_string())
-                .unwrap_or_else(|| "between import phases".to_string());
+            // flake-failure-logs.md, the streaming budget row). The report
+            // itself is pinned by
+            // `import_timeout_report_names_the_running_phase`.
+            let active = logical_import::active_import_phase();
             guard.mark("import budget exceeded");
-            guard.note("active_import_phase", active.clone());
-            panic!(
-                "import phase exceeded its {:?} budget while running the '{active}' phase",
-                caps.import
-            )
+            guard.note(
+                "active_import_phase",
+                active.unwrap_or("between import phases").to_string(),
+            );
+            panic!("{}", import_timeout_report(caps.import, active))
         })
         .unwrap();
     let import_elapsed = phase.elapsed();
     guard.mark("import done");
+    // The driver's own slowest-phase note (reset at this attempt's preflight
+    // begin), so the assertion names the slow INTERNAL import phase, not the
+    // outer test phases.
+    let slowest = logical_import::slowest_import_phase()
+        .map_or("none completed".to_string(), |(phase, ms)| {
+            format!("{phase} at {ms} ms")
+        });
     println!(
         "LOGICAL_DUMP_PHASE phase=import elapsed_ms={} bytes={} items={}",
         import_elapsed.as_millis(),
@@ -330,7 +368,7 @@ fn run_streaming_budget_checks(
     );
     assert!(
         import_elapsed <= caps.import,
-        "import phase elapsed {:?} exceeded its {:?} budget",
+        "import phase elapsed {:?} exceeded its {:?} budget; slowest import phase: {slowest}",
         import_elapsed,
         caps.import
     );

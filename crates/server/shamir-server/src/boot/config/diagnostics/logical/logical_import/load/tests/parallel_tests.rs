@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::{ShamirDb, SystemStoreConfig};
@@ -16,10 +17,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::super::LogicalImportError;
 use super::super::parallel::{
-    logical_value_bytes_for_test, max_unsent_bytes_for_test, record_item_bytes_for_test,
-    run_inner_for_test,
+    chunks_in_flight_for_test, logical_value_bytes_for_test, max_unsent_bytes_for_test,
+    record_item_bytes_for_test, run_inner_for_test, ActiveNames, RunCounters,
 };
 use super::super::record::check_record_order;
+use super::super::stage_load::counter_fields_for_test;
 
 fn key(seed: u8) -> Vec<u8> {
     // 16-byte record ids whose low byte carries the ordering; the leading
@@ -168,6 +170,7 @@ async fn unsent_buffer_budget_bounds_many_repository_remainders() {
         VALUE_BYTES,
         None,
     );
+    let counters = RunCounters::default();
 
     let loaded = run_inner_for_test(
         &home,
@@ -176,6 +179,7 @@ async fn unsent_buffer_budget_bounds_many_repository_remainders() {
         &CancellationToken::new(),
         32 * 1024 * 1024,
         None,
+        &counters,
     )
     .await
     .unwrap();
@@ -184,18 +188,16 @@ async fn unsent_buffer_budget_bounds_many_repository_remainders() {
         (REPOSITORIES * RECORDS_PER_REPOSITORY) as u64,
         "all small repository records loaded"
     );
-    let largest_record = RecordItem {
-        repository: repositories[0].clone(),
-        table: "rows".into(),
-        raw_key: vec![0; 16],
-        value: LogicalValue::Bin(vec![0; VALUE_BYTES]),
-    };
-    let largest_record_charge = record_item_bytes_for_test(&largest_record) as u64;
+    let flush_visits = counters.flush_visits.load(Ordering::Relaxed);
     assert!(
-        loaded.peak_unsent_bytes <= max_unsent_bytes_for_test() as u64 + largest_record_charge,
-        "unsent peak {} exceeds budget plus largest record {}",
+        (1..=REPOSITORIES as u64).contains(&flush_visits),
+        "flush visits {flush_visits} outside 1..={REPOSITORIES}"
+    );
+    assert!(
+        loaded.peak_unsent_bytes <= max_unsent_bytes_for_test() as u64,
+        "unsent peak {} exceeds budget {}",
         loaded.peak_unsent_bytes,
-        largest_record_charge
+        max_unsent_bytes_for_test()
     );
     let large_root = tempfile::tempdir().unwrap();
     let large_repositories = &repositories[..1];
@@ -214,6 +216,7 @@ async fn unsent_buffer_budget_bounds_many_repository_remainders() {
         0,
         Some(large_value),
     );
+    let large_counters = RunCounters::default();
     let large_loaded = run_inner_for_test(
         &large_home,
         "app",
@@ -221,6 +224,7 @@ async fn unsent_buffer_budget_bounds_many_repository_remainders() {
         &CancellationToken::new(),
         32 * 1024 * 1024,
         None,
+        &large_counters,
     )
     .await
     .unwrap();
@@ -268,6 +272,7 @@ async fn closed_worker_queue_preserves_record_too_large_cause() {
         &CancellationToken::new(),
         128 * 1024,
         None,
+        &RunCounters::default(),
     )
     .await
     .err()
@@ -275,6 +280,215 @@ async fn closed_worker_queue_preserves_record_too_large_cause() {
     assert!(
         matches!(error, LogicalImportError::RecordTooLarge { .. }),
         "worker's typed failure must win over queue state, got {error:?}"
+    );
+}
+
+/// RED (#2757): the active-name list must hold each repository at most once,
+/// drop it as soon as its buffer is sent, and hand out its whole content on
+/// a flush — a stale entry would make every later flush revisit blocks that
+/// were already sent.
+#[test]
+fn active_names_stay_unique_and_leave_on_send() {
+    let mut active = ActiveNames::for_test();
+    // Two blocks of the same repository: still one entry.
+    active.mark("main");
+    active.mark("main");
+    assert_eq!(active.len(), 1);
+    assert!(active.contains("main"));
+    // The buffer left in a chunk: the name must leave immediately.
+    active.clear("main");
+    assert_eq!(active.len(), 0);
+    assert!(!active.contains("main"));
+    // A flush takes every listed name and empties the list.
+    active.mark("a");
+    active.mark("b");
+    let taken = active.take();
+    assert_eq!(taken.len(), 2);
+    assert_eq!(active.len(), 0);
+}
+
+/// RED (#2758): the projected byte threshold flushes BEFORE the incoming row
+/// joins the buffer, so a single oversized row forms its own chunk directly
+/// and valid sub-chunk rows are never split or lost.
+#[tokio::test]
+async fn oversized_row_forms_its_own_chunk_and_valid_inputs_load() {
+    let root = tempfile::tempdir().unwrap();
+    let repositories = vec!["main".to_owned()];
+    let home = import_home(root.path(), &repositories).await;
+    let artifact = write_dump(root.path(), &repositories, 3, |writer| {
+        for (ordinal, value_bytes) in [
+            (0, 3 * 1024 * 1024),
+            (1, 3 * 1024 * 1024),
+            (2, 10 * 1024 * 1024),
+        ] {
+            let mut raw_key = vec![0; 16];
+            raw_key[8..].copy_from_slice(&(ordinal as u64).to_be_bytes());
+            writer
+                .write_item(&PortableItem::Record(RecordItem {
+                    repository: "main".into(),
+                    table: "rows".into(),
+                    raw_key,
+                    value: LogicalValue::Bin(vec![0; value_bytes]),
+                }))
+                .unwrap();
+        }
+    });
+    let counters = RunCounters::default();
+    let loaded = run_inner_for_test(
+        &home,
+        "app",
+        &artifact,
+        &CancellationToken::new(),
+        32 * 1024 * 1024,
+        None,
+        &counters,
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded.records, 3, "all rows, including the oversized one");
+    let unprocessed_peak = counters.in_flight_peak.load(Ordering::Relaxed);
+    assert!(
+        unprocessed_peak <= chunks_in_flight_for_test() as u64,
+        "one repository held {unprocessed_peak} unprocessed chunks, above the permit bound"
+    );
+    let oversized = RecordItem {
+        repository: "main".into(),
+        table: "rows".into(),
+        raw_key: vec![0; 16],
+        value: LogicalValue::Bin(vec![0; 10 * 1024 * 1024]),
+    };
+    assert!(
+        loaded.peak_unsent_bytes >= record_item_bytes_for_test(&oversized) as u64,
+        "the oversized row's projected bytes must have been held unsent"
+    );
+    let db = home.get_db("app").unwrap();
+    let table = db.get_table("main", "rows").await.unwrap();
+    assert_eq!(table.count().await.unwrap(), 3);
+}
+
+/// RED (#2758): with the run-ahead bound enforced, one repository streamed
+/// across several full chunks completes — the demultiplexer waits on the
+/// repository's permits instead of flooding the worker queue, and nothing
+/// deadlocks.
+#[tokio::test]
+async fn one_repository_streams_many_full_chunks_without_deadlock() {
+    let root = tempfile::tempdir().unwrap();
+    let repositories = vec!["main".to_owned()];
+    let home = import_home(root.path(), &repositories).await;
+    let artifact = write_round_robin(root.path(), &[vec![("main", 600, 16 * 1024)]]);
+    let counters = RunCounters::default();
+    let loaded = run_inner_for_test(
+        &home,
+        "app",
+        &artifact,
+        &CancellationToken::new(),
+        32 * 1024 * 1024,
+        None,
+        &counters,
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded.records, 600);
+    assert_eq!(
+        counters.active_names_peak.load(Ordering::Relaxed),
+        1,
+        "one repository must hold exactly one active-name entry"
+    );
+    let unprocessed_peak = counters.in_flight_peak.load(Ordering::Relaxed);
+    assert!(
+        unprocessed_peak >= 1,
+        "chunks must actually have been queued for the repository"
+    );
+    assert!(
+        unprocessed_peak <= chunks_in_flight_for_test() as u64,
+        "one repository held {unprocessed_peak} unprocessed chunks, above the permit bound"
+    );
+    let db = home.get_db("app").unwrap();
+    let table = db.get_table("main", "rows").await.unwrap();
+    assert_eq!(table.count().await.unwrap(), 600);
+}
+
+/// RED-guard (#2760): when a worker dies on its typed refusal, later sends
+/// into its closed queue must not mask the typed cause — the worker failure
+/// found at join wins over the closed-queue message — and a second
+/// repository keeps the demultiplexer producing across the death.
+#[tokio::test]
+async fn worker_failure_beats_a_closed_queue_send_across_two_repositories() {
+    let root = tempfile::tempdir().unwrap();
+    let repositories = vec!["main".to_owned(), "second".to_owned()];
+    let home = import_home(root.path(), &repositories).await;
+    // 'main' rows exceed the 128 KiB cap on their own; interleaved with
+    // 'second' rows so chunks of both repositories are in flight.
+    let artifact = write_round_robin(
+        root.path(),
+        &[vec![("main", 60, 160 * 1024), ("second", 40, 16 * 1024)]],
+    );
+    let counters = RunCounters::default();
+    let error = run_inner_for_test(
+        &home,
+        "app",
+        &artifact,
+        &CancellationToken::new(),
+        128 * 1024,
+        None,
+        &counters,
+    )
+    .await
+    .err()
+    .expect("the worker's typed refusal must fail the attempt");
+    assert!(
+        matches!(error, LogicalImportError::RecordTooLarge { .. }),
+        "worker typed failure must win over the closed-queue message, got {error:?}"
+    );
+}
+
+/// RED (#2759): r1's first record is the SECOND record item of the artifact;
+/// its typed refusal must carry the global position 2, not the position 1
+/// that a worker-local counter would report.
+#[tokio::test]
+async fn record_too_large_reports_the_global_artifact_position() {
+    let root = tempfile::tempdir().unwrap();
+    let repositories = vec!["r0".to_owned(), "r1".to_owned()];
+    let home = import_home(root.path(), &repositories).await;
+    let artifact = write_round_robin(
+        root.path(),
+        &[vec![("r0", 1, 150 * 1024), ("r1", 1, 400 * 1024)]],
+    );
+    let error = run_inner_for_test(
+        &home,
+        "app",
+        &artifact,
+        &CancellationToken::new(),
+        200 * 1024,
+        None,
+        &RunCounters::default(),
+    )
+    .await
+    .err()
+    .expect("r1's first record must be refused at the 200 KiB cap");
+    match error {
+        LogicalImportError::RecordTooLarge { position, .. } => {
+            assert_eq!(position, 2, "position must be global over the artifact");
+        }
+        other => panic!("expected RecordTooLarge, got {other:?}"),
+    }
+}
+
+/// RED (#2759): the record_load phase line of a failed parallel attempt
+/// marks every counter unavailable instead of printing zeros that imply no
+/// work happened; a successful attempt still prints the real counters.
+#[test]
+fn parallel_failure_marks_phase_counters_unavailable() {
+    let fields = counter_fields_for_test(None);
+    for name in ["records", "commits", "peak_bytes", "peak_unsent_bytes"] {
+        assert!(
+            fields.contains(&format!("{name}=unavailable")),
+            "'{fields}' must mark {name} unavailable"
+        );
+    }
+    assert_eq!(
+        counter_fields_for_test(Some((7, 2, 4096, 1024))),
+        "records=7 commits=2 peak_bytes=4096 peak_unsent_bytes=1024"
     );
 }
 
@@ -304,24 +518,17 @@ async fn import_home(root: &Path, repositories: &[String]) -> ShamirDb {
     home
 }
 
-fn write_records(
-    root: &Path,
-    repositories: &[String],
-    records_per_repository: usize,
-    value_bytes: usize,
-    value: Option<LogicalValue>,
-) -> PathBuf {
-    let path = root.join("records.mpack");
+fn dump_header(repositories: &[String], record_count: u64) -> LogicalDumpHeader {
     let counts = SectionKind::ORDERED.map(|section| SectionInventory {
         section,
         expected_items: Some(match section {
             SectionKind::Database => 1,
             SectionKind::Repositories | SectionKind::Tables => repositories.len() as u64,
-            SectionKind::Records => (repositories.len() * records_per_repository) as u64,
+            SectionKind::Records => record_count,
             _ => 0,
         }),
     });
-    let header = LogicalDumpHeader {
+    LogicalDumpHeader {
         format_version: 1,
         required_features: Vec::new(),
         source_storage_epoch: None,
@@ -342,7 +549,19 @@ fn write_records(
         },
         encryption: EncryptionMode::None,
         sections: counts.to_vec(),
-    };
+    }
+}
+
+/// Write a records-only artifact; `write_records_section` emits the Records
+/// section items.
+fn write_dump(
+    root: &Path,
+    repositories: &[String],
+    record_count: u64,
+    mut write_records_section: impl FnMut(&mut DumpWriter<File>),
+) -> PathBuf {
+    let path = root.join("records.mpack");
+    let header = dump_header(repositories, record_count);
     let mut writer = DumpWriter::new(File::create(&path).unwrap(), header).unwrap();
     for section in SectionKind::ORDERED {
         writer.start_section(section).unwrap();
@@ -390,28 +609,77 @@ fn write_records(
                         .unwrap();
                 }
             }
-            SectionKind::Records => {
-                for repository in repositories {
-                    for ordinal in 0..records_per_repository {
-                        let mut raw_key = vec![0; 16];
-                        raw_key[8..].copy_from_slice(&(ordinal as u64).to_be_bytes());
-                        writer
-                            .write_item(&PortableItem::Record(RecordItem {
-                                repository: repository.clone(),
-                                table: "rows".into(),
-                                raw_key,
-                                value: value.clone().unwrap_or_else(|| {
-                                    LogicalValue::Bin(vec![ordinal as u8; value_bytes])
-                                }),
-                            }))
-                            .unwrap();
-                    }
-                }
-            }
+            SectionKind::Records => write_records_section(&mut writer),
             _ => {}
         }
         writer.end_section().unwrap();
     }
     writer.finish().unwrap();
     path
+}
+
+fn write_records(
+    root: &Path,
+    repositories: &[String],
+    records_per_repository: usize,
+    value_bytes: usize,
+    value: Option<LogicalValue>,
+) -> PathBuf {
+    let record_count = (repositories.len() * records_per_repository) as u64;
+    write_dump(root, repositories, record_count, |writer| {
+        for repository in repositories {
+            for ordinal in 0..records_per_repository {
+                let mut raw_key = vec![0; 16];
+                raw_key[8..].copy_from_slice(&(ordinal as u64).to_be_bytes());
+                writer
+                    .write_item(&PortableItem::Record(RecordItem {
+                        repository: repository.clone(),
+                        table: "rows".into(),
+                        raw_key,
+                        value: value
+                            .clone()
+                            .unwrap_or_else(|| LogicalValue::Bin(vec![ordinal as u8; value_bytes])),
+                    }))
+                    .unwrap();
+            }
+        }
+    })
+}
+
+/// Phases of `(repository, record count, value bytes)` written strictly
+/// round-robin within each phase, so several repositories accumulate unsent
+/// bytes at the same time — the shape the shared budget flush reacts to.
+fn write_round_robin(root: &Path, phases: &[Vec<(&str, usize, usize)>]) -> PathBuf {
+    let mut repositories: Vec<String> = Vec::new();
+    let mut record_count = 0u64;
+    for phase in phases {
+        for (repository, count, _) in phase {
+            if !repositories.iter().any(|name| name == repository) {
+                repositories.push((*repository).to_owned());
+            }
+            record_count += *count as u64;
+        }
+    }
+    write_dump(root, &repositories, record_count, |writer| {
+        for phase in phases {
+            let rounds = phase.iter().map(|(_, count, _)| *count).max().unwrap_or(0);
+            for round in 0..rounds {
+                for (repository, count, value_bytes) in phase {
+                    if round >= *count {
+                        continue;
+                    }
+                    let mut raw_key = vec![0; 16];
+                    raw_key[8..].copy_from_slice(&(round as u64).to_be_bytes());
+                    writer
+                        .write_item(&PortableItem::Record(RecordItem {
+                            repository: (*repository).to_owned(),
+                            table: "rows".into(),
+                            raw_key,
+                            value: LogicalValue::Bin(vec![0; *value_bytes]),
+                        }))
+                        .unwrap();
+                }
+            }
+        }
+    })
 }

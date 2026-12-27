@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::io::Read;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -42,6 +43,11 @@ pub(crate) struct Preflight {
     /// input is proven unchanged between here and there (full import:
     /// `verify_input_unchanged`; idempotent retry: the receipt digest).
     pub(crate) records: BTreeMap<String, RecordSummary>,
+    /// Whole-artifact SHA-256 over exactly the bytes the inventory stream
+    /// consumed. The driver rereads the artifact after validation and
+    /// refuses on a difference: an artifact swapped in after the load's
+    /// input re-verification must never be receipted or published.
+    pub(crate) artifact_sha256: String,
 }
 
 /// Streaming per-table summary of one side of the validate comparison:
@@ -117,7 +123,11 @@ impl Preflight {
             .map_err(|error| verification_error(error, cancel))?;
         check_header(&report.header, args)?;
         let mut inventory = Inventory::default();
-        let file = open_source_file(input)?;
+        let mut hasher = Sha256::new();
+        let file = HashingRead {
+            inner: open_source_file(input)?,
+            hasher: &mut hasher,
+        };
         let mut reader = DumpReader::new(CancelledRead::new(file, cancel.clone()))
             .map_err(|e| artifact(e, cancel))?;
         let mut records = 0u64;
@@ -154,12 +164,34 @@ impl Preflight {
                 }
             }
         }
+        drop(reader);
         if report.header.scope.schema_only && records > 0 {
             return Err(LogicalImportError::Preflight(
                 "schema-only artifact carries record items".into(),
             ));
         }
-        inventory.finish(report, record_summaries)
+        // The hashing borrow ends with the reader (dropped with the loop's
+        // last item); the digest covers exactly the bytes the stream read.
+        let artifact_sha256 = super::super::driver::hex(&hasher.finalize());
+        let preflight = inventory.finish(report, record_summaries, artifact_sha256)?;
+        Ok(preflight)
+    }
+}
+
+/// Reader wrapper that hashes every byte the inventory stream consumes, so
+/// the whole-artifact digest exists without a further read pass.
+struct HashingRead<'a, R: Read> {
+    inner: R,
+    hasher: &'a mut Sha256,
+}
+
+impl<R: Read> Read for HashingRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        if read > 0 {
+            self.hasher.update(&buf[..read]);
+        }
+        Ok(read)
     }
 }
 
@@ -290,6 +322,7 @@ impl Inventory {
         self,
         report: DumpReport,
         records: BTreeMap<String, RecordSummary>,
+        artifact_sha256: String,
     ) -> Result<Preflight, LogicalImportError> {
         let database = self
             .database
@@ -332,6 +365,7 @@ impl Inventory {
             identities: self.identities,
             access,
             records,
+            artifact_sha256,
         })
     }
 }

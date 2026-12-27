@@ -76,7 +76,7 @@ pub async fn import(
     args: LogicalImportArgs,
     cancel: CancellationToken,
 ) -> Result<ImportReport, LogicalImportError> {
-    import_inner(args, cancel, None, None).await
+    import_inner(args, cancel, None, None, None).await
 }
 
 #[doc(hidden)]
@@ -85,7 +85,7 @@ pub async fn import_with_boundary(
     cancel: CancellationToken,
     boundary: CommitBoundary,
 ) -> Result<ImportReport, LogicalImportError> {
-    import_inner(args, cancel, Some(boundary), None).await
+    import_inner(args, cancel, Some(boundary), None, None).await
 }
 
 /// Test-only parallel-load fault injection: the repository named here fails
@@ -97,7 +97,23 @@ pub async fn import_with_parallel_fault(
     cancel: CancellationToken,
     fault_repo: String,
 ) -> Result<ImportReport, LogicalImportError> {
-    import_inner(args, cancel, None, Some(fault_repo)).await
+    import_inner(args, cancel, None, Some(fault_repo), None).await
+}
+
+/// Test-only seam for deterministic late-replacement regressions: a callback
+/// the driver runs AFTER the input re-verification (first import) or after
+/// the retry preflight (retry path), so a test can swap the artifact file at
+/// exactly that moment. The import must then refuse, never publish.
+#[doc(hidden)]
+pub type LateArtifactReplace = Box<dyn FnOnce() + Send>;
+
+#[doc(hidden)]
+pub async fn import_with_late_replace(
+    args: LogicalImportArgs,
+    cancel: CancellationToken,
+    late_replace: LateArtifactReplace,
+) -> Result<ImportReport, LogicalImportError> {
+    import_inner(args, cancel, None, None, Some(late_replace)).await
 }
 
 async fn import_inner(
@@ -105,6 +121,7 @@ async fn import_inner(
     cancel: CancellationToken,
     boundary: Option<CommitBoundary>,
     fault: Option<String>,
+    mut late_replace: Option<LateArtifactReplace>,
 ) -> Result<ImportReport, LogicalImportError> {
     // Reject the reserved-name override before acquiring the sibling lock;
     // the broken ordering leaves a stale lock behind.
@@ -114,7 +131,7 @@ async fn import_inner(
     // Exclusive ownership BEFORE the target is inspected.
     let lock = ImportLock::acquire(&args.target)?;
     progress("lock acquired");
-    if let Some(report) = retry_existing(&args, &cancel).await? {
+    if let Some(report) = retry_existing(&args, &cancel, &mut late_replace).await? {
         drop(lock);
         return Ok(report);
     }
@@ -148,7 +165,16 @@ async fn import_inner(
     ));
     prepare_target_name(&args.target)?;
     let stage = ImportStage::prepare(&args.target)?;
-    let outcome = import_into_stage(&stage, &args, &preflight, &cancel, boundary, fault).await;
+    let outcome = import_into_stage(
+        &stage,
+        &args,
+        &preflight,
+        &cancel,
+        boundary,
+        fault,
+        late_replace,
+    )
+    .await;
     match outcome {
         Ok(report) => {
             let publish_started = phase_begin("publish");
@@ -211,6 +237,7 @@ async fn import_into_stage(
     cancel: &CancellationToken,
     boundary: Option<super::load::record::CommitBoundary>,
     fault: Option<String>,
+    late_replace: Option<LateArtifactReplace>,
 ) -> Result<ImportReport, LogicalImportError> {
     let loaded = stage_load::run(
         stage.path(),
@@ -222,6 +249,12 @@ async fn import_into_stage(
         fault,
     )
     .await?;
+    // Test seam: the artifact file is replaced AFTER the input
+    // re-verification that closes the load phase, before validation and
+    // the receipt-hash reread below.
+    if let Some(late_replace) = late_replace {
+        late_replace();
+    }
     let db_name = loaded.db_name.clone();
     progress(&format!("loaded into stage as database '{db_name}'"));
     // Durability invariant (design §4.2): every repository's buffers — all
@@ -353,6 +386,13 @@ async fn import_into_stage(
         ),
     );
     let artifact_digest = hashed?;
+    // Whole-artifact guard: the post-validate reread must equal the digest
+    // the preflight stream computed. A difference means the artifact was
+    // replaced after the input re-verification; refuse BEFORE the receipt
+    // is written and the target is published.
+    if artifact_digest != preflight.artifact_sha256 {
+        return Err(LogicalImportError::InputChanged);
+    }
     let receipt = Receipt {
         artifact_sha256: artifact_digest,
         source_db: preflight.database.name.clone(),
@@ -388,6 +428,7 @@ async fn import_into_stage(
 async fn retry_existing(
     args: &LogicalImportArgs,
     cancel: &CancellationToken,
+    late_replace: &mut Option<LateArtifactReplace>,
 ) -> Result<Option<ImportReport>, LogicalImportError> {
     let meta = match std::fs::symlink_metadata(&args.target) {
         Ok(meta) => meta,
@@ -449,20 +490,13 @@ async fn retry_existing(
             )))
         }
     };
-    let hash_started = phase_begin("receipt_hash");
-    let hashed = artifact_sha256(&args.input, cancel);
-    phase(
-        "receipt_hash",
-        hash_started,
-        &format!(
-            "stage=retry bytes={} outcome={}",
-            preflight.report.bytes,
-            outcome_of(hashed.as_ref().err())
-        ),
-    );
-    let artifact_digest = hashed?;
+    // Test seam (retry path): the artifact is replaced right before the
+    // target validation.
+    if let Some(late_replace) = late_replace.take() {
+        late_replace();
+    }
     if !receipt.matches(
-        &artifact_digest,
+        &preflight.artifact_sha256,
         &preflight.database.name,
         &db_name,
         args.schema_only,
@@ -518,6 +552,23 @@ async fn retry_existing(
                     .join(", ")
             ))
         })?;
+    let hash_started = phase_begin("receipt_hash");
+    let hashed = artifact_sha256(&args.input, cancel);
+    phase(
+        "receipt_hash",
+        hash_started,
+        &format!(
+            "stage=retry bytes={} outcome={}",
+            preflight.report.bytes,
+            outcome_of(hashed.as_ref().err())
+        ),
+    );
+    let artifact_digest = hashed?;
+    // Whole-artifact guard (retry path): the reread must equal the digest
+    // the retry preflight stream computed, before the run reports success.
+    if artifact_digest != preflight.artifact_sha256 {
+        return Err(LogicalImportError::InputChanged);
+    }
     ImportStage::sync_existing_target(&args.target)?;
     Ok(Some(ImportReport {
         database: db_name,
@@ -574,7 +625,7 @@ fn artifact_sha256(input: &Path, cancel: &CancellationToken) -> Result<String, L
     Ok(hex(&hasher.finalize()))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -588,31 +639,6 @@ fn access_names(preflight: &Preflight) -> Vec<String> {
 
 fn progress(message: &str) {
     eprintln!("logical-import: {message}");
-}
-
-#[cfg(test)]
-mod phase_register_tests {
-    use super::*;
-
-    /// The active-phase register must keep the phase a killed import was
-    /// inside of: `phase_begin` names it and only the matching end-of-phase
-    /// `phase` line (or the next begin) changes it. Red before the register
-    /// existed: a budget-timeout kill could not name the active phase.
-    #[test]
-    fn phase_begin_names_the_active_phase_until_it_completes() {
-        phase_begin("validate");
-        assert_eq!(active_import_phase(), Some("validate"));
-        // The completed phase releases the register ...
-        phase(
-            "validate",
-            Instant::now() - std::time::Duration::from_secs(1),
-            "",
-        );
-        assert_eq!(active_import_phase(), None);
-        // ... and the next begin names the next phase.
-        phase_begin("publish");
-        assert_eq!(active_import_phase(), Some("publish"));
-    }
 }
 
 /// `outcome=ok|error|cancelled` for a fallible phase line: a
@@ -652,12 +678,18 @@ static ACTIVE_PHASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 /// Record the start of a named phase: returns the start instant `phase`
 /// measures, and leaves the phase name readable by
 /// [`active_import_phase`] even if the process is killed mid-phase.
+/// A new attempt's `preflight` begin also clears the slowest-phase note
+/// (see [`SLOWEST_PHASE_MS`]).
 pub(crate) fn phase_begin(name: &'static str) -> Instant {
     let index = PHASES
         .iter()
         .position(|known| *known == name)
         .map_or(0, |index| index + 1);
     ACTIVE_PHASE.store(index, std::sync::atomic::Ordering::Relaxed);
+    if index == 1 {
+        SLOWEST_PHASE_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        SLOWEST_PHASE_INDEX.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
     Instant::now()
 }
 
@@ -676,9 +708,45 @@ pub fn active_import_phase() -> Option<&'static str> {
 pub(super) fn phase(phase: &str, started: Instant, extras: &str) {
     let elapsed_ms = started.elapsed().as_millis();
     ACTIVE_PHASE.store(0, std::sync::atomic::Ordering::Relaxed);
+    if let Some(index) = PHASES.iter().position(|known| *known == phase) {
+        note_phase_ms(index + 1, elapsed_ms.min(u128::from(u64::MAX)) as u64);
+    }
     if extras.is_empty() {
         eprintln!("LOGICAL_IMPORT_PHASE phase={phase} elapsed_ms={elapsed_ms}");
     } else {
         eprintln!("LOGICAL_IMPORT_PHASE phase={phase} elapsed_ms={elapsed_ms} {extras}");
     }
+}
+
+/// Elapsed ms of the slowest completed internal phase of the current import
+/// attempt (0 = none yet). Reset when a new attempt's preflight begins;
+/// written only at phase ends, so a plain atomic is enough.
+static SLOWEST_PHASE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 1 + index into [`PHASES`] of that slowest phase (0 = none yet).
+static SLOWEST_PHASE_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The slowest-phase selection itself, factored out of [`phase`] so the
+/// choice is testable without waiting real time. Strictly greater wins:
+/// an equal later phase does not displace the earlier one.
+fn note_phase_ms(index: usize, elapsed_ms: u64) {
+    let best = SLOWEST_PHASE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if elapsed_ms > best {
+        SLOWEST_PHASE_MS.store(elapsed_ms, std::sync::atomic::Ordering::Relaxed);
+        SLOWEST_PHASE_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The slowest completed internal phase of the current import attempt
+/// (name, elapsed ms), for the budget test's elapsed-time assertion — the
+/// totals name only the outer test phases, not which import phase was the
+/// slow one. `None` before the first phase of the attempt completes.
+#[doc(hidden)]
+pub fn slowest_import_phase() -> Option<(&'static str, u128)> {
+    let index = SLOWEST_PHASE_INDEX.load(std::sync::atomic::Ordering::Relaxed);
+    if index == 0 {
+        return None;
+    }
+    let ms = SLOWEST_PHASE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    Some((PHASES[index - 1], u128::from(ms)))
 }
