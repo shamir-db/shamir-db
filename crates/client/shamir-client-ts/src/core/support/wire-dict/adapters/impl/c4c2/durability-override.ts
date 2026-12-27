@@ -244,16 +244,16 @@ export const DURABILITY_OVERRIDE_ADAPTER: WireDictAdapter = {
         // the value first, then rejects with the `decode` class (oracle
         // lines 247-250, 287). Lane #2618: inside a SUCCESS reply (the
         // operator status' `effective`/`stored`) the unknown member is
-        // SKIPPED with its whole value instead — the nesting budget still
-        // counts its containers, and a repeated id stays the `decode` class.
-        // The remaining budget is the skip bound: the containers of the
-        // skipped value charge the same nesting budget the Rust decode pays.
+        // SKIPPED with its whole value instead — the skip bound is the
+        // TOTAL physical ledger (every enclosing container charges
+        // MAX_RAW_WIRE_DEPTH), independent of the graph budget, and a
+        // repeated id stays the `decode` class.
         if (!tolerant) {
-          reader.skipValue(budget, 'DurabilityOverride unknown member');
+          reader.skipUnknownValue('DurabilityOverride unknown member');
           throw new WireStrictError('decode', `DurabilityOverride: unknown member id ${id}`);
         }
         // Lane #2618: a reply skips the unknown member; its repeat refuses.
-        skipUnknownMember(reader, id, budget, 'DurabilityOverride unknown member', seenUnknown);
+        skipUnknownMember(reader, id, 'DurabilityOverride unknown member', seenUnknown);
         continue;
       }
       if (seen[id]!) {

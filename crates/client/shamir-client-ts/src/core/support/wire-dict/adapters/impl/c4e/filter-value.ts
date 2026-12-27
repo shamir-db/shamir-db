@@ -156,6 +156,13 @@ function readSingleMap(reader: StrictReader, what: string, readMember: () => unk
   for (let i = 0; i < count; i += 1) {
     const key = reader.readIdentifier(what);
     if (typeof key === 'bigint' || key < 0) {
+      if (tolerateUnknown && typeof key === 'bigint' && key >= 0n) {
+        // Lane #2618: the Rust `Single<T>` visitor keys are plain u64 — a
+        // member id beyond `Number.MAX_SAFE_INTEGER` is an unknown member in
+        // a reply, skipped whole; the strict read stays `invalid-identifier`.
+        skipUnknownMember(reader, key, what, seenUnknown);
+        continue;
+      }
       identifierError('FilterValue payload keys must be unsigned member ids');
     }
     if (key === 0) {
@@ -166,7 +173,7 @@ function readSingleMap(reader: StrictReader, what: string, readMember: () => unk
       value = readMember();
     } else if (tolerateUnknown) {
       // Lane #2618: a reply skips the unknown member; its repeat refuses.
-      skipUnknownMember(reader, key, budget, what, seenUnknown);
+      skipUnknownMember(reader, key, what, seenUnknown);
     } else {
       // Strict `Single<T>`: an unknown member id is `invalid-identifier`
       // (decoder line 250), NOT a skipped extension.
@@ -219,6 +226,19 @@ function readRefStep(reader: StrictReader, what: string, budget: number, tolerat
   for (let i = 0; i < count; i += 1) {
     const key = reader.readIdentifier(what);
     if (typeof key === 'bigint' || key < 0) {
+      if (tolerateUnknown && typeof key === 'bigint' && key >= 0n) {
+        // Lane #2618: the Rust `RefStepVisitor` keys are plain u64
+        // (`Unsigned(field)`); an unknown member id beyond the safe-integer
+        // range is skipped in a reply, its repeat refuses via the seen-set.
+        skipUnknownMember(reader, key, what, seenUnknown);
+        continue;
+      }
+      if (typeof key === 'bigint') {
+        // STRICT: a bigint key PARSES (plain u64), so the unknown reference
+        // field keeps the Rust `custom("unknown query-reference field")`
+        // class `decode` — never `invalid-identifier`.
+        decodeError(`${what}: unknown query-reference field ${key}`);
+      }
       identifierError(`${what} keys must be unsigned member ids`);
     }
     if (key === 0) {
@@ -232,7 +252,7 @@ function readRefStep(reader: StrictReader, what: string, budget: number, tolerat
       for (let e = 0; e < length; e += 1) steps.push(readRefNavStep(reader, what));
     } else if (tolerateUnknown) {
       // Lane #2618 reply context: the Rust `RefStepVisitor` tolerant arm.
-      skipUnknownMember(reader, key, budget, what, seenUnknown);
+      skipUnknownMember(reader, key, what, seenUnknown);
     } else {
       decodeError(`${what}: unknown query-reference field ${key}`);
     }
@@ -270,7 +290,7 @@ export function readFnCall(reader: StrictReader, budget: number, what: string, t
           const key = payloadReader.readIdentifier(what);
           if (typeof key === 'bigint' || key < 0) {
             if (tolerateUnknown && typeof key === 'bigint' && key >= 0n) {
-              skipUnknownMember(payloadReader, key, budget, what, seenUnknown);
+              skipUnknownMember(payloadReader, key, what, seenUnknown);
               continue;
             }
             identifierError('FnCall payload keys must be unsigned member ids');
@@ -286,9 +306,9 @@ export function readFnCall(reader: StrictReader, budget: number, what: string, t
               args.push(readFilterValueInto(payloadReader, budget - 1, tolerateUnknown));
             }
           } else if (tolerateUnknown) {
-            skipUnknownMember(payloadReader, key, budget, what, seenUnknown);
+            skipUnknownMember(payloadReader, key, what, seenUnknown);
           } else {
-            payloadReader.skipValue(budget, what);
+            payloadReader.skipUnknownValue(what);
           }
         }
         if (name === undefined) {
@@ -314,7 +334,7 @@ export function readFilterExpr(reader: StrictReader, budget: number, what: strin
     const key = reader.readIdentifier(what);
     if (typeof key === 'bigint' || key < 0) {
       if (tolerateUnknown && typeof key === 'bigint' && key >= 0n) {
-        skipUnknownMember(reader, key, budget, what, seenUnknown);
+        skipUnknownMember(reader, key, what, seenUnknown);
         continue;
       }
       identifierError('FilterExpr keys must be unsigned member ids');
@@ -335,9 +355,9 @@ export function readFilterExpr(reader: StrictReader, budget: number, what: strin
       args = items;
     } else if (tolerateUnknown) {
       // Lane #2618: a reply skips the unknown member; its repeat refuses.
-      skipUnknownMember(reader, key, budget, what, seenUnknown);
+      skipUnknownMember(reader, key, what, seenUnknown);
     } else {
-      reader.skipValue(budget, what);
+      reader.skipUnknownValue(what);
     }
   }
   if (!seenOp || !seenArgs) {
@@ -356,7 +376,7 @@ export function readCond(reader: StrictReader, budget: number, what: string, tol
     const key = reader.readIdentifier(what);
     if (typeof key === 'bigint' || key < 0) {
       if (tolerateUnknown && typeof key === 'bigint' && key >= 0n) {
-        skipUnknownMember(reader, key, budget, what, seenUnknown);
+        skipUnknownMember(reader, key, what, seenUnknown);
         continue;
       }
       identifierError('Cond keys must be unsigned member ids');
@@ -370,11 +390,11 @@ export function readCond(reader: StrictReader, budget: number, what: string, tol
       members.set(key, codec.read(reader, codecType, budget - 1, tolerateUnknown));
     } else if (tolerateUnknown) {
       // Lane #2618: a reply skips the unknown member; its repeat refuses.
-      skipUnknownMember(reader, key, budget, what, seenUnknown);
+      skipUnknownMember(reader, key, what, seenUnknown);
     } else {
       // Unknown member id under a PERMISSIVE derived struct: the value is
       // still fully parsed (`IgnoredAny`) and the decode succeeds.
-      reader.skipValue(budget, what);
+      reader.skipUnknownValue(what);
     }
   }
   for (const id of [0, 1, 2]) {

@@ -12,7 +12,7 @@ use crate::read::{OpSlot, RefStep};
 use crate::wire::codec::{wire_decode, wire_encode};
 
 const VECTORS_JSON: &str =
-    include_str!("../../../wire/tests/wire_dictionary/vectors/numeric_vectors.json");
+    include_str!("../../../../wire/tests/wire_dictionary/vectors/numeric_vectors.json");
 const VECTOR_NAME: &str = "typed-reply-describe-table-default-nested-unknown-member";
 
 fn vector_hex(name: &str, field: &str) -> Vec<u8> {

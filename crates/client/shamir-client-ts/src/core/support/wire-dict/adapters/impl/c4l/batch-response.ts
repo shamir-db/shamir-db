@@ -170,7 +170,10 @@ export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
       // refused in every context, never a skippable unknown extension and
       // never read as the retired interner map (lane #2618 round 2).
       if (id === 6) {
-        reader.skipValue(budget, 'BatchResponse tombstoned member');
+        // Fully parsed under the TOTAL physical ledger, then refused (Rust
+        // `IgnoredAny` charges every enclosing container, not the slice
+        // budget).
+        reader.skipUnknownValue('BatchResponse tombstoned member');
         throw decodeError('member 6 (interner_delta) is tombstoned and is not accepted on the wire');
       }
       // Plain derived struct (NO `deny_unknown_fields`): an unknown member
@@ -178,7 +181,7 @@ export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
       if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0 || id >= 7) {
         if (seen.has(id)) throw decodeError(`duplicate member index ${String(id)}`);
         seen.add(id);
-        reader.skipValue(budget, 'BatchResponse unknown member');
+        reader.skipUnknownValue('BatchResponse unknown member');
         continue;
       }
       if (seen.has(id)) throw decodeError(`duplicate member index ${id}`);

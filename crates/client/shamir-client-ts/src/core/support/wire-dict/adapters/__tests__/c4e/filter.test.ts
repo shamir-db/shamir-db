@@ -259,8 +259,11 @@ function frame(id: number, payload: (writer: WireWriter) => void): Uint8Array {
 describe('Filter reply tolerance (lane #2618)', () => {
   it('a reply skips an unknown member of a NESTED variant, strict still refuses it', () => {
     const budget = sliceDepthBudget();
-    // not(21) { filter: eq(0) { field:[1], value:'y', UNKNOWN 9: nil } }:
-    // Frame: 81 15 | member map {0: eq envelope {0: field, value, UNKNOWN 9}}.
+    // not(21) { filter: eq(0) { field:[1], value: {5:'y'}, UNKNOWN 9: nil } }:
+    // Frame: 81 15 | member map {0: eq envelope {0: field, 1: {5: "y"}, 9: nil}}
+    // — the `value` member is the externally tagged `FilterValue`: the
+    // `String` variant is the one-entry map {5: payload}, never the bare
+    // payload scalar (oracle Eq golden `...01 81 05 a1 79`).
     const bytes = frame(21, (writer) => {
       writer.writeMapHeader(1);
       writer.writeUnsigned(0);
@@ -271,6 +274,8 @@ describe('Filter reply tolerance (lane #2618)', () => {
       writer.writeArrayHeader(1);
       writer.writeUnsigned(1);
       writer.writeUnsigned(1);
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(5);
       writer.writeStr('y');
       writer.writeUnsigned(9);
       writer.writeNil();
@@ -283,6 +288,31 @@ describe('Filter reply tolerance (lane #2618)', () => {
     expect(() => FILTER_ADAPTER.read(new StrictReader(bytes), budget)).toThrowError(
       expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
     );
+  });
+
+  it('Filter honors the EXPLICIT tolerance argument over the reader scope', () => {
+    const budget = sliceDepthBudget();
+    // eq(0) { field:[1], value: {5:'y'}, UNKNOWN 9: nil } — canonical frame.
+    const bytes = frame(0, (writer) => {
+      writer.writeMapHeader(3);
+      writer.writeUnsigned(0);
+      writer.writeArrayHeader(1);
+      writer.writeUnsigned(1);
+      writer.writeUnsigned(1);
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(5);
+      writer.writeStr('y');
+      writer.writeUnsigned(9);
+      writer.writeNil();
+    });
+    // EXPLICIT tolerant outside a reply scope: the unknown member skips.
+    expect(FILTER_ADAPTER.read(new StrictReader(bytes), budget, true)).toEqual({
+      variant: 'eq', field: [1n], value: { variant: 'String', value: 'y' },
+    });
+    // EXPLICIT strict inside a reply scope: the unknown member refuses
+    // (the `deny_unknown_fields` rule wins over the inherited reply scope).
+    expect(() => new StrictReader(bytes).inReplyScope((r) => FILTER_ADAPTER.read(r, budget, false)))
+      .toThrowError(expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }));
   });
 
   it('vector_similarity: reply skips an unknown member, its duplicate refuses, strict refuses', () => {
@@ -318,8 +348,11 @@ describe('Filter reply tolerance (lane #2618)', () => {
 
   it('the reply skip bound is the 256-container budget: 256 decode, 257 refuse', () => {
     // The unknown member of the vector_similarity payload carries k nested
-    // containers over a nil leaf; the skip runs under the physical
-    // MAX_SKIP_DEPTH bound, so exactly 256 containers decode and 257 refuse.
+    // containers over a nil leaf; the skip runs under the TOTAL physical
+    // ledger INDEPENDENT of the adapter graph budget, so the budget below
+    // is the real sliceDepthBudget() and the two open maps (the enum
+    // envelope and the payload map) count too: 254 containers decode
+    // (256 total), 255 refuse (257 total).
     const similarity = (containers: number): Uint8Array =>
       frame(25, (writer) => {
         writer.writeMapHeader(4);
@@ -334,8 +367,8 @@ describe('Filter reply tolerance (lane #2618)', () => {
         writer.writeUnsigned(9);
         nestedArrays(writer, containers);
       });
-    expect(() => new StrictReader(similarity(MAX_SKIP_DEPTH)).inReplyScope((r) => FILTER_ADAPTER.read(r, MAX_SKIP_DEPTH))).not.toThrow();
-    expect(() => new StrictReader(similarity(MAX_SKIP_DEPTH + 1)).inReplyScope((r) => FILTER_ADAPTER.read(r, MAX_SKIP_DEPTH)))
+    expect(() => new StrictReader(similarity(MAX_SKIP_DEPTH - 2)).inReplyScope((r) => FILTER_ADAPTER.read(r, budget))).not.toThrow();
+    expect(() => new StrictReader(similarity(MAX_SKIP_DEPTH - 1)).inReplyScope((r) => FILTER_ADAPTER.read(r, budget)))
       .toThrowError(expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }));
   });
 });

@@ -266,13 +266,16 @@ function writeTarget(writer: WireWriter, raw: unknown): void {
  * ordinary nested slice types (`Filter`, `FilterValue`) because the `depth`
  * argument is forwarded untouched to the base codec.
  */
-function filterCodec(): SliceCodec {
+function filterCodec(tolerant?: boolean): SliceCodec {
   const base = sliceCodec();
   return {
     owns: (type: string) => type === FIELD_PATH || base.owns(type),
-    // Lane #2618: the reply scope recurses into the nested slice types.
-    read: (reader: StrictReader, type: string, depth: number) =>
-      type === FIELD_PATH ? readTarget(reader, 'Filter Target') : base.read(reader, type, depth),
+    // Lane #2618: the reply scope (or this frame's EXPLICIT tolerance)
+    // recurses into the nested slice types.
+    read: (reader: StrictReader, type: string, depth: number, frameTolerant?: boolean) =>
+      type === FIELD_PATH
+        ? readTarget(reader, 'Filter Target')
+        : base.read(reader, type, depth, frameTolerant ?? tolerant),
     write: (writer: WireWriter, type: string, value: unknown, depth: number) => {
       if (type === FIELD_PATH) {
         writeTarget(writer, value);
@@ -332,7 +335,7 @@ function readOptionF32(reader: StrictReader): number | null {
  * whole with the remaining budget, and a REPEAT of the same unknown id is
  * still the `decode` class.
  */
-function readVectorSimilarity(reader: StrictReader, budget: number): Record<string, unknown> {
+function readVectorSimilarity(reader: StrictReader, budget: number, tolerant = reader.tolerant): Record<string, unknown> {
   let count: number;
   try {
     count = reader.readStructHeader();
@@ -385,12 +388,12 @@ function readVectorSimilarity(reader: StrictReader, budget: number): Record<stri
         seen.set(4, readOptionF32(reader));
         break;
       default:
-        if (!reader.tolerant) {
+        if (!tolerant) {
           throw new WireStrictError('decode', `Filter.vector_similarity denies the unknown member id ${String(rawKey)}`);
         }
         // Lane #2618: a reply skips the unknown member; its repeat refuses.
         // The RAW key (bigint kept) distinguishes every unknown id.
-        skipUnknownMember(reader, rawKey, budget, 'Filter.vector_similarity unknown member', seenUnknown);
+        skipUnknownMember(reader, rawKey, 'Filter.vector_similarity unknown member', seenUnknown);
         break;
     }
   }
@@ -494,17 +497,20 @@ function writeVectorSimilarity(writer: WireWriter, value: Record<string, unknown
 export const FILTER_ADAPTER: WireDictAdapter = {
   typeName: 'Filter',
 
-  read(reader, budget) {
+  read(reader, budget, tolerant = reader.tolerant) {
     if (budget <= 0) {
       throw new WireStrictError('decode', 'Filter: nested slice depth budget exceeded');
     }
-    const codec = filterCodec();
+    // Lane #2618: the EXPLICIT `tolerant` wins over the reader's reply scope
+    // (a strict frame inside a reply still refuses; a tolerant frame inside
+    // a request still skips).
+    const codec = filterCodec(tolerant);
     const variants: ExternalEnumVariant<Record<string, unknown>>[] = VARIANT_NAMES.map((wire, id) => ({
       id,
       unit: false as const,
       readPayload: (payloadReader: StrictReader): Record<string, unknown> => {
         if (wire === 'vector_similarity') {
-          return { ...readVectorSimilarity(payloadReader, budget) };
+          return { ...readVectorSimilarity(payloadReader, budget, tolerant) };
         }
         const rows = VARIANT_ROWS[wire];
         if (rows === undefined) {
@@ -515,7 +521,7 @@ export const FILTER_ADAPTER: WireDictAdapter = {
         // Rust `Filter` enum carries `#[serde(deny_unknown_fields)]` (filter_type.rs 15).
         // Lane #2618: the reply context (a `Cond` inside a schema-receipt
         // `default`) skips an unknown member instead of refusing it.
-        return readStructPayload(payloadReader, rows, codec, budget - 1, true, `Filter.${wire}`);
+        return readStructPayload(payloadReader, rows, codec, budget - 1, true, `Filter.${wire}`, undefined, tolerant);
       },
     }));
     const decoded = readExternalEnum(reader, variants, 'Filter');

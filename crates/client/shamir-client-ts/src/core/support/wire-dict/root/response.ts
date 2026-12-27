@@ -116,7 +116,7 @@ function readFaultMembers(reader: StrictReader, leaf: boolean, future = false): 
     const code = members.get(0) as string | undefined;
     // Of an unknown code no member is read: its meaning may differ.
     if (future && (slot === undefined || (index !== 0 && code?.startsWith('unknown_fault(')))) {
-      reader.skipValue();
+      reader.skipUnknownValue('WireFault unknown member');
       continue;
     }
     if (slot === undefined) decodeFail('unknown WireFault member');
@@ -300,7 +300,7 @@ function readAsOfVisibilityTimeout(reader: StrictReader): Record<string, unknown
       if (member === undefined) {
         // A derived struct without `deny_unknown_fields`: the value is
         // still fully parsed, then skipped.
-        reader.skipValue(undefined, 'as_of_visibility_timeout member');
+        reader.skipUnknownValue('as_of_visibility_timeout member');
         continue;
       }
       members.set(index, readFaultUnsigned(reader, `as_of_visibility_timeout ${member[1]}`));

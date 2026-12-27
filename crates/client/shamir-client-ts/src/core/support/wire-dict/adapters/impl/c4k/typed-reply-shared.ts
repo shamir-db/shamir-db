@@ -499,7 +499,9 @@ export function readFieldMap(reader: StrictReader, fields: readonly ReplyField[]
     seen.add(id);
     const field = typeof key === 'number' ? fields.find((candidate) => candidate.index === key) : undefined;
     if (field === undefined) {
-      reader.skipValue(depth - 1, what);
+      // The TOTAL physical ledger (`skipUnknownValue`): identical to the
+      // threaded envelope depth, uniform with every other member skip.
+      reader.skipUnknownValue(what);
       continue;
     }
     values.set(field.index, readMember(reader, field, depth - 1));

@@ -52,6 +52,16 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   whole reply; a repeated unknown member id still fails the decode
   (duplicate-field rule), and requests are unchanged.
   Wire-format only; no API changed.
+- TypeScript follow-up: an unknown member whose wire id is a plain u64
+  beyond the JavaScript safe-integer range is now skipped inside a success
+  reply like any other unknown member of a `FilterValue` payload or a
+  query-reference map — previously such a reply failed even though the same
+  id below 2^53 skipped; the strict request read and the duplicate refusal
+  are unchanged. A registered `FieldRuleDto` nested inside a reply now
+  inherits the reply tolerance instead of always decoding strictly, and a
+  `Filter` honors an explicit tolerance: strict inside a reply still
+  refuses, tolerant outside a reply still skips.
+  Wire-format only; no API changed.
 - The shared numeric wire vector for a schema receipt's `default` expression
   recorded a malformed extra `{0: …}` wrapper around the `FilterValue` — a
   form no encoder produces and the decoder refuses. The vector now pins the

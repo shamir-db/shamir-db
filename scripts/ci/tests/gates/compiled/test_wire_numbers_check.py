@@ -177,7 +177,7 @@ class WireNumbers(unittest.TestCase):
         growing a second member) is still refused."""
         base = dictionary([("A", None)])
         base["types"]["Op"]["variants"].append(
-            {"name": "V", "fields": [{"name": "a"}, {"name": "b"}]}
+            {"name": "V", "shape": "newtype", "fields": [{"name": "a"}, {"name": "b"}]}
         )
         head = json.loads(json.dumps(base))
         head["types"]["Op"]["variants"][1]["fields"] = [
@@ -192,9 +192,77 @@ class WireNumbers(unittest.TestCase):
         )
         head["removed"] = {"Op::V": [0, 1]}
         head["types"]["Op"]["variants"][1]["fields"].append({"name": "extra"})
-        self.assertEqual(
+        # A second member means the numbered list is back: the register row
+        # is named, and (new) the numbering checks see the scope again.
+        found = check.compare(base, head)
+        self.assertIn("Op::V: registered as removed but the numbered list is present", found)
+        self.assertIn("Op::V: number 0 was a and now is 0", found)
+        self.assertIn("Op::V: number 1 was b and now is extra", found)
+
+    def test_payload_edge_exception_needs_newtype_typed_untagged_single_field(self):
+        """#2618: the retirement exception holds only for a real newtype
+        edge — the variant declares ``shape: "newtype"`` and carries exactly
+        one field named ``0``, with a type and no explicit
+        ``id``/``numeric_id``.  Every other shape is the numbered list
+        coming back and is refused even though the register row is still
+        there."""
+        edge = {"name": "0", "wire": "0", "type": "RefStep", "serde": []}
+        self.assertTrue(check._is_payload_edge_only({"shape": "newtype", "fields": [edge]}))
+        for variant in (
+            {"shape": "newtype", "fields": [edge, {"name": "extra"}]},  # second member
+            {  # not named 0
+                "shape": "newtype",
+                "fields": [{"name": "payload", "type": "RefStep", "serde": []}],
+            },
+            {"shape": "newtype", "fields": [{"name": "0", "wire": "0", "serde": []}]},
+            {  # explicit id
+                "shape": "newtype",
+                "fields": [{"name": "0", "id": 0, "type": "RefStep", "serde": []}],
+            },
+            {  # explicit numeric_id
+                "shape": "newtype",
+                "fields": [
+                    {"name": "0", "numeric_id": 0, "type": "RefStep", "serde": []}
+                ],
+            },
+            {"shape": "newtype", "fields": []},  # empty
+            {"shape": "struct", "fields": [edge]},  # wrong shape
+            {"shape": "unit", "fields": [edge]},  # wrong shape
+            {"fields": [edge]},  # shape missing
+        ):
+            self.assertFalse(check._is_payload_edge_only(variant), repr(variant))
+
+    def test_untagged_edge_without_type_still_counts_as_coming_back(self):
+        """Negative, compare level: a retired variant holding a single
+        UNTYPED field named ``0`` is not the newtype edge; the register row
+        no longer shields it."""
+        base = dictionary([("A", None)])
+        base["types"]["Op"]["variants"].append(
+            {"name": "V", "shape": "newtype", "fields": [{"name": "a"}, {"name": "b"}]}
+        )
+        head = json.loads(json.dumps(base))
+        head["types"]["Op"]["variants"][1]["fields"] = [{"name": "0"}]
+        head["removed"] = {"Op::V": [0, 1]}
+        found = check.compare(base, head)
+        self.assertIn("Op::V: registered as removed but the numbered list is present", found)
+        self.assertIn("Op::V: number 1 (b) was removed", found)
+
+    def test_numbered_field_in_retired_variant_is_not_exempt(self):
+        """Negative, compare level: an explicit ``numeric_id`` on the single
+        field means the numbered list is back; the exception must not hide
+        it."""
+        base = dictionary([("A", None)])
+        base["types"]["Op"]["variants"].append(
+            {"name": "V", "shape": "newtype", "fields": [{"name": "a"}, {"name": "b"}]}
+        )
+        head = json.loads(json.dumps(base))
+        head["types"]["Op"]["variants"][1]["fields"] = [
+            {"name": "0", "numeric_id": 0, "type": "RefStep", "serde": []}
+        ]
+        head["removed"] = {"Op::V": [0, 1]}
+        self.assertIn(
+            "Op::V: registered as removed but the numbered list is present",
             check.compare(base, head),
-            ["Op::V: registered as removed but the numbered list is present"],
         )
 
     def test_committed_dictionary_is_consistent(self):

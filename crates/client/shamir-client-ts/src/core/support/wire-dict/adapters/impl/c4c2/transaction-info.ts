@@ -239,7 +239,10 @@ export const TRANSACTION_INFO_ADAPTER: WireDictAdapter = {
           throw new WireStrictError('decode', 'TransactionInfo: duplicate member id ' + String(id));
         }
         unknownSeen.add(id);
-        reader.skipValue(budget, 'TransactionInfo unknown member');
+        // The skip bound is the TOTAL physical ledger (every enclosing
+        // container charges MAX_RAW_WIRE_DEPTH), independent of the slice
+        // graph budget.
+        reader.skipUnknownValue('TransactionInfo unknown member');
         continue;
       }
       if (seen[id]!) {

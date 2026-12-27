@@ -66,7 +66,9 @@ def scopes(dictionary):
     register row is retired — its row is checked like a gone list — but the
     variant itself may keep a single typed payload edge (the ``QueryRef``
     newtype edge to ``RefStep``), which the reply closure still follows; the
-    edge carries no live number of its own.
+    edge carries no live number of its own.  A retired variant that comes
+    back with anything but that edge is yielded again, so the numbering
+    checks (and the ``removed`` register finding) see it.
     """
     retired = dictionary.get("removed", {})
     for name, entry in dictionary["types"].items():
@@ -77,7 +79,9 @@ def scopes(dictionary):
             if "fields" not in variant:
                 continue
             scope = "%s::%s" % (name, variant["name"])
-            if scope in retired:
+            if isinstance(retired, dict) and scope in retired and _is_payload_edge_only(
+                variant
+            ):
                 continue
             yield (scope, variant["fields"], variant.get("reserved", []))
 
@@ -240,10 +244,28 @@ def reply_optionality_findings(base, head, base_major, head_major, seeds=()):
     return findings
 
 
-def _is_payload_edge_only(fields):
-    """True for the single newtype payload edge (field ``0``) a retired
-    variant may keep — the ``FilterValue::QueryRef`` -> ``RefStep`` edge."""
-    return len(fields) == 1 and fields[0].get("name") == "0"
+def _is_payload_edge_only(variant):
+    """True for the single newtype payload edge a retired variant may keep
+    — the ``FilterValue::QueryRef`` -> ``RefStep`` edge.
+
+    The variant must declare ``shape: "newtype"`` and carry exactly one
+    UNTAGGED field: named ``0``, carrying a type, and without an explicit
+    ``id``/``numeric_id``.  Anything else (another shape, a second field, a
+    different name, no type, an explicit number) means the numbered list is
+    coming back and must not be exempted.
+    """
+    if variant.get("shape") != "newtype":
+        return False
+    fields = variant.get("fields") or []
+    if len(fields) != 1:
+        return False
+    field = fields[0]
+    return (
+        field.get("name") == "0"
+        and bool(field.get("type"))
+        and "id" not in field
+        and "numeric_id" not in field
+    )
 
 
 def removal_findings(dictionary):
@@ -258,7 +280,7 @@ def removal_findings(dictionary):
             if "fields" not in variant:
                 continue
             scope = "%s::%s" % (name, variant["name"])
-            if scope in registered and _is_payload_edge_only(variant["fields"]):
+            if scope in registered and _is_payload_edge_only(variant):
                 # Lane #2618: a retired variant keeps its single typed
                 # newtype payload edge (``QueryRef`` -> ``RefStep``); that
                 # is not the numbered list coming back.

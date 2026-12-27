@@ -760,7 +760,8 @@ export function readSliceValue(reader: StrictReader, type: string, depth: number
     return reader.inReplyScope((r) => readSliceValue(r, type, depth));
   }
   if (isSliceAdapter(type)) {
-    return getAdapter(type).read(reader, depth);
+    // Lane #2618: the EXPLICIT tolerance reaches the adapter (strict frame in a reply still refuses).
+    return getAdapter(type).read(reader, depth, tolerant);
   }
   const enumVariants = Object.hasOwn(ENUMS, type) ? ENUMS[type] : undefined;
   if (enumVariants !== undefined) {

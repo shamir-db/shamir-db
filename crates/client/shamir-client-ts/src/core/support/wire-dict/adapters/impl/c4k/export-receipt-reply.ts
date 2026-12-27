@@ -224,7 +224,7 @@ function readOpKindRecord(
     } else {
       if (unknownSeen.has(member)) throw decodeError(`${what} duplicate member ${member}`);
       unknownSeen.add(member);
-      reader.skipValue(depth - 1, what);
+      reader.skipUnknownValue(what);
     }
   }
   if (opKind === undefined || payload === undefined) throw decodeError(`${what} incomplete`);
@@ -443,7 +443,7 @@ function readDescribeFunctionState(reader: StrictReader, what: string, depth: nu
     } else {
       if (unknownSeen.has(member)) throw decodeError(`${what} duplicate member ${member}`);
       unknownSeen.add(member);
-      reader.skipValue(depth - 1, what);
+      reader.skipUnknownValue(what);
     }
   }
   if (kind === 0 && first === undefined && second === undefined) return { kind: 'loaded' };
@@ -637,7 +637,7 @@ export function readListDirectoryReply(reader: StrictReader, depth: number): Rec
     } else {
       if (unknownSeen.has(member)) throw decodeError(`list directory receipt duplicate member ${member}`);
       unknownSeen.add(member);
-      reader.skipValue(depth - 1, 'list directory receipt');
+      reader.skipUnknownValue('list directory receipt');
     }
   }
   if (tag === undefined || entries === undefined) throw decodeError('incomplete list directory receipt');

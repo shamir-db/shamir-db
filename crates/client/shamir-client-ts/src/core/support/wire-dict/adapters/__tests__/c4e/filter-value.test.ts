@@ -385,9 +385,12 @@ describe('FilterValue reply tolerance (lane #2618)', () => {
 
   it('the reply skip bound is the 256-container budget: 256 decode, 257 refuse', () => {
     // The unknown member 9 of a FieldRef Single payload carries k nested
-    // containers over a nil leaf; `readSingleMap` bounds the skip by the
-    // adapter `budget`, so with budget = MAX_SKIP_DEPTH exactly 256
-    // containers decode and 257 refuse with `decode`.
+    // containers over a nil leaf; the skip bound is the TOTAL physical
+    // ledger, independent of the adapter budget, so the adapter budget
+    // below is the real sliceDepthBudget() and the two open maps (the enum
+    // envelope and the payload map) count too: 254 containers decode
+    // (256 total), 255 refuse (257 total) with `decode`.
+    const budget = sliceDepthBudget();
     const frame = (containers: number): Uint8Array =>
       payloadFrame(7, (writer) => {
         writer.writeMapHeader(2);
@@ -397,8 +400,100 @@ describe('FilterValue reply tolerance (lane #2618)', () => {
         writer.writeUnsigned(9);
         nestedArrays(writer, containers);
       });
-    expect(() => new StrictReader(frame(MAX_SKIP_DEPTH)).inReplyScope((r) => FILTER_VALUE_ADAPTER.read(r, MAX_SKIP_DEPTH))).not.toThrow();
-    expect(() => new StrictReader(frame(MAX_SKIP_DEPTH + 1)).inReplyScope((r) => FILTER_VALUE_ADAPTER.read(r, MAX_SKIP_DEPTH)))
+    expect(() => new StrictReader(frame(MAX_SKIP_DEPTH - 2)).inReplyScope((r) => FILTER_VALUE_ADAPTER.read(r, budget))).not.toThrow();
+    expect(() => new StrictReader(frame(MAX_SKIP_DEPTH - 1)).inReplyScope((r) => FILTER_VALUE_ADAPTER.read(r, budget)))
       .toThrowError(expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }));
+  });
+
+  it('a reply skips an unknown BIGINT u64 member of a Single payload; strict and its duplicate refuse', () => {
+    // Rust grammar (read/filter_value_decoder.rs `Single<T>` visitor): the
+    // member keys are plain u64, so a NEWER server may add an optional
+    // member whose id exceeds Number.MAX_SAFE_INTEGER — `readIdentifier`
+    // delivers it as `bigint` and the reply skips it; the strict read stays
+    // `invalid-identifier` and a REPEAT of the same bigint id stays `decode`.
+    const BIG = 0xffff_ffff_ffff_ffffn; // u64::MAX
+    const read = (bytes: Uint8Array, reply = true): unknown => {
+      const reader = new StrictReader(bytes);
+      const decoded = reply
+        ? reader.inReplyScope((r) => FILTER_VALUE_ADAPTER.read(r, 8))
+        : FILTER_VALUE_ADAPTER.read(reader, 8);
+      reader.finish();
+      return decoded;
+    };
+    // FieldRef (id 7) payload {0: [1], u64::MAX: nil}: the bigint key skips.
+    const once = payloadFrame(7, (writer) => {
+      writer.writeMapHeader(2);
+      writer.writeUnsigned(0);
+      writer.writeArrayHeader(1);
+      writer.writeUnsigned(1);
+      writer.writeUnsigned(BIG);
+      writer.writeNil();
+    });
+    expect(read(once)).toEqual({ variant: 'FieldRef', path: [1n] });
+    // STRICT keeps the `invalid-identifier` refusal (unchanged requests).
+    expect(() => read(once, false)).toThrowError(
+      expect.objectContaining({ name: 'WireStrictError', kind: 'invalid-identifier' }),
+    );
+    // The SAME bigint id twice is `decode` even in the reply.
+    const twice = payloadFrame(7, (writer) => {
+      writer.writeMapHeader(3);
+      writer.writeUnsigned(0);
+      writer.writeArrayHeader(1);
+      writer.writeUnsigned(1);
+      writer.writeUnsigned(BIG);
+      writer.writeNil();
+      writer.writeUnsigned(BIG);
+      writer.writeNil();
+    });
+    expect(() => read(twice)).toThrowError(
+      expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+    );
+  });
+
+  it('a reply skips an unknown BIGINT u64 RefStep member; strict and its duplicate refuse', () => {
+    // Rust grammar (read/core/query_ref.rs `RefStepVisitor`): keys are
+    // `Unsigned(field)` (plain u64); the tolerant reply arm skips an unknown
+    // reference field, the duplicate check is UNCONDITIONAL and the request
+    // decode keeps refusing (the `decode` class).
+    const BIG = 0xffff_ffff_ffff_ffffn;
+    const read = (bytes: Uint8Array, reply = true): unknown => {
+      const reader = new StrictReader(bytes);
+      const decoded = reply
+        ? reader.inReplyScope((r) => FILTER_VALUE_ADAPTER.read(r, 8))
+        : FILTER_VALUE_ADAPTER.read(reader, 8);
+      reader.finish();
+      return decoded;
+    };
+    // QueryRef (id 8) RefStep {0: op 1, 1: steps [], u64::MAX: nil}: skips.
+    const once = payloadFrame(8, (writer) => {
+      writer.writeMapHeader(3);
+      writer.writeUnsigned(0);
+      writer.writeUnsigned(1);
+      writer.writeUnsigned(1);
+      writer.writeArrayHeader(0);
+      writer.writeUnsigned(BIG);
+      writer.writeNil();
+    });
+    expect(read(once)).toEqual({ variant: 'QueryRef', op: 1n, steps: [] });
+    // STRICT refuses the unknown bigint member with `decode` (unchanged
+    // requests).
+    expect(() => read(once, false)).toThrowError(
+      expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+    );
+    // The SAME bigint id twice is `decode` even in the reply.
+    const twice = payloadFrame(8, (writer) => {
+      writer.writeMapHeader(4);
+      writer.writeUnsigned(0);
+      writer.writeUnsigned(1);
+      writer.writeUnsigned(1);
+      writer.writeArrayHeader(0);
+      writer.writeUnsigned(BIG);
+      writer.writeNil();
+      writer.writeUnsigned(BIG);
+      writer.writeNil();
+    });
+    expect(() => read(twice)).toThrowError(
+      expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+    );
   });
 });

@@ -273,6 +273,28 @@ describe('round C4k: the FieldRuleDto adapter', () => {
     );
   });
 
+  it('the registered dispatch inherits the reply scope: the same unknown-member bytes decode in a reply, refuse strictly', () => {
+    // Rust grammar (`schema_ops.rs` `FieldRuleWire`, line 67
+    // `#[serde(deny_unknown_fields)]`): the strict decode refuses an unknown
+    // member id; the typed receipts 18/25 reply scope (lane #2618) skips it.
+    // The registered adapter must INHERIT that scope through the ordinary
+    // `readSliceValue` dispatch (no `readFieldRuleReply` special case):
+    // `{0: [1], 1: "int", 21: nil}` — unknown member id 21 (0x15).
+    const hex = '8300910101a3696e7415c0';
+    // REPLY scope: the registered adapter skips member 21 and decodes the
+    // named form (absent options `null`, absent flags `false`).
+    expect(new StrictReader(bytesOfHex(hex)).inReplyScope((r) => readSliceValue(r, 'FieldRuleDto', DEPTH))).toEqual({
+      path: [1], type: 'int', keyset_safe: false, required: null, nullable: null, unsigned: null,
+      min: null, max: null, len: null, max_len: null, min_len: null, one_of: null, default: null,
+      array_of: null, scalar: null, format: null, compare: null, foreign_key: null, unique: null,
+      auto_now: false, auto_now_add: false,
+    });
+    // STRICT, the SAME bytes (a request or standalone decode): refused.
+    expect(() => read(hex, 'FieldRuleDto')).toThrowError(
+      expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+    );
+  });
+
   it('a string identifier is the invalid-identifier class at the struct site', () => {
     expect(() => read('81a178c0', 'FieldRuleDto')).toThrowError(
       expect.objectContaining({ kind: 'invalid-identifier' }),

@@ -43,7 +43,7 @@
 import { WireStrictError } from '../../../primitives/errors.js';
 import { normalizeInt } from '../../../root/common.js';
 import { sliceCodec } from '../../slice-codec.js';
-import type { StrictReader } from '../../../primitives/reader.js';
+import { type StrictReader } from '../../../primitives/reader.js';
 import type { WireWriter } from '../../../primitives/writer.js';
 import type { WireDictAdapter } from '../../adapter.js';
 import { FILTER_VALUE_ADAPTER, readFilterValueInto } from '../c4e/filter-value.js';
@@ -252,7 +252,7 @@ function readStruct(reader: StrictReader, budget: number, tolerant: boolean): un
     seen.add(key);
     if (typeof key !== 'number' || !Number.isInteger(key) || key < 0 || key >= MEMBER_COUNT) {
       if (!tolerant) throw decodeError(`unknown member index ${String(key)}`);
-      reader.skipValue(budget - 1, 'FieldRuleDto');
+      reader.skipUnknownValue('FieldRuleDto');
       continue;
     }
     switch (key) {
@@ -344,8 +344,13 @@ export function readFieldRuleReply(reader: StrictReader, budget: number): unknow
 export const FIELD_RULE_DTO_ADAPTER: WireDictAdapter = {
   typeName: 'FieldRuleDto',
 
-  read(reader: StrictReader, budget: number): unknown {
-    return readStruct(reader, budget, false);
+  // Lane #2618: the registered adapter INHERITS the reader's reply scope
+  // (defaulting `tolerant` to `reader.tolerant`) instead of forcing the
+  // strict mode: a FieldRuleDto nested inside a success reply (receipt 18/25
+  // payloads) tolerates an unknown member exactly like `readFieldRuleReply`,
+  // while the strict request/standalone sites stay on `deny_unknown_fields`.
+  read(reader: StrictReader, budget: number, tolerant = reader.tolerant): unknown {
+    return readStruct(reader, budget, tolerant);
   },
 
   write(writer: WireWriter, value: unknown, budget: number): void {
