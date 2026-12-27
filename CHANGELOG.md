@@ -185,7 +185,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   inside the last partially-used block — even one the previous run
   answered — may be refused. `Latest` reads are unaffected.
 
-### #2613, #2628
+### Purged and deleted rows stay gone
 - Fixed: the `history()` documentation claimed deleted rows appear with
   their past versions. `history()` covers live rows only; a deleted row's
   past versions are visible only through `AsOf` reads.
@@ -252,6 +252,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   still gets its reply in time. This is a per-session share, not a per-user
   quota: one account spread over many sessions still holds a proportional
   part of the budget.
+- Fixed: subscription pushes left their exact framed bytes uncharged while a
+  sink refused them, so a frame could be re-serialized and re-reserved on
+  every retry attempt. The reservation is now made once, up front, under the
+  session's reply share and counts continuously from the first enqueue
+  attempt through queue retries until the write completes or the queued
+  message is discarded; a retry keeps the same prepared frame and charge. If
+  the reservation cannot be made, the frame is dropped immediately and the
+  existing slow-consumer shutdown path runs (terminal notifications remain
+  best-effort). The queue-full retry bound is unchanged: at most 100 attempts
+  with 5 ms between attempts — 495 ms of retry sleep per frame, plus
+  executor scheduling latency. Temporary framing/encoding allocations stay
+  outside the ledger, as before.
 - Breaking: a configured `security.query_limits.max_inflight_response_bytes`
   smaller than twice `max_result_size_bytes` is refused at boot with a
   validation error. The old rule (at least one max-size response) let the
