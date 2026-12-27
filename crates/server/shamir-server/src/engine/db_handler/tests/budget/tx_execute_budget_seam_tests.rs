@@ -121,13 +121,12 @@ async fn seeded_fixture(
     // row deterministically.
     let mut seed = Batch::new();
     seed.scopes([scope.clone()]);
-    for i in 0..rows {
-        let op = insert("items")
-            .row(doc! { "id" => i, "v" => 1_i64 })
-            .build(resolver.as_ref())
-            .expect("seed insert builds");
-        seed.insert(format!("s{i}"), op);
-    }
+    // One multi-row insert: a batch takes a limited number of operations.
+    let op = insert("items")
+        .rows((0..rows).map(|i| doc! { "id" => i, "v" => 1_i64 }))
+        .build(resolver.as_ref())
+        .expect("seed insert builds");
+    seed.insert("seed", op);
     db.execute_as(Actor::System, "app", &seed.build())
         .await
         .expect("seed rows");

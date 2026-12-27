@@ -911,17 +911,16 @@ async fn pinned_extremes(tbl: &TableManager, pinned: u64) -> DbResult<QueryResul
 /// #2610 — VACUUM OVERLAP: ONE pinned `AS OF` query folding BOTH extremes
 /// (`AggFunc::Min` + `AggFunc::Max` on sorted-indexed `score`) parks at the
 /// post-pin seam while the test runs an EXPLICIT `vacuum_superseded` on a row
-/// superseded by a pre-pin replacement (history kept until `current_only`
-/// just before the vacuum). The pinned snapshot survives, the floor rises to
-/// the REPLACEMENT version, and `AS OF` version 1 refuses
-/// `AsOfBelowHistoryFloor`. Limitation: temporal aggregates always take the
+/// replaced once before the pin and once after it. The vacuum drops the
+/// version replaced before the pin and keeps the one the pin still reads, so
+/// the floor rises to the first replacement and `AS OF` version 1 refuses
+/// `AsOfBelowHistoryFloor`. Temporal aggregates always take the
 /// `AggregateScan` full scan, never the seek arm — the test also exercises
-/// the EXISTING sorted-index seek path for the same pin.
+/// the sorted-index seek path for the same pin.
 #[tokio::test]
 async fn asof_read_overlapped_with_explicit_vacuum() {
     let (tbl, mvcc, gate) = make_mvcc_score_table().await;
-    let row10 = insert_score(&tbl, &mvcc, 10, "r10").await.0;
-    // REPLACE pre-pin; `set` swaps the ENTIRE record, so `score` is written back verbatim.
+    let row10 = insert_score(&tbl, &mvcc, 5, "r10").await.0;
     let (score_id, label_id) = {
         let i = tbl.interner().get().await.unwrap();
         (
@@ -929,20 +928,26 @@ async fn asof_read_overlapped_with_explicit_vacuum() {
             i.touch_ind("label").unwrap().key().id(),
         )
     };
-    let mut m = new_map();
-    m.insert(
-        shamir_types::core::interner::InternerKey::new(score_id),
-        InnerValue::Int(10),
-    );
-    m.insert(
-        shamir_types::core::interner::InternerKey::new(label_id),
-        InnerValue::Str("r10-replaced".to_owned()),
-    );
-    tbl.set(row10, &InnerValue::Map(m)).await.unwrap();
+    let record = |score: i64, label: &str| {
+        let mut m = new_map();
+        m.insert(
+            shamir_types::core::interner::InternerKey::new(score_id),
+            InnerValue::Int(score),
+        );
+        m.insert(
+            shamir_types::core::interner::InternerKey::new(label_id),
+            InnerValue::Str(label.to_owned()),
+        );
+        InnerValue::Map(m)
+    };
+    tbl.set(row10, &record(10, "r10-replaced")).await.unwrap();
     let replaced_by = mvcc.version_of(&row10.to_bytes());
     let _ = insert_score(&tbl, &mvcc, 30, "r30").await;
     let pinned = pinned_at(&gate);
     assert!(replaced_by < pinned, "replacement must precede the pin");
+    // A replacement AFTER the pin: the version the pinned query needs is now
+    // superseded, and only the pin keeps it from the vacuum.
+    tbl.set(row10, &record(99, "r10-after-pin")).await.unwrap();
     let hook = Arc::new(SeekLoopPreIterHook {
         reached: AtomicUsize::new(0),
         resume: tokio::sync::Notify::new(),
@@ -956,13 +961,13 @@ async fn asof_read_overlapped_with_explicit_vacuum() {
     while hook.reached.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         tokio::task::yield_now().await;
     }
-    // Parked AFTER the pin: current-only, EXPLICITLY vacuum the superseded insert.
+    // Parked AFTER the pin: current-only, EXPLICITLY vacuum the superseded versions.
     mvcc.set_retention(Retention::current_only()).unwrap();
     let removed = mvcc
         .vacuum_superseded(RecordKey::from_slice(&row10.to_bytes()))
         .await
         .unwrap();
-    assert!(removed >= 1, "the superseded insert version must go");
+    assert!(removed >= 1, "the version replaced before the pin must go");
     hook.resume.notify_one();
     // BOTH slots of the SAME pinned read survive: (MIN, MAX).
     let result = read.await.unwrap().unwrap();

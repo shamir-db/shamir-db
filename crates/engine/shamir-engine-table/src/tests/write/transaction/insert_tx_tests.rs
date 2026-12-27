@@ -738,6 +738,16 @@ async fn insert_tx_many_bytes_planner_error_refuses_and_preserves() {
         .await
         .expect("pre-existing row commits");
 
+    // Staged by an EARLIER statement of the same transaction, before the
+    // failing index exists: it must survive the refused statement.
+    let mut tx = TxContext::new(TxId::new(71), 0, u64::MAX, IsolationLevel::Snapshot);
+    let mut earlier_map = new_map();
+    earlier_map.insert(InternerKey::new(1), InnerValue::Str("earlier".into()));
+    let earlier = tbl
+        .insert_tx_many_bytes(&[InnerValue::Map(earlier_map).to_bytes().unwrap()], &mut tx)
+        .await
+        .expect("the earlier statement stages");
+
     let descriptor = shamir_index::descriptor::IndexDescriptor::new(
         1,
         "failing_vector",
@@ -763,7 +773,6 @@ async fn insert_tx_many_bytes_planner_error_refuses_and_preserves() {
     row_map.insert(InternerKey::new(1), InnerValue::Str("staged".into()));
     let bytes_row = InnerValue::Map(row_map).to_bytes().unwrap();
 
-    let mut tx = TxContext::new(TxId::new(71), 0, u64::MAX, IsolationLevel::Snapshot);
     let result = tbl
         .insert_tx_many_bytes(&[bytes_row.clone(), bytes_row], &mut tx)
         .await;
@@ -782,11 +791,19 @@ async fn insert_tx_many_bytes_planner_error_refuses_and_preserves() {
         "#2601: the vector collected from row 1 of the refused bytes \
          statement must not stay staged"
     );
+    let staging = tx
+        .write_set
+        .get(&token)
+        .expect("the earlier statement's staging");
+    assert_eq!(
+        staging.len(),
+        1,
+        "#2601: no row of the refused bytes statement may stay staged, and the \
+         earlier statement's row must"
+    );
     assert!(
-        tx.write_set
-            .get(&token)
-            .is_none_or(|staging| staging.is_empty()),
-        "#2601: no row of the refused bytes statement may stay staged"
+        staging.staged_op(&earlier[0].to_bytes()).is_some(),
+        "the staged row is the earlier statement's"
     );
 
     // Preservation: the pre-existing row is untouched by the refusal.

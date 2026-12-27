@@ -189,10 +189,18 @@ async fn drop_user_if_exists_of_an_unresolvable_principal_is_a_portless_no_op() 
             .build()
             .unwrap(),
     );
-    shamir
+    let response = shamir
         .execute_as(Actor::System, "testdb", &req)
         .await
         .expect("IF EXISTS over an unknown principal must be a silent no-op");
+    let record = format!(
+        "{:?}",
+        response.results[&shamir_query_types::read::OpSlot(0)].records[0]
+    );
+    assert!(
+        record.contains("ghost") && record.contains("Bool(false)"),
+        "the reply must say existed: false, got {record}"
+    );
     assert!(
         port.drop_calls().is_empty(),
         "even the no-op path must not call the port"
