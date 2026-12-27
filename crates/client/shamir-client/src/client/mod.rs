@@ -12,6 +12,8 @@
 mod api;
 mod handshake;
 mod session;
+pub(crate) use session::deadline_from_now;
+
 pub(crate) mod transport;
 
 pub mod cursor_stream;

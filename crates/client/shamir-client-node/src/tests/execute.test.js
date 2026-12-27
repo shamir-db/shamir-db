@@ -45,6 +45,9 @@ let restFailure;
 // Frames `nextPush` hands out, and the subscription calls made.
 let pushes = [];
 let subscriptionCalls = [];
+// When set, `nextPush` answers with this deferred's pending promise: a test
+// holds the push pump of `on()` in place until it releases it.
+let holdPush;
 function replay(what) {
   const next = script.shift();
   assert.ok(next !== undefined, `unexpected native ${what}`);
@@ -81,7 +84,10 @@ class NativeClient {
   authKeyEnrollmentTranscript(...args) { return args; }
   hmacTagHex(canonical) { return canonical.toString('hex'); }
   openSubscription(id) { subscriptionCalls.push(['open', id]); }
-  async nextPush() { return pushes.shift() ?? null; }
+  async nextPush() {
+    if (holdPush !== undefined) return holdPush.promise;
+    return pushes.shift() ?? null;
+  }
   closeSubscription(id) { subscriptionCalls.push(['close', id]); }
 }
 
@@ -102,6 +108,7 @@ function start(...names) {
   sent = [];
   pushes = [];
   subscriptionCalls = [];
+  holdPush = undefined;
   return new wrapper.ShamirClient();
 }
 
@@ -823,6 +830,91 @@ test('a subscription can be read by callback and counts what it lost', async () 
   });
   assert.deepEqual(seen, [0, 3]);
   assert.equal(subscription.dropped, 2);
+});
+
+// Old code: `close()` and the stop function set the same `#done` that
+// `unsubscribe()` early-returned on, so nothing reached the server.
+test('unsubscribe after close or stop sends the server op', async () => {
+  const { subscribe } = await builders();
+  const { decodeRequest } = await codec();
+  const client = start('ack');
+  const subscription = await client.subscription('shop', subscribe({ table: 'items' }), 7);
+  subscription.close();
+  // The null a pending local `nextPush` answers after a stop is not a server
+  // end: the unsubscribe still has to go out.
+  assert.deepEqual(await subscription.next(), { done: true, value: undefined });
+  const before = sent.length;
+  await subscription.unsubscribe();
+  assert.equal(sent.length, before + 1, 'no unsubscribe request after local close');
+  // The op targets this subscription's id, not the batch slot of another one:
+  // the sole query of the batch is the unsubscribe of sub 7.
+  const ops = Object.values(decodeRequest(sent[before].bytes).batch.queries);
+  assert.equal(ops.length, 1);
+  assert.equal(BigInt(ops[0].unsubscribe), 7n);
+  // The confirmed success of the first call ends it: no second op.
+  await subscription.unsubscribe();
+  assert.equal(sent.length, before + 1);
+  // `close` is idempotent: one local closeSubscription for every path.
+  assert.deepEqual(subscriptionCalls, [['open', 7n], ['close', 7n]]);
+});
+
+test('the stop function of on() before unsubscribe() sends the op', async () => {
+  const { subscribe } = await builders();
+  const client = start('ack');
+  const subscription = await client.subscription('shop', subscribe({ table: 'items' }), 7);
+  // The callback loop's first `next()` waits on this push until released, so
+  // the test controls when the pump drains instead of spinning on setImmediate.
+  let release;
+  holdPush = new Promise(resolve => { release = resolve; });
+  const stop = subscription.on(() => {});
+  stop();
+  const before = sent.length;
+  await subscription.unsubscribe();
+  assert.equal(sent.length, before + 1);
+  // The pending `next()` of the callback loop drains to the local null.
+  release(null);
+  await subscription.next();
+  assert.deepEqual(subscriptionCalls, [['open', 7n], ['close', 7n]]);
+});
+
+test('concurrent unsubscribe calls send one request', async () => {
+  const { subscribe } = await builders();
+  const client = start('ack');
+  const subscription = await client.subscription('shop', subscribe({ table: 'items' }), 7);
+  const before = sent.length;
+  await Promise.all([subscription.unsubscribe(), subscription.unsubscribe()]);
+  assert.equal(sent.length, before + 1);
+});
+
+test('unsubscribe after a server end sends nothing', async () => {
+  const { subscribe } = await builders();
+  const client = start();
+  const subscription = await client.subscription('shop', subscribe({ table: 'items' }), 7);
+  pushes = [{ kind: 'closed', seq: 1n }];
+  assert.deepEqual(await subscription.next(), { done: true, value: undefined });
+  const before = sent.length;
+  await subscription.unsubscribe();
+  assert.equal(sent.length, before);
+});
+
+test('a failed unsubscribe propagates and a retry sends again', async () => {
+  const { subscribe } = await builders();
+  const { decodeRequest } = await codec();
+  const client = start(new Error('connection lost'), 'ack');
+  const subscription = await client.subscription('shop', subscribe({ table: 'items' }), 7);
+  await assert.rejects(() => subscription.unsubscribe(), /connection lost/);
+  await subscription.unsubscribe();
+  // The failed attempt and the retry each went out; the old code's retry
+  // found the stream closed by the `finally` and sent nothing.
+  assert.equal(sent.length, 2);
+  // Both attempts target this subscription's id: no stale handle send goes
+  // to a replacement that took the route over.
+  for (const { bytes } of sent) {
+    const ops = Object.values(decodeRequest(bytes).batch.queries);
+    assert.equal(ops.length, 1);
+    assert.equal(BigInt(ops[0].unsubscribe), 7n);
+  }
+  assert.deepEqual(subscriptionCalls, [['open', 7n], ['close', 7n]]);
 });
 
 test('a refused batch that applies operation by operation is unknown, not retryable', async () => {

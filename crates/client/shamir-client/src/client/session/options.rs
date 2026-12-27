@@ -34,6 +34,23 @@ pub fn effective_timeout(option: Option<Duration>, default: Option<Duration>) ->
     }
 }
 
+/// Absolute deadline for a timeout limit, measured from now; `None` is no
+/// deadline. A limit beyond the monotonic clock's range (e.g.
+/// `Duration::MAX` as a "very long" budget) is REFUSED with an error instead
+/// of panicking on the unrepresentable `Instant + Duration` — it is never
+/// silently turned into an unlimited wait.
+pub(crate) fn deadline_from_now(
+    limit: Option<Duration>,
+) -> Result<Option<tokio::time::Instant>, ClientError> {
+    match limit {
+        None => Ok(None),
+        Some(d) => tokio::time::Instant::now()
+            .checked_add(d)
+            .map(Some)
+            .ok_or_else(|| ClientError::handshake("timeout is beyond the monotonic clock range")),
+    }
+}
+
 /// Whether the server's work for `op` grows with the stored data or compiles
 /// code. It replies only when done, so a request that carries it has no default
 /// deadline, in every SDK.

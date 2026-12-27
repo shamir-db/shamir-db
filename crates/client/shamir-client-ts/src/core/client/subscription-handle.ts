@@ -49,6 +49,10 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   /** The loss that ended the stream, until one `next()` has reported it. */
   private failure: Error | undefined;
   private droppedCount = 0;
+  /** The subscription has ended on the server (`closed`, clear, connection end). */
+  private serverEnded = false;
+  /** The one unsubscribe request in flight; concurrent calls share it. */
+  private unsubscribing: Promise<void> | undefined;
 
   /**
    * Optional overflow observer: called with (totalDropped) when the live
@@ -86,6 +90,8 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
     if (this.router.has(this.subId)) {
       this.finish(error);
     } else {
+      // clear() or a connection end: the server side of this route is gone.
+      this.serverEnded = true;
       this.close(error);
     }
   }
@@ -112,6 +118,7 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   private push(ev: SubscriptionEvent): void {
     if (this.done) return;
     if (ev.kind === 'closed') {
+      this.serverEnded = true;
       this.close();
       return;
     }
@@ -184,13 +191,28 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
    * The id keeps its exact u64 width end to end.
    */
   async unsubscribe(): Promise<void> {
-    if (this.done) return;
-    if (this.client && this.db) {
+    if (this.unsubscribing !== undefined) return this.unsubscribing;
+    if (this.serverEnded || !this.client || !this.db) {
+      this.close();
+      return;
+    }
+    // Local `close()`, the stop function of `on()`, or `return()`/`throw()`
+    // does not end this: the server still owns the subscription.
+    const request = async (): Promise<void> => {
       await Batch.create()
         .add('_unsub', unsubscribeOp(this.subId))
-        .execute(this.client, this.db);
+        .execute(this.client!, this.db!);
+      this.serverEnded = true;
+      this.close();
+    };
+    this.unsubscribing = request();
+    try {
+      await this.unsubscribing;
+    } catch (error) {
+      // A failed request stays retryable: the stream stays open.
+      this.unsubscribing = undefined;
+      throw error;
     }
-    this.close();
   }
 
   /** Callback-style listener as an alternative to async iteration. */
