@@ -228,7 +228,7 @@ export declare class ServerEnvelopeError extends Error {
   readonly code: string;
   /** `rate_limited`: refused before execution. */
   readonly retryable: boolean;
-  /** The request may have run (`application_error`, `internal_error`). */
+  /** The request may have run: any code but the ones sent before execution. */
   readonly unknownOutcome: boolean;
 }
 
@@ -582,6 +582,7 @@ export declare class ReconnectState {
   private constructor();
   reconnect(opts: ReconnectOptions): Promise<ShamirClient>;
   reconnectWs(opts: ReconnectOptions): Promise<ShamirClient>;
+  reconnectQuic(opts: ReconnectOptions): Promise<ShamirClient>;
   /** Loopback only. */
   reconnectPlain(opts: ReconnectPlainOptions): Promise<ShamirClient>;
   reconnectLocal(opts: ReconnectLocalOptions): Promise<ShamirClient>;
@@ -595,11 +596,17 @@ export declare class ReconnectState {
 export declare class ShamirClient {
   static connect(opts: ConnectOptions): Promise<ShamirClient>;
   static connectWs(opts: ConnectOptions): Promise<ShamirClient>;
+  /**
+   * Session over a QUIC listener (UDP). A blocked UDP path ends in
+   * `ConnectTimeoutError`; there is no fallback to TCP.
+   */
+  static connectQuic(opts: ConnectOptions): Promise<ShamirClient>;
   /** Loopback hosts only. */
   static connectPlain(opts: ConnectPlainOptions): Promise<ShamirClient>;
   static connectLocal(opts: ConnectLocalOptions): Promise<ShamirClient>;
   static connectKey(opts: ConnectKeyOptions): Promise<ShamirClient>;
   static connectKeyWs(opts: ConnectKeyOptions): Promise<ShamirClient>;
+  static connectKeyQuic(opts: ConnectKeyOptions): Promise<ShamirClient>;
   /** Loopback hosts only. */
   static connectKeyPlain(opts: ConnectKeyPlainOptions): Promise<ShamirClient>;
   static connectKeyLocal(opts: ConnectKeyLocalOptions): Promise<ShamirClient>;
@@ -615,6 +622,7 @@ export declare class ShamirClient {
    */
   reconnect(opts: ReconnectOptions): Promise<ShamirClient>;
   reconnectWs(opts: ReconnectOptions): Promise<ShamirClient>;
+  reconnectQuic(opts: ReconnectOptions): Promise<ShamirClient>;
   /** Loopback only. */
   reconnectPlain(opts: ReconnectPlainOptions): Promise<ShamirClient>;
   reconnectLocal(opts: ReconnectLocalOptions): Promise<ShamirClient>;

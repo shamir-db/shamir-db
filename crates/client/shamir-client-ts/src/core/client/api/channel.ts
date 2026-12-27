@@ -281,6 +281,9 @@ export class RequestChannel {
         } catch (err) {
           throw new ConnectionLostError(err, false);
         }
+        // Back-pressure: the next request waits until this one was taken.
+        const drained = this.framer.drained();
+        if (drained !== undefined) await drained;
       };
       const run = this.sendChain.then(op, op); // never poison the chain
       this.sendChain = run.then(() => undefined, () => undefined);
@@ -343,7 +346,14 @@ export class RequestChannel {
       }
 
       if (frame.kind === 'push') {
-        this.router.route(toPushEnvelope(frame.push));
+        // A throwing subscription handler must not escape: this loop is
+        // started `void`-ed, and a rejection of it crashes Node.
+        const envelope = toPushEnvelope(frame.push);
+        try {
+          this.router.route(envelope);
+        } catch {
+          // The handler's error stays with the handler; the session keeps reading.
+        }
         continue;
       }
 
@@ -352,7 +362,7 @@ export class RequestChannel {
         if (rid !== undefined) {
           const waiter = this.takePending(rid);
           if (waiter) waiter.reject(new ShamirServerError(error, lostWrite(waiter)));
-          else this.onUnrouted(frame);
+          else this.safeUnrouted(frame);
           continue;
         }
         // An error that names no request ends the channel.
@@ -366,10 +376,19 @@ export class RequestChannel {
       const waiter = rid === undefined ? undefined : this.takePending(rid);
       if (waiter === undefined) {
         // rid-less or unknown (late/stale) reply.
-        this.onUnrouted(frame);
+        this.safeUnrouted(frame);
         continue;
       }
       this.settle(waiter, frame.frame.res);
+    }
+  }
+
+  /** `onUnrouted` with the same no-escape rule as the push route. */
+  private safeUnrouted(frame: ServerSessionFrame): void {
+    try {
+      this.onUnrouted(frame);
+    } catch {
+      // The observer's error stays with the observer.
     }
   }
 

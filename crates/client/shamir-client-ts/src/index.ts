@@ -134,6 +134,7 @@ export {
   ReconnectRequiredError,
   QueryVersionIncompatibleError,
   ConnectionLostError,
+  WebTransportUnavailableError,
   ShamirServerError,
   ShamirAbortError,
   isOutcomeUnknown,
