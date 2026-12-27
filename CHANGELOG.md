@@ -59,6 +59,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   Rust, TypeScript and Node clients refuse such a grant with the typed
   `query_version_incompatible` error before the first REST request.
 
+### Guest builder dependency graph
+- A consumer of `shamir-query-builder` with `default-features = false` no
+  longer pulls `zeroize` through `shamir-types`; default builds are unchanged
+  (#2741-44).
+
 ### Clients: closed subscriptions, early events, server text
 - Events arriving for a closed subscription were held until the connection
   ended and used up the room for early events, so later subscriptions lost
