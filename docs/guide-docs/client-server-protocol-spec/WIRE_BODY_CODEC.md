@@ -19,16 +19,44 @@ A variant or field has the number in its `id` (or `numeric_id`) where the dictio
   and a write may have been applied. The error replies this covers are
   `DbResponse::Error`; a fault nested in another reply is still read strictly.
   [future-replies.txt](future-replies.txt) holds the common vectors.
-* Requests are strict: a request member or variant the server does not know is
-  refused. A change of the request grammar that an older server must name takes
-  a new `query_version`.
+* Within one query-version major, a success reply tolerates additions: an
+  unknown optional member is ignored, with everything nested inside it, and
+  is neither returned to the caller nor written back in any later request.
+  Everything else in a reply stays strict: a duplicate member (known or
+  unknown), a missing required member, a member of the wrong type, an
+  unknown variant, trailing bytes and a body past the depth cap are
+  refused. A server may add an optional reply member at any time, also to
+  replies to existing requests; only a NEW reply variant is sent in
+  response to a new request variant or option. Requests are strict: an
+  unknown request key is refused, and an optional request key is carried
+  only when its feature is used; a change of the request grammar that an
+  older server must name takes a new `query_version`.
 * `unsupported_query_version` carries the lowest supported version in fault
   member 8 and the highest in member 9.
-* Success replies are strict: a new member of one needs a new `query_version`.
 
-## Numeric outer buffer-configuration receipt (reply id 20)
+## Success replies within one query-version major (compatibility contract)
 
-This paragraph describes only the behavior that is implemented today. When a client reads a reply id 20 record (buffer configuration GET/SET/ALTER), it skips members it does not know — including values nested inside a skipped member — and neither returns them to the caller nor writes them back in any later request. Requests remain strict: an unknown request member is refused. A duplicate receipt id remains invalid. Nothing here states that the remaining receipts or the named encodings are fixed.
+This is the normative compatibility contract for one query-version major; the
+observed coverage in the code today is the reply id 20 records (buffer
+configuration GET/SET/ALTER), one instance of the skip rule below, until the
+contract lands for the remaining replies.
+
+A success reply is read leniently toward additions and strictly toward
+corruption. Leniently: an unknown optional member is skipped — including
+values nested inside a skipped member — and is neither returned to the
+caller nor written back in any later request. Strictly, and refused: a
+duplicate member id (known or unknown), a missing required member, a member
+of the wrong type, an unknown variant, trailing bytes and a body past the
+depth cap.
+
+Requests stay strict: an unknown request member is refused, and an optional
+request member travels only when its feature is used. An optional reply
+member may be added at any time, also to replies to existing requests; only
+a new reply variant is sent in response to a new request variant or option.
+A duplicate receipt id remains invalid. Nothing here states that the
+remaining receipts or the named encodings are fixed, and nothing here
+establishes version negotiation: a schema change an older peer cannot name
+still takes a new `query_version`.
 
 ## Function and validator artifacts
 

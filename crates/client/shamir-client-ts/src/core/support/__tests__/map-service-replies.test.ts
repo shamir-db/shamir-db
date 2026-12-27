@@ -7,10 +7,9 @@
  * `read/receipts/base/backup_receipt.rs`).
  *
  * Every accept row decodes through the production `QUERY_RECORD_ADAPTER` to
- * its expected plain object and re-encodes byte for byte; every reject row
- * (duplicate member, unknown member, trailing bytes, wrong role) fails with
- * the exact shared vector class. The 68 rows are read by name from
- * `numeric_vectors.json` (the same corpus the Rust goldens use).
+ * its expected plain object and re-encodes byte for byte. Reject rows keep
+ * their shared refusal class except where the TypeScript reader now skips
+ * unknown payload members. All 68 rows come from `numeric_vectors.json`.
  */
 
 import { readFileSync } from 'node:fs';
@@ -22,7 +21,7 @@ import { QUERY_RECORD_ADAPTER } from '../wire-dict/adapters/impl/c4k/query-recor
 // the wire dictionary root must be loaded before the adapter runs.
 import '../wire-dict/root/request.js';
 import { WireStrictError } from '../wire-dict/primitives/errors.js';
-import { StrictReader } from '../wire-dict/primitives/reader.js';
+import { MAX_SKIP_DEPTH, StrictReader } from '../wire-dict/primitives/reader.js';
 import { WireWriter } from '../wire-dict/primitives/writer.js';
 
 interface VectorRecord {
@@ -257,13 +256,16 @@ const ACCEPT_EXPECTED: Readonly<Record<string, unknown>> = {
   },
 };
 
+const LEGACY_UNKNOWN_MEMBER_ROWS = [
+  ['typed-reply-list-subscriptions-unknown-member', 'typed-reply-list-subscriptions-accept'],
+  ['typed-reply-list-publications-unknown-member', 'typed-reply-list-publications-accept'],
+] as const;
+
 const REJECT_NAMES = [
   'typed-reply-list-subscriptions-duplicate-member',
-  'typed-reply-list-subscriptions-unknown-member',
   'typed-reply-list-subscriptions-trailing-bytes',
   'typed-reply-list-subscriptions-wrong-role',
   'typed-reply-list-publications-duplicate-member',
-  'typed-reply-list-publications-unknown-member',
   'typed-reply-list-publications-trailing-bytes',
   'typed-reply-list-publications-wrong-role',
   'typed-reply-repo-receipt-duplicate-member',
@@ -314,7 +316,7 @@ const REJECT_NAMES = [
 describe('frozen map-result service receipts: shared vectors', () => {
   it('takes the 68 shared rows by name', () => {
     expect(Object.keys(ACCEPT_EXPECTED).length).toBe(16);
-    expect(REJECT_NAMES.length).toBe(51);
+    expect(REJECT_NAMES.length).toBe(49);
     for (const name of Object.keys(ACCEPT_EXPECTED)) {
       const row = vectorRow(name);
       expect(row.kind, name).toBe('accept');
@@ -326,7 +328,11 @@ describe('frozen map-result service receipts: shared vectors', () => {
       expect(row.error, name).toBe('decode');
       expect(bytesOf(row.hex).length, name).toBeGreaterThan(0);
     }
-    expect(new Set([...Object.keys(ACCEPT_EXPECTED), ...REJECT_NAMES, 'typed-reply-buffer-config-unknown-member']).size).toBe(68);
+    expect(new Set([
+      ...Object.keys(ACCEPT_EXPECTED), ...REJECT_NAMES,
+      ...LEGACY_UNKNOWN_MEMBER_ROWS.map(([name]) => name),
+      'typed-reply-buffer-config-unknown-member',
+    ]).size).toBe(68);
   });
 
   it('decodes every accept row to its expected object and re-encodes byte for byte', () => {
@@ -337,7 +343,7 @@ describe('frozen map-result service receipts: shared vectors', () => {
     }
   });
 
-  it('refuses every reject row with the exact shared refusal class', () => {
+  it('refuses the remaining reject rows with the exact shared refusal class', () => {
     for (const name of REJECT_NAMES) {
       const row = vectorRow(name);
       let caught: unknown;
@@ -349,6 +355,12 @@ describe('frozen map-result service receipts: shared vectors', () => {
       expect(caught, `${name} must be refused`).toBeInstanceOf(WireStrictError);
       expect((caught as WireStrictError).kind, name).toBe(row.error);
     }
+  });
+
+  it.each(LEGACY_UNKNOWN_MEMBER_ROWS)('skips the unknown payload member in %s', (name, canonical) => {
+    const bytes = bytesOf(vectorRow(name).hex);
+    expect(adapterRead(bytes)).toEqual(ACCEPT_EXPECTED[canonical]);
+    expect(adapterRoundTrip(bytes)).toBe(vectorRow(canonical).hex);
   });
 
   it('keeps absent and explicitly nil double options distinct', () => {
@@ -387,6 +399,27 @@ describe('frozen map-result service receipts: shared vectors', () => {
     expect(adapterRead(bytesOf(vectorHex)), vectorName).toEqual(expected);
     expect(adapterRoundTrip(bytesOf(vectorHex)), vectorName).toBe(canonicalHex);
     expect(adapterRead(bytesOf('811485cfffffffffffffffff810091c0008400cd0400010203030404010102a17403a172'))).toEqual(expected);
+  });
+
+  it('skips unknown publication scope members within the remaining depth budget', () => {
+    const name = 'typed-reply-list-publications-accept';
+    // Scope {9: unknown, 0: 'd'}; subtract one level each for the envelope,
+    // payload map, publication map, and scope map.
+    const budget = MAX_SKIP_DEPTH - 4;
+    for (const value of ['80', '81a17891c0', `${'91'.repeat(budget - 1)}90`]) {
+      const bytes = bytesOf(`810c8100918200a17001918209${value}00a164`);
+      expect(adapterRead(bytes)).toEqual(ACCEPT_EXPECTED[name]);
+      expect(adapterRoundTrip(bytes)).toBe(vectorRow(name).hex);
+    }
+    const tooDeep = `${'91'.repeat(budget)}90`;
+    expect(() => adapterRead(bytesOf(`810c8100918200a17001918209${tooDeep}00a164`)))
+      .toThrowError(expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }));
+  });
+
+  it('refuses duplicate unknown publication scope members encoded in different widths', () => {
+    // Scope {9: {'x': [nil]}, uint8(9): nil, 0: 'd'}.
+    expect(() => adapterRead(bytesOf('810c8100918200a1700191830981a17891c0cc09c000a164')))
+      .toThrowError(expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }));
   });
 
   it('refuses duplicate buffer-config members as direct bytes', () => {

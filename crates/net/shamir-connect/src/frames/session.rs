@@ -43,8 +43,12 @@ pub struct SessionGrant {
     pub connection_nonce: ConnectionNonce,
     /// Grant expiry in Unix nanoseconds.
     pub expires_at_ns: u64,
-    /// Server query protocol version.
+    /// Server query protocol version: the MAXIMUM the server supports.
     pub server_query_version: u8,
+    /// The MINIMUM query protocol version the server announced in the same
+    /// slot (`[min, max]`); `None` when the server sent the legacy scalar or
+    /// did not announce a range at all (pre-negotiation peer).
+    pub server_min_query_version: Option<u8>,
     /// Authorized repo dictionary snapshots.
     pub dictionaries: Vec<RepoDictionarySnapshot>,
 }
@@ -59,6 +63,7 @@ impl core::fmt::Debug for SessionGrant {
             .field("connection_nonce", &"<REDACTED>")
             .field("expires_at_ns", &self.expires_at_ns)
             .field("server_query_version", &self.server_query_version)
+            .field("server_min_query_version", &self.server_min_query_version)
             .field("dictionaries", &"<REDACTED>")
             .finish()
     }
@@ -108,10 +113,8 @@ impl SessionGrant {
             "connection_nonce",
         )?);
         let expires_at_ns = field_u64(fields[start + 5], context, "expires_at_ns")?;
-        let server_query_version = field_u64(fields[start + 6], context, "server_query_version")?;
-        let server_query_version = u8::try_from(server_query_version).map_err(|_| {
-            Error::Encoding(format!("{context}: server_query_version out of range"))
-        })?;
+        let (server_query_version, server_min_query_version) =
+            parse_version_slot(fields[start + 6], context)?;
         let dictionaries = parse_dictionaries(fields[start + 7], context)?;
         Ok(Self {
             internal_identity,
@@ -121,10 +124,43 @@ impl SessionGrant {
             connection_nonce,
             expires_at_ns,
             server_query_version,
+            server_min_query_version,
             dictionaries,
         })
     }
 }
+
+/// The shared query-version slot of the grant: the legacy scalar (the single
+/// supported version, unannounced range) or the announced `[min, max]` pair.
+fn parse_version_slot(raw: &[u8], context: &str) -> Result<(u8, Option<u8>)> {
+    let announced = matches!(raw.first(), Some(0x90..=0x93 | 0xdc | 0xdd));
+    if !announced {
+        let scalar = field_u64(raw, context, "server_query_version")?;
+        let scalar = u8::try_from(scalar).map_err(|_| {
+            Error::Encoding(format!("{context}: server_query_version out of range"))
+        })?;
+        return Ok((scalar, None));
+    }
+    let mut reader = MsgpackReader::new(raw);
+    let len = reader.array_len().ok_or_else(|| {
+        Error::Encoding(format!("{context}: server_query_version malformed"))
+    })?;
+    if len != 2 {
+        return Err(Error::Encoding(format!(
+            "{context}: server_query_version range must be [min, max]"
+        )));
+    }
+    let mut read_bound = |name: &str| -> Result<u8> {
+        let v = reader.uint().ok_or_else(|| {
+            Error::Encoding(format!("{context}: server_query_version {name} malformed"))
+        })?;
+        u8::try_from(v).map_err(|_| {
+            Error::Encoding(format!("{context}: server_query_version {name} out of range"))
+        })
+    };
+    let min = read_bound("min")?;
+    let max = read_bound("max")?;
+    Ok((max, Some(min)))
 
 /// Any post-handshake session frame (proof-request, response, or error).
 #[derive(Debug)]
