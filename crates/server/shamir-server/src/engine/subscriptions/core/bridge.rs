@@ -444,12 +444,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             return false;
                         }
                     }
-                    tracing::debug!(
-                        repo = %repo,
-                        commit_version = event.commit_version,
-                        changes = event.changes.len(),
-                        "delivering journal event",
-                    );
+                    log_journal_delivery(sub_id, repo, event.commit_version, event.changes.len());
                     // Any page may have been read before quarantine. A closed gate
                     // aborts before examining or accepting page contents.
                     if gate.closed_now() {
@@ -872,10 +867,10 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
     let span = tracing::info_span!("sub_bridge", sub_id);
     run.instrument(span.clone()).await;
     span.in_scope(|| {
-        tracing::info!(
-            delivered_frames = seq.load(Ordering::Relaxed),
-            lifetime_ms = started.elapsed().as_millis() as u64,
-            "bridge exited",
+        log_bridge_exit(
+            sub_id,
+            seq.load(Ordering::Relaxed),
+            started.elapsed().as_millis() as u64,
         );
     });
 
@@ -894,4 +889,21 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
             let _ = push.try_push(frame);
         }
     }
+}
+
+/// Delivery line (report #2702): `sub_id` as an EVENT field — a span
+/// created while INFO was disabled never activates after a level raise.
+pub(crate) fn log_journal_delivery(sub_id: u64, repo: &str, commit_version: u64, changes: usize) {
+    tracing::debug!(
+        sub_id,
+        repo = %repo,
+        commit_version,
+        changes,
+        "delivering journal event",
+    );
+}
+
+/// Exit line: same explicit `sub_id` field.
+pub(crate) fn log_bridge_exit(sub_id: u64, delivered_frames: u64, lifetime_ms: u64) {
+    tracing::info!(sub_id, delivered_frames, lifetime_ms, "bridge exited");
 }
