@@ -46,6 +46,7 @@ impl CreateFunction {
     /// build the module as wasm and upload it via `.wasm(...)`).
     pub fn source(mut self, lang: impl Into<String>, source: impl Into<String>) -> Self {
         self.source = Some(source.into());
+        self.lang = Some(lang.into());
         self
     }
 
