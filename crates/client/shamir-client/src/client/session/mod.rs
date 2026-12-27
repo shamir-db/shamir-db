@@ -11,6 +11,7 @@ mod resume;
 mod tests;
 
 pub use client::Client;
+pub(crate) use options::deadline_from_now;
 pub use options::{
     batch_deadline, bound_until, effective_timeout, is_long_operation, request_deadline,
     resolve_host, BrowserWsOptions, ConnectLocalOptions, ConnectOptions, KeyConnectOptions,

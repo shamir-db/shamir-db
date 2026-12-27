@@ -159,6 +159,61 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   id was already taken over finishes its own stream only, and the
   replacement keeps receiving events (#2588).
 
+### Clients: audit repairs (subscriptions, keepalive, deadlines, REST)
+- The Rust and Node clients could wait for ever on a finished subscription:
+  when its 256-event queue was full, the arriving `closed` frame was dropped
+  like an ordinary event. Now the terminal frame is kept separately and
+  delivered after the buffered events, exactly once, while the shared
+  connection reader never waits for a slow subscriber.
+- The Rust client (and the Node package on it) could wait for ever on a
+  subscription whose `closed` frame arrived before the application
+  registered it: the frame was buffered like an event, and after the flush
+  the route stayed live, so the stream never ended. Now the registration
+  flushes the buffered frames in order and then retires the route exactly
+  like a `closed` frame on a live route; frames buffered behind the
+  `closed` one are discarded at the flush and the early budget is fully
+  released.
+- Rust client: `CursorStream::close()` could report success while the server
+  cursor was still open (closed before the first page arrived). An explicit
+  close of an opening stream now finishes the opening request, cancels the
+  created cursor, and reports an error when the outcome is unknown instead of
+  confirming a release that did not happen.
+- The TypeScript and Node clients sent nothing to the server when
+  `unsubscribe()` was called after a local `close()` or the stop function of
+  `on()`: the subscription stayed alive server-side. Now the explicit server
+  unsubscribe is still sent then, concurrent calls share one request, and a
+  failed request can be retried. After a server-side end (`closed` or
+  `slow_consumer`) or a confirmed unsubscribe nothing more is sent; a lost
+  connection is not treated as a server end — the request fails and stays
+  retryable.
+- The Rust client (and the Node package on it) could miss its keepalive
+  deadline: the ping timer restarted on any request counter change and on
+  re-applying an unchanged period, so silence longer than two periods was
+  possible and the server could close the connection. The ping now counts
+  from the last actual send.
+- The TypeScript client (and the Node package on it) could miss its keepalive
+  deadline the way the Rust one did: the ping timer restarted on any request
+  counter change and on re-applying an unchanged period, so silence longer
+  than two periods was possible and the server could close the connection.
+  The ping is now anchored on the monotonic time of the last frame that
+  actually left the channel — a request that was queued, dropped or failed
+  to send is not activity — and re-applying the period already in force does
+  nothing instead of restarting the interval (#2666).
+- The Rust client's `request_timeout` did not cover queueing for the writer
+  or the send itself, so a request could exceed its budget; a deadline that
+  could not be represented (`Duration::MAX`) panicked at connect. One
+  deadline now covers send and reply, and an unrepresentable deadline is
+  refused with an error.
+- The Rust client no longer keeps the keepalive task and the TCP write half
+  alive after the connection ended by EOF while a background ping write was
+  blocked; the task ends with the connection as documented.
+- Rust client: `shamir_client::subscription::decode_subscription_data` and
+  its four types were only importable in tests, not by a normal consumer of
+  the crate. The re-export is public now.
+- The size limit for a REST reply head in the Rust client no longer depends
+  on how the TCP stream split the bytes: heads at the 16 KiB limit parse the
+  same way at every split, and an over-limit head is always refused.
+
 ### TypeScript client: certificate check and WebSocket limits
 - Breaking (Node): on the default transport `ws-browser`,
   `tls: { rejectUnauthorized: false }` is now refused unless the host is
