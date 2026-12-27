@@ -36,6 +36,7 @@ use shamir_server::logical_import;
 use shamir_sync::replication_seed::{
     decode_canonical, verify_dump_file, DumpReport, PortableItem, SectionKind, SectionRecord,
 };
+use shamir_test_diag::FlakeGuard;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -200,6 +201,10 @@ fn run_streaming_budget_checks(
     large_records: usize,
     caps: PhaseCaps,
 ) {
+    // Failure-only timeline: which of the test's own phases completed
+    // before a budget failure, so a timeout kill is attributable.
+    let guard = FlakeGuard::new("streaming_budget_checks");
+    guard.note("import_budget_secs", caps.import.as_secs().to_string());
     let rt = runtime();
     let _enter = rt.enter();
     let expected_records = (small_records + large_records) as u64;
@@ -216,6 +221,7 @@ fn run_streaming_budget_checks(
         phase.elapsed().as_millis(),
         fixture.payload_bytes
     );
+    guard.mark("build done");
     assert_eq!(fixture.tables.len(), 2);
     assert!(fixture.owner_principal > 0);
     let dataset_payload_bytes = fixture.payload_bytes;
@@ -232,6 +238,7 @@ fn run_streaming_budget_checks(
         phase.elapsed().as_millis(),
         exported.items
     );
+    guard.mark("export done");
     assert!(exported.items > 0);
 
     // Framing: exactly one frame per item plus the bounded fixed framing,
@@ -282,6 +289,7 @@ fn run_streaming_budget_checks(
         phase.elapsed().as_millis(),
         walk.total_bytes
     );
+    guard.mark("verify done");
     assert_eq!(verified.bytes, walk.total_bytes);
     assert_eq!(verified.frames, walk.frames);
     assert_eq!(verified.items, exported.items);
@@ -296,9 +304,24 @@ fn run_streaming_budget_checks(
             caps.import,
             logical_import::import(args, CancellationToken::new()),
         ))
-        .unwrap_or_else(|_| panic!("import phase exceeded its {:?} budget", caps.import))
+        .unwrap_or_else(|_| {
+            // The import driver's end-of-phase line never prints for the
+            // phase the timeout killed, so name the phase the register
+            // captured at its start (see docs dev-artifacts design
+            // flake-failure-logs.md, the streaming budget row).
+            let active = logical_import::active_import_phase()
+                .map(|phase| phase.to_string())
+                .unwrap_or_else(|| "between import phases".to_string());
+            guard.mark("import budget exceeded");
+            guard.note("active_import_phase", active.clone());
+            panic!(
+                "import phase exceeded its {:?} budget while running the '{active}' phase",
+                caps.import
+            )
+        })
         .unwrap();
     let import_elapsed = phase.elapsed();
+    guard.mark("import done");
     println!(
         "LOGICAL_DUMP_PHASE phase=import elapsed_ms={} bytes={} items={}",
         import_elapsed.as_millis(),

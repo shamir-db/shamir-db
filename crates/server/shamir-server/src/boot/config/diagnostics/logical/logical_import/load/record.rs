@@ -522,10 +522,12 @@ pub(super) async fn load_record(
         false
     };
 
+    // The encoded body is moved into the WAL op: `bytes` has no other use,
+    // so the previous clone copied every record body a second time.
     let put = WalOpV2::Put {
         table_id_interned: table_token,
         rid: RecordId(key),
-        body: bytes.clone(),
+        body: bytes,
     };
     let row_charge = put.encoded_len() as u64;
     let mut retry = 0;

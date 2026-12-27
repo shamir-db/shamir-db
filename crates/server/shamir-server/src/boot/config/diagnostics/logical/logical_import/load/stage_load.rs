@@ -24,7 +24,7 @@ use shamir_sync::replication_seed::{
 use tokio_util::sync::CancellationToken;
 
 use super::super::super::buffer_settings;
-use super::super::driver::phase;
+use super::super::driver::{phase, phase_begin};
 use super::super::error::LogicalImportError;
 use super::super::reader::CancelledRead;
 use super::super::LogicalImportArgs;
@@ -63,7 +63,7 @@ pub(crate) async fn run(
     if cancel.is_cancelled() {
         return Err(LogicalImportError::Cancelled);
     }
-    let init_started = Instant::now();
+    let init_started = phase_begin("init");
     check_data_dir(
         stage,
         StampMode::Writer,
@@ -82,7 +82,7 @@ pub(crate) async fn run(
         &format!("identities={}", pf.identities.len()),
     );
 
-    let definitions_started = Instant::now();
+    let definitions_started = phase_begin("definitions");
     let mut owner_ids = BTreeMap::new();
     let mut user_ids = BTreeMap::new();
     for name in pf.identities.keys() {
@@ -136,7 +136,7 @@ pub(crate) async fn run(
     )
     .await?;
 
-    let persist_started = Instant::now();
+    let persist_started = phase_begin("interner_persist");
     for (repo, interner) in &interners {
         interner
             .persist()
@@ -149,7 +149,7 @@ pub(crate) async fn run(
         &format!("repos={}", interners.len()),
     );
 
-    let reverify_started = Instant::now();
+    let reverify_started = phase_begin("input_reverify");
     verify_input_unchanged(artifact, pf).await?;
     phase("input_reverify", reverify_started, "");
 
@@ -339,7 +339,7 @@ async fn load_records(
     cap_bytes: u64,
     fault: Option<String>,
 ) -> Result<(u64, BTreeMap<String, InternerManager>, u64, u64, u64), LogicalImportError> {
-    let started = Instant::now();
+    let started = phase_begin("record_load");
     let armed = boundary.is_some_and(|boundary| boundary.is_armed());
     let (result, serial_stats) = if armed {
         let mut context = LoadContext::new(boundary, cap_bytes);

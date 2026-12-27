@@ -18,7 +18,6 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Instant;
 
 use shamir_db::engine::db_instance::db_instance::DbInstance;
 use shamir_db::engine::table::InternerManager;
@@ -97,19 +96,11 @@ pub(super) async fn run(
     cap_bytes: u64,
     fault: Option<String>,
 ) -> Result<ParallelLoad, LogicalImportError> {
-    let started = Instant::now();
-    let result = run_inner(home, db_name, artifact, cancel, cap_bytes, fault).await;
-    let outcome = match &result {
-        Ok(_) => "ok",
-        Err(LogicalImportError::Cancelled) => "cancelled",
-        Err(_) => "error",
-    };
-    super::super::driver::phase(
-        "record_load",
-        started,
-        &format!("outcome={outcome} mode=parallel"),
-    );
-    result
+    // The `record_load` phase line (start captured by the register, end
+    // printed with the outcome and counters) belongs to the stage driver
+    // (`stage_load::load_records`); printing it here too duplicated the
+    // line and released the active-phase register mid-phase.
+    run_inner(home, db_name, artifact, cancel, cap_bytes, fault).await
 }
 
 #[cfg(test)]

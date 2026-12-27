@@ -1,18 +1,23 @@
 //! Preflight: verify the whole artifact and cross-check the coherence the
 //! verifier does not. No mutation. Runs the landed verifier over the whole
 //! input, then a second streaming pass collects the definition inventory
-//! later reused by load and validate.
+//! later reused by load and validate — including the per-table record
+//! summaries (count + commutative digest) that the validate stage checks
+//! against the staged content, so the artifact's Records section is never
+//! read a fourth time.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
 use shamir_db::access::ResourcePath;
 use shamir_sync::backup::open_source_file;
 use shamir_sync::replication_seed::{
-    verify_dump_file_with_diagnostics, AclItem, DatabaseItem, DumpReader, DumpReport, IdentityItem,
-    IdentityKind, LogicalDumpHeader, LogicalValue, PortableItem, RecordItem, RecordOrderViolation,
-    RecordOrderViolationKind, RepositoryItem, SettingItem, SettingKey, TableItem,
+    encode_canonical, verify_dump_file_with_diagnostics, AclItem, DatabaseItem, DumpReader,
+    DumpReport, IdentityItem, IdentityKind, LogicalDumpHeader, LogicalValue, PortableItem,
+    RecordItem, RecordOrderViolation, RecordOrderViolationKind, RepositoryItem, SettingItem,
+    SettingKey, TableItem,
 };
 use shamir_types::access::{Mode, Perm, PermClass};
 use tokio_util::sync::CancellationToken;
@@ -32,6 +37,33 @@ pub(crate) struct Preflight {
     /// Server-wide access entries to restore (carried inside the
     /// `DatabaseItem`; only those the source changed).
     pub(crate) access: Vec<AccessSetting>,
+    /// Per-table record summaries of the artifact, computed during the
+    /// same stream as the inventory. Valid at validate time because the
+    /// input is proven unchanged between here and there (full import:
+    /// `verify_input_unchanged`; idempotent retry: the receipt digest).
+    pub(crate) records: BTreeMap<String, RecordSummary>,
+}
+
+/// Streaming per-table summary of one side of the validate comparison:
+/// record count and a commutative digest (sum of per-record hashes over
+/// raw key + canonical value), so no whole table is held in memory and
+/// record order does not matter.
+#[derive(Default, Clone)]
+pub(crate) struct RecordSummary {
+    pub(crate) count: u64,
+    pub(crate) digest: u64,
+}
+
+pub(crate) fn record_digest(key: &[u8], value: &LogicalValue) -> Result<u64, LogicalImportError> {
+    let canonical =
+        encode_canonical(value).map_err(|e| LogicalImportError::Validation(format!("{e}")))?;
+    let mut hasher = Sha256::new();
+    hasher.update(key);
+    hasher.update(&canonical);
+    let digest: [u8; 8] = hasher.finalize()[..8]
+        .try_into()
+        .expect("sha256 yields at least 8 bytes");
+    Ok(u64::from_le_bytes(digest))
 }
 
 pub(crate) struct AccessSetting {
@@ -89,6 +121,7 @@ impl Preflight {
         let mut reader = DumpReader::new(CancelledRead::new(file, cancel.clone()))
             .map_err(|e| artifact(e, cancel))?;
         let mut records = 0u64;
+        let mut record_summaries: BTreeMap<String, RecordSummary> = BTreeMap::new();
         while let Some(item) = reader.next_item().map_err(|e| artifact(e, cancel))? {
             match item {
                 PortableItem::Identity(identity) => inventory.identity(identity)?,
@@ -99,6 +132,13 @@ impl Preflight {
                 PortableItem::Record(record) => {
                     records += 1;
                     inventory.record(&record)?;
+                    let summary = record_summaries
+                        .entry(format!("{}/{}", record.repository, record.table))
+                        .or_default();
+                    summary.count += 1;
+                    summary.digest = summary
+                        .digest
+                        .wrapping_add(record_digest(&record.raw_key, &record.value)?);
                 }
                 PortableItem::PortableSchema(_)
                 | PortableItem::Validator(_)
@@ -119,7 +159,7 @@ impl Preflight {
                 "schema-only artifact carries record items".into(),
             ));
         }
-        inventory.finish(report)
+        inventory.finish(report, record_summaries)
     }
 }
 
@@ -246,7 +286,11 @@ impl Inventory {
     /// Cross-section coherence: every table's repository is exported, every
     /// ownership/ACL owner name resolves to an exported identity, and every
     /// access setting can be restored.
-    fn finish(self, report: DumpReport) -> Result<Preflight, LogicalImportError> {
+    fn finish(
+        self,
+        report: DumpReport,
+        records: BTreeMap<String, RecordSummary>,
+    ) -> Result<Preflight, LogicalImportError> {
         let database = self
             .database
             .ok_or_else(|| refuse("artifact has no database item"))?;
@@ -287,6 +331,7 @@ impl Inventory {
             tables: self.tables,
             identities: self.identities,
             access,
+            records,
         })
     }
 }

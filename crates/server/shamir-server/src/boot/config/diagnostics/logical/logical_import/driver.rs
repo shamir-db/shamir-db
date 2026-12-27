@@ -118,7 +118,7 @@ async fn import_inner(
         drop(lock);
         return Ok(report);
     }
-    let preflight_started = Instant::now();
+    let preflight_started = phase_begin("preflight");
     let preflight_result = Preflight::run(&args.input, &args, &cancel);
     let preflight_outcome = outcome_of(preflight_result.as_ref().err());
     let preflight = match preflight_result {
@@ -151,7 +151,7 @@ async fn import_inner(
     let outcome = import_into_stage(&stage, &args, &preflight, &cancel, boundary, fault).await;
     match outcome {
         Ok(report) => {
-            let publish_started = Instant::now();
+            let publish_started = phase_begin("publish");
             let published = stage.publish(&args.target, &cancel).await;
             phase(
                 "publish",
@@ -176,7 +176,7 @@ async fn import_inner(
             // before that); wait for their detached flusher tasks to release
             // the stage's fjall locks so the discard's remove cannot hit a
             // locked file on Windows. Fail closed: discard aborted on timeout.
-            let close_started = Instant::now();
+            let close_started = phase_begin("close_wait");
             let released = wait_offline_stores_released(stage.path())
                 .await
                 .map_err(|locked| {
@@ -230,7 +230,7 @@ async fn import_into_stage(
     // stage is published. Records that only lived in a membuffer would
     // otherwise vanish with the engine's memory and the published directory
     // would silently miss them.
-    let flush_started = Instant::now();
+    let flush_started = phase_begin("final_flush");
     let flushed =
         loaded.home.flush_all_waiting().await.map_err(|e| {
             LogicalImportError::Stage(format!("cannot flush the staged database: {e}"))
@@ -254,7 +254,7 @@ async fn import_into_stage(
     // still hold the stage's fjall locks (users subdir included); wait until
     // every store is lock-free BEFORE the fresh validation open, so the open
     // can never race a live store. Fail closed on timeout.
-    let close_started = Instant::now();
+    let close_started = phase_begin("close_wait");
     let released = wait_offline_stores_released(stage.path())
         .await
         .map_err(|locked| {
@@ -279,7 +279,7 @@ async fn import_into_stage(
     // Stage validation reads from a FRESH open of the staged directory, so
     // "validation passed" can never again mean "the loading engine still had
     // the records in memory".
-    let reopen_started = Instant::now();
+    let reopen_started = phase_begin("staging_reopen");
     let reopen = ShamirDb::init(SystemStoreConfig::Fjall(
         stage.path().join("shamir_db_meta.redb"),
     ))
@@ -291,16 +291,8 @@ async fn import_into_stage(
         &format!("outcome={}", outcome_of(reopen.as_ref().err())),
     );
     let reopened = reopen?;
-    let validate_started = Instant::now();
-    let validated = validate::run(
-        &reopened,
-        preflight,
-        &db_name,
-        &loaded.owner_ids,
-        &args.input,
-        cancel,
-    )
-    .await;
+    let validate_started = phase_begin("validate");
+    let validated = validate::run(&reopened, preflight, &db_name, &loaded.owner_ids, cancel).await;
     phase(
         "validate",
         validate_started,
@@ -315,7 +307,7 @@ async fn import_into_stage(
     // Deterministic close (root-cause fix for the Windows rename): wait until
     // every staged store (shamir_db + users) is lock-free BEFORE the stamp,
     // receipt and publish — the rename below can never hit a locked file.
-    let close_started = Instant::now();
+    let close_started = phase_begin("close_wait");
     let released = wait_offline_stores_released(stage.path())
         .await
         .map_err(|locked| {
@@ -349,7 +341,7 @@ async fn import_into_stage(
             ))
         }
     };
-    let hash_started = Instant::now();
+    let hash_started = phase_begin("receipt_hash");
     let hashed = artifact_sha256(&args.input, cancel);
     phase(
         "receipt_hash",
@@ -424,7 +416,7 @@ async fn retry_existing(
         }
         None => return Ok(None),
     }
-    let preflight_started = Instant::now();
+    let preflight_started = phase_begin("preflight");
     let preflight_result = Preflight::run(&args.input, args, cancel);
     let preflight_outcome = outcome_of(preflight_result.as_ref().err());
     let preflight = match preflight_result {
@@ -457,7 +449,7 @@ async fn retry_existing(
             )))
         }
     };
-    let hash_started = Instant::now();
+    let hash_started = phase_begin("receipt_hash");
     let hashed = artifact_sha256(&args.input, cancel);
     phase(
         "receipt_hash",
@@ -496,11 +488,21 @@ async fn retry_existing(
     ))
     .await
     .map_err(|e| LogicalImportError::Receipt(format!("cannot re-open the target engine: {e}")))?;
-    validate::run(&home, &preflight, &db_name, &owner_ids, &args.input, cancel)
+    let validate_started = phase_begin("validate");
+    let validated = validate::run(&home, &preflight, &db_name, &owner_ids, cancel)
         .await
         .map_err(|e| {
             LogicalImportError::Receipt(format!("target no longer matches the artifact: {e}"))
-        })?;
+        });
+    phase(
+        "validate",
+        validate_started,
+        &format!(
+            "stage=retry outcome={}",
+            outcome_of(validated.as_ref().err())
+        ),
+    );
+    validated?;
     drop(home);
     // Deterministic close: the published target must be lock-free when this
     // returns — test helpers and later runs re-open it immediately.
@@ -588,6 +590,31 @@ fn progress(message: &str) {
     eprintln!("logical-import: {message}");
 }
 
+#[cfg(test)]
+mod phase_register_tests {
+    use super::*;
+
+    /// The active-phase register must keep the phase a killed import was
+    /// inside of: `phase_begin` names it and only the matching end-of-phase
+    /// `phase` line (or the next begin) changes it. Red before the register
+    /// existed: a budget-timeout kill could not name the active phase.
+    #[test]
+    fn phase_begin_names_the_active_phase_until_it_completes() {
+        phase_begin("validate");
+        assert_eq!(active_import_phase(), Some("validate"));
+        // The completed phase releases the register ...
+        phase(
+            "validate",
+            Instant::now() - std::time::Duration::from_secs(1),
+            "",
+        );
+        assert_eq!(active_import_phase(), None);
+        // ... and the next begin names the next phase.
+        phase_begin("publish");
+        assert_eq!(active_import_phase(), Some("publish"));
+    }
+}
+
 /// `outcome=ok|error|cancelled` for a fallible phase line: a
 /// `LogicalImportError::Cancelled` maps to `cancelled`, any other `Err` to
 /// `error`, `None` to `ok`. Printed BEFORE the result propagates.
@@ -599,11 +626,56 @@ fn outcome_of(err: Option<&LogicalImportError>) -> &'static str {
     }
 }
 
+/// Phase names the driver can be inside of, indexed by the active-phase
+/// register so a killed import still names the phase that was running
+/// (the end-of-phase `LOGICAL_IMPORT_PHASE` line is only printed when a
+/// phase completes, so a timeout kill loses it today).
+const PHASES: [&str; 12] = [
+    "preflight",
+    "init",
+    "definitions",
+    "record_load",
+    "interner_persist",
+    "input_reverify",
+    "final_flush",
+    "close_wait",
+    "staging_reopen",
+    "validate",
+    "receipt_hash",
+    "publish",
+];
+
+/// 1 + index into [`PHASES`]; 0 = between phases. Written only at the rare
+/// phase transitions, never per record, so a plain atomic is enough.
+static ACTIVE_PHASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Record the start of a named phase: returns the start instant `phase`
+/// measures, and leaves the phase name readable by
+/// [`active_import_phase`] even if the process is killed mid-phase.
+pub(crate) fn phase_begin(name: &'static str) -> Instant {
+    let index = PHASES
+        .iter()
+        .position(|known| *known == name)
+        .map_or(0, |index| index + 1);
+    ACTIVE_PHASE.store(index, std::sync::atomic::Ordering::Relaxed);
+    Instant::now()
+}
+
+/// The import phase the driver last began and has not completed, for
+/// failure-only diagnostics: a budget-timeout kill can name the phase
+/// that was running instead of only the total.
+#[doc(hidden)]
+pub fn active_import_phase() -> Option<&'static str> {
+    let index = ACTIVE_PHASE.load(std::sync::atomic::Ordering::Relaxed);
+    PHASES.get(index.checked_sub(1)?).copied()
+}
+
 /// Phase timing line: single-line, no secrets. Mirrors `progress` but with
 /// a machine-readable `LOGICAL_IMPORT_PHASE phase=<name> elapsed_ms=<ms>
 /// <extras>` shape so CI logs can pin per-phase budgets.
 pub(super) fn phase(phase: &str, started: Instant, extras: &str) {
     let elapsed_ms = started.elapsed().as_millis();
+    ACTIVE_PHASE.store(0, std::sync::atomic::Ordering::Relaxed);
     if extras.is_empty() {
         eprintln!("LOGICAL_IMPORT_PHASE phase={phase} elapsed_ms={elapsed_ms}");
     } else {

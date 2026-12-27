@@ -31,6 +31,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   and restore, and logical dump are unaffected (#2657).
 
 ### Changed
+- The offline logical import's validate stage no longer reads the whole
+  input artifact a fourth time: preflight's existing record stream now
+  carries the per-table record summary that validation compares against,
+  which is sound because the input is already proven unchanged between
+  preflight and validation (re-verified digest on the full-import path,
+  receipt digest on the retry path). On a 1 GiB artifact this roughly
+  halves the validate phase and brings a Windows CI run that was ~1.33x
+  slower than the green baseline back inside the 600 s import budget; the
+  record loader also stops copying every record body a second time.
+  Durability, corruption and input-change refusal, memory bounds and all
+  budgets are unchanged. A budget-timeout failure now also names the import
+  phase that was running when the budget ran out.
 - Breaking: the native Node.js package is now `@shamir/client-node` instead of `shamir-client`. Update imports; release tarballs remain private artifacts (#2658). The compatibility promise made in 0.1.0 covers `@shamir/client` only, not the experimental `@shamir/client-node`.
 - CI: dropped `shamir-connect` from the semver gate's public-API crate list.
   The crate is `publish = false`, the native Rust client consumes
