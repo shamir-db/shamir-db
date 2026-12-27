@@ -153,6 +153,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Dictionary snapshots copy only names above the requested cursor (#2694).
 - Clarified that field resolution can allocate and return build-local ids. Repeated probes borrow the repository key (#2746, #2747).
 
+### Guest builder dependency graph
+- A consumer of `shamir-query-builder` with `default-features = false` no
+  longer pulls `zeroize` through `shamir-types`; default builds are unchanged
+  (#2741-44).
+
 ### Clients: closed subscriptions, early events, server text
 - Events arriving for a closed subscription were held until the connection
   ended and used up the room for early events, so later subscriptions lost
