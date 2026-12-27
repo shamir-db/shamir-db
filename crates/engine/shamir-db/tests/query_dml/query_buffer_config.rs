@@ -63,9 +63,9 @@ async fn setup_with(factory: BoxRepoFactory) -> ShamirDb {
     shamir
 }
 
-/// A repository whose records pass through a write buffer.
+/// A repository whose records go through a read cache.
 async fn setup_shamir() -> ShamirDb {
-    setup_with(BoxRepoFactory::membuffer(
+    setup_with(BoxRepoFactory::read_cached(
         BoxRepoFactory::in_memory(),
         MemBufferConfig::default(),
     ))

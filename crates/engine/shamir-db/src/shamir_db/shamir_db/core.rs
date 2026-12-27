@@ -893,10 +893,7 @@ impl ShamirDb {
             }
             #[cfg(feature = "fjall")]
             BoxRepoFactory::Hybrid(_) => "hybrid",
-            BoxRepoFactory::MemBuffer(f) | BoxRepoFactory::ReadCached(f) => {
-                Self::storage_type_inner(&f.inner, false)
-            }
-            BoxRepoFactory::Cached(f) => Self::storage_type_inner(&f.inner, false),
+            BoxRepoFactory::ReadCached(f) => Self::storage_type_inner(&f.inner, false),
         }
     }
 
@@ -907,10 +904,7 @@ impl ShamirDb {
             BoxRepoFactory::Fjall(f) => Some(f.path.to_string_lossy().to_string()),
             #[cfg(feature = "fjall")]
             BoxRepoFactory::Hybrid(f) => Some(f.info_path.to_string_lossy().to_string()),
-            BoxRepoFactory::MemBuffer(f) | BoxRepoFactory::ReadCached(f) => {
-                Self::extract_path(&f.inner)
-            }
-            BoxRepoFactory::Cached(f) => Self::extract_path(&f.inner),
+            BoxRepoFactory::ReadCached(f) => Self::extract_path(&f.inner),
         }
     }
 

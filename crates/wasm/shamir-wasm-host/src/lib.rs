@@ -47,8 +47,9 @@ pub use wasm::{
     ADMISSION_REJECTION_REASONS, SANCTIONED_HOST_IMPORTS,
 };
 // Re-export so consumers of `create_shamir_source`/`check_shamir_source` can
-// name `CompileOptions` without a direct dependency on the compiler crate.
-pub use shamir_lang::{CompileOptions, Stage as ShamirStage};
+// name `CompileOptions` without a direct dependency on the compiler crate;
+// `LANGUAGE_VERSION` is the language version stamped into catalogue rows.
+pub use shamir_lang::{CompileOptions, Stage as ShamirStage, LANGUAGE_VERSION};
 
 /// Deliberately hidden re-export of the shared owner-private directory
 /// primitive. The server's online-export root validation reuses the exact

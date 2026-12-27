@@ -214,6 +214,18 @@ jobs:
       - name: enable sccache
         uses: ./.github/actions/enable-sccache
       - run: cargo fmt --all -- --check
+      # Audit 5 §37.6: keep the workspace free of unused dependencies. Pinned
+      # tool version — the `taiki-e/install-action@cargo-machete` shorthand
+      # cannot pin (same reasoning as the nextest install below). Scoped to
+      # `crates/` so the excluded tools (tools/fuzz with its own lock) and
+      # vendor/ stay out of the gate. Known-safe
+      # exceptions live in `[package.metadata.cargo-machete]` of
+      # `shamir-engine` (dev-deps used only through `#[path]`-included
+      # foreign test suites that cargo-machete cannot see.).
+      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b  # v2.89.0
+        with:
+          tool: cargo-machete@0.8.0
+      - run: cargo machete crates
       - name: matrix helper unit tests
         run: |
           python3 -I -m unittest discover -s scripts/ci/tests
@@ -320,6 +332,18 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
+      # Audit 5 §37.6: keep the workspace free of unused dependencies. Pinned
+      # tool version — the `taiki-e/install-action@cargo-machete` shorthand
+      # cannot pin (same reasoning as the nextest install above). Scoped to
+      # `crates/` so the excluded tools (tools/fuzz with its own lock) and
+      # vendor/ stay out of the gate. Known-safe
+      # exceptions live in `[package.metadata.cargo-machete]` of
+      # `shamir-engine` (dev-deps used only through `#[path]`-included
+      # foreign test suites that cargo-machete cannot see.).
+      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b  # v2.89.0
+        with:
+          tool: cargo-machete@0.8.0
+      - run: cargo machete crates
       - name: matrix helper unit tests
         run: |
           python3 -I -m unittest discover -s scripts/ci/tests

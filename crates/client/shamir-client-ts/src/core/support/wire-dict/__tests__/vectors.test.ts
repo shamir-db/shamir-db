@@ -218,8 +218,16 @@ describe('shared numeric vectors: fixture integrity', () => {
     // `typed-reply-*-unknown-member` rows plus the 3
     // `queryrecord-reject-{full,projection,result}-unknown-member` rows —
     // each re-encoded canonically with the unknown member dropped,
-    // alongside the earlier reclassifications.
-    expect(rejects.length).toBe(419);
+    // alongside the earlier reclassifications; the #2618 nested-extension
+    // lane added one `typed-reply-*-nested-duplicate-member` reject beside
+    // each of the 10 new NESTED `typed-reply-*-nested-unknown-member`
+    // accept rows (BufferConfigDto in id 20 and DESCRIBE TABLE, Retention,
+    // FieldRuleDto, CompareDto and ForeignKeyDto at field-rule members
+    // 16/17, SchemaMigrationMetadata, SchemaMigrationPredecessor,
+    // SchemaMigrationTarget, ResourceRef); the #2618 round-2 lane adds the
+    // `reject-dbresponse-batch-tombstone-member6` reject (the tombstoned
+    // `BatchResponse` member 6 stays refused inside a success reply).
+    expect(rejects.length).toBe(430);
   });
 
   it('every vector name is unique', () => {

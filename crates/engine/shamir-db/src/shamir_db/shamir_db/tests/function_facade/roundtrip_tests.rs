@@ -1,7 +1,7 @@
-use shamir_engine::function::{CreateFunctionOptions, ModuleHash, TierMode};
+use shamir_engine::function::{CreateFunctionOptions, ModuleHash, TierMode, LANGUAGE_VERSION};
 use shamir_wasm_test_compiler::{compile_rust_source, TestCompileError};
 
-use super::support::{annotated_wasm, create_echo, stored_row};
+use super::support::{annotated_wasm, create_echo, stored_row, without_key};
 use crate::shamir_db::{FunctionSource, FunctionState, ShamirDb};
 use crate::DbError;
 
@@ -172,4 +172,71 @@ async fn drop_removes_function_and_state_entry() {
         .expect_err("dropped function");
     assert!(matches!(err, DbError::NotFound(_)), "got: {err}");
     assert!(db.function_state.get("gone").is_none());
+}
+
+#[tokio::test]
+async fn shamir_source_stamps_and_describes_the_language_version() {
+    let db = ShamirDb::init_memory().await.expect("init");
+    let src = "@entry scalar f() -> i64 { return 1; }";
+    db.create_function_with_opts(
+        "sv",
+        FunctionSource::Shamir(src),
+        CreateFunctionOptions::default(),
+    )
+    .await
+    .expect("create");
+
+    let row = stored_row(&db, "sv").await;
+    assert_eq!(
+        row["lang_version"].as_i64(),
+        Some(i64::from(LANGUAGE_VERSION))
+    );
+
+    let d = db.describe_function("sv").await.expect("describe");
+    assert_eq!(d.lang, "shamir");
+    assert_eq!(d.lang_version, Some(LANGUAGE_VERSION));
+}
+
+#[tokio::test]
+async fn rows_without_a_recorded_version_describe_as_none() {
+    let db = ShamirDb::init_memory().await.expect("init");
+    // The wasm path never writes `lang_version`, matching the row shape the
+    // pre-versioning catalogue left behind.
+    let wasm = annotated_wasm();
+    db.create_function_from_wasm("old", &wasm, false)
+        .await
+        .expect("create");
+
+    let row = stored_row(&db, "old").await;
+    assert!(row.get("lang_version").is_none());
+
+    let d = db.describe_function("old").await.expect("describe");
+    assert_eq!(d.lang, "wasm");
+    assert_eq!(d.lang_version, None);
+}
+
+#[tokio::test]
+async fn legacy_shamir_row_without_version_describes_as_none() {
+    let db = ShamirDb::init_memory().await.expect("init");
+    let src = "@entry scalar f() -> i64 { return 1; }";
+    db.create_function_with_opts(
+        "sv",
+        FunctionSource::Shamir(src),
+        CreateFunctionOptions::default(),
+    )
+    .await
+    .expect("create");
+
+    // Rewrite the row into the pre-versioning shape (no `lang_version`)
+    // through the raw-record seam and describe it again.
+    let row = stored_row(&db, "sv").await;
+    let legacy = without_key(&row, "lang_version");
+    db.system_store()
+        .save_function_meta_record("sv", &legacy)
+        .await
+        .expect("save legacy row");
+
+    let d = db.describe_function("sv").await.expect("describe");
+    assert_eq!(d.lang, "shamir");
+    assert_eq!(d.lang_version, None);
 }

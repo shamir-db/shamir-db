@@ -19,7 +19,9 @@ $ErrorActionPreference = 'Stop'
 # Paths: `%` and spaces everywhere; the data dir holds neither the program
 # nor the configuration (`service/mod.rs windows_grants` refuses that), and
 # the config lives OUTSIDE the data dir.
-$root = Join-Path $env:RUNNER_TEMP 'svc 100% smoke'
+# The installer refuses folders others can change, as the runner's work drive
+# is: only a folder of administrators will do.
+$root = Join-Path $env:ProgramFiles 'svc 100% smoke'
 $prog = Join-Path $root 'prog'
 $conf = Join-Path $root 'conf'
 $data = Join-Path $root 'd% dir'
@@ -129,9 +131,9 @@ observability: { addr: 127.0.0.1:$healthPort }
     Assert-True ($qc.Contains('NT SERVICE\shamir-server')) "service account is not the virtual account: $qc"
 
     # Recursive data-dir grant with inheritance; the dir dump renders the
-    # ACE as NT SERVICE\shamir-server:(OI)(CI)M.
+    # ACE as NT SERVICE\shamir-server:(OI)(CI)(M).
     $dump = icacls.exe $data | Out-String
-    Assert-True ($dump.Contains('NT SERVICE\shamir-server:(OI)(CI)M')) "no (OI)(CI)M grant on data dir: $dump"
+    Assert-True ($dump -match 'NT SERVICE\\shamir-server:\(OI\)\(CI\)\(?M\)?') "no (OI)(CI)M grant on data dir: $dump"
 
     # apply_grants PRE-CREATES the default log and the sidecar as files, so
     # they exist right after install (before any start). File ACE rendering
@@ -219,3 +221,6 @@ observability: { addr: 127.0.0.1:$healthPort }
 
 if ($errors.Count -gt 0) { throw ($errors -join "`n") }
 Write-Host 'windows service smoke: passed'
+# The last native call is the query of the removed service (1060): the step
+# would report it as its own exit code.
+exit 0
