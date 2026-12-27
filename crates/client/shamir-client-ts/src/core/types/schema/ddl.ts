@@ -496,6 +496,8 @@ export interface CheckFunctionRecord {
 
 export interface CreateValidatorOp {
   create_validator: string;
+  /** Source language; required (`'shamir'`) with `source`. */
+  lang?: FunctionLang;
   source?: string;
   wasm?: string;
   replace: boolean;
