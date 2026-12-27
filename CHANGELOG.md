@@ -441,6 +441,12 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Replication status checks no longer perform a separate unfiltered
   pre-read of the subscription catalogue and no longer take the
   process-wide status mutex (#2701).
+
+- Repeated `IN` keys against a sorted index no longer re-scan the same key
+  ranges: a sorted probe's duplicate lookups are now collapsed by the key
+  ranges the scan actually expands to, so `Int(7)` and `Float(7.0)` (which
+  expand to identical ranges) issue one lookup, as they already do on hash
+  and unique indexes (#2725).
 - `DROP USER` no longer deletes from the directory when the target's
   ownership cannot be resolved. Previously, with a user-administration port
   installed but no principal resolver (or a resolver that did not know the
