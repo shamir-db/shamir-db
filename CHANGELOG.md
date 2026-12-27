@@ -32,11 +32,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ### Changed
 - `MemBufferStore::set_many`/`remove_many` resolve the existence of all unique
-  keys with one batched backing read (`get_many`) taken before the batch opens
-  its write epochs, instead of one sequential `get` per key under the write
-  lock. Flags, duplicate handling and dirty/cache revision checks are
-  unchanged; on a backing read error the whole batch is refused and no key is
-  published into the buffer (#2726).
+  keys with one batched backing read (`get_many_existence`) taken before the
+  batch opens its write epochs, instead of one sequential `get` per key under
+  the write lock. Flags, duplicate handling, dirty/cache revision checks and
+  the failure behaviour (earlier keys stay published, the same error is
+  returned) are unchanged (#2726).
 - Write selection no longer re-reads rows that were not written since the
   transaction snapshot: the bytes the selection found are the newest in that
   case (#2721).

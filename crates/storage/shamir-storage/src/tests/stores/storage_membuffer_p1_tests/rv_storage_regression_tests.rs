@@ -8,12 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
-/// #2726 — inner store that counts `get` vs `get_many` calls and can
-/// inject a (non-`NotFound`) storage error for one armed key, once.
+/// #2726 — inner store that counts `get` vs batched existence calls and can
+/// inject a (non-`NotFound`) storage error for one armed key, once, in
+/// input order.
 struct CountingInner {
     inner: Arc<dyn Store>,
     gets: AtomicUsize,
     get_manys: AtomicUsize,
+    get_many_existences: AtomicUsize,
     fail_get_on: Mutex<Option<RecordKey>>,
 }
 #[async_trait]
@@ -37,11 +39,20 @@ impl Store for CountingInner {
     }
     async fn get_many(&self, keys: Vec<RecordKey>) -> DbResult<Vec<Option<Bytes>>> {
         self.get_manys.fetch_add(1, Ordering::AcqRel);
-        if keys.iter().any(|k| self.armed(k)) {
-            self.disarm();
-            return Err(DbError::Storage("injected get failure".into()));
-        }
         self.inner.get_many(keys).await
+    }
+    /// #2726 — ordered results including the one-shot error AT its item:
+    /// keys before the armed key answer from the inner store, the armed key
+    /// yields `Err` and the walk stops (the vector is truncated there).
+    async fn get_many_existence(&self, keys: Vec<RecordKey>) -> Vec<DbResult<bool>> {
+        self.get_many_existences.fetch_add(1, Ordering::AcqRel);
+        let mut results = self.inner.get_many_existence(keys.clone()).await;
+        if let Some(i) = keys.iter().position(|k| self.armed(k)) {
+            self.disarm();
+            results.truncate(i + 1);
+            results[i] = Err(DbError::Storage("injected get failure".into()));
+        }
+        results
     }
     async fn set_many(&self, items: Vec<(RecordKey, Bytes)>) -> DbResult<Vec<bool>> {
         self.inner.set_many(items).await
@@ -76,6 +87,11 @@ impl CountingInner {
     }
     fn disarm(&self) {
         *self.fail_get_on.lock().unwrap() = None;
+    }
+    fn reset_counts(&self) {
+        self.gets.store(0, Ordering::Release);
+        self.get_manys.store(0, Ordering::Release);
+        self.get_many_existences.store(0, Ordering::Release);
     }
 }
 
@@ -406,7 +422,7 @@ async fn rv_storage_995fd07d_exposes_flush_error_counter() {
     );
 }
 #[tokio::test]
-async fn rv_storage_2726_set_many_unique_misses_use_one_get_many() {
+async fn rv_storage_2726_set_many_unique_misses_use_one_batch_existence_read() {
     let r = InMemoryRepo::new();
     let backing = r.store_get("2726-set").await.unwrap();
     let a = RecordKey::from_slice(b"a");
@@ -422,6 +438,7 @@ async fn rv_storage_2726_set_many_unique_misses_use_one_get_many() {
         inner: backing,
         gets: AtomicUsize::new(0),
         get_manys: AtomicUsize::new(0),
+        get_many_existences: AtomicUsize::new(0),
         fail_get_on: Mutex::new(None),
     });
     let s = MemBufferStore::new(counting.clone(), config(10));
@@ -439,11 +456,12 @@ async fn rv_storage_2726_set_many_unique_misses_use_one_get_many() {
         vec![false, false, false, true]
     );
     assert_eq!(counting.gets.load(Ordering::Acquire), 0);
-    assert_eq!(counting.get_manys.load(Ordering::Acquire), 1);
+    assert_eq!(counting.get_manys.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_many_existences.load(Ordering::Acquire), 1);
     assert_eq!(s.dirty_count_for_test(), 4);
 }
 #[tokio::test]
-async fn rv_storage_2726_remove_many_unique_misses_use_one_get_many() {
+async fn rv_storage_2726_remove_many_unique_misses_use_one_batch_existence_read() {
     let r = InMemoryRepo::new();
     let backing = r.store_get("2726-remove").await.unwrap();
     let a = RecordKey::from_slice(b"a");
@@ -458,6 +476,7 @@ async fn rv_storage_2726_remove_many_unique_misses_use_one_get_many() {
         inner: backing,
         gets: AtomicUsize::new(0),
         get_manys: AtomicUsize::new(0),
+        get_many_existences: AtomicUsize::new(0),
         fail_get_on: Mutex::new(None),
     });
     let s = MemBufferStore::new(counting.clone(), config(10));
@@ -470,15 +489,17 @@ async fn rv_storage_2726_remove_many_unique_misses_use_one_get_many() {
         vec![true, true, false]
     );
     assert_eq!(counting.gets.load(Ordering::Acquire), 0);
-    assert_eq!(counting.get_manys.load(Ordering::Acquire), 1);
+    assert_eq!(counting.get_manys.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_many_existences.load(Ordering::Acquire), 1);
     assert_eq!(s.dirty_count_for_test(), 3);
 }
 #[tokio::test]
-async fn rv_storage_2726_batch_existence_error_publishes_nothing() {
+async fn rv_storage_2726_batch_existence_error_publishes_prefix_only() {
     let r = InMemoryRepo::new();
     let backing = r.store_get("2726-fail").await.unwrap();
     let x = RecordKey::from_slice(b"x");
     let gap = RecordKey::from_slice(b"gap");
+    let w = RecordKey::from_slice(b"w");
     backing
         .set(x.clone(), Bytes::from_static(b"old"))
         .await
@@ -487,24 +508,92 @@ async fn rv_storage_2726_batch_existence_error_publishes_nothing() {
         inner: backing,
         gets: AtomicUsize::new(0),
         get_manys: AtomicUsize::new(0),
-        fail_get_on: Mutex::new(Some(gap.clone())),
+        get_many_existences: AtomicUsize::new(0),
+        fail_get_on: Mutex::new(None),
     });
     let s = MemBufferStore::new(counting.clone(), config(10));
     s.disable_background_flusher_for_test();
-    // The armed key fails the batched existence read; nothing may be
-    // published into `dirty` — not even the keys resolved before it (the
-    // old per-key loop left earlier items' entries behind).
-    assert!(s
+    // Keys are deliberately unsorted: `[z, x, gap, w]` fails at `gap`. The
+    // ordered existence result carries the prefix (`z`, `x`), so those
+    // entries stay published into `dirty` even though the call errs; the
+    // failing key and the suffix (`w`) must stay untouched.
+    let z = RecordKey::from_slice(b"z");
+    *counting.fail_get_on.lock().unwrap() = Some(gap.clone());
+    let err = s
         .set_many(vec![
-            (x.clone(), Bytes::from_static(b"n1")),
-            (gap.clone(), Bytes::from_static(b"n2")),
+            (z.clone(), Bytes::from_static(b"nz")),
+            (x.clone(), Bytes::from_static(b"nx")),
+            (gap.clone(), Bytes::from_static(b"ngap")),
+            (w.clone(), Bytes::from_static(b"nw")),
         ])
         .await
-        .is_err());
-    assert_eq!(s.dirty_count_for_test(), 0);
+        .unwrap_err();
+    assert!(
+        matches!(err, DbError::Storage(ref m) if m == "injected get failure"),
+        "the inner error must surface unchanged"
+    );
+    assert_eq!(s.dirty_count_for_test(), 2);
+    assert_eq!(s.get(z.clone()).await.unwrap(), Bytes::from_static(b"nz"));
+    assert_eq!(s.get(x.clone()).await.unwrap(), Bytes::from_static(b"nx"));
+    assert_eq!(counting.get_many_existences.load(Ordering::Acquire), 1);
     *counting.fail_get_on.lock().unwrap() = Some(gap.clone());
-    assert!(s.remove_many(vec![x.clone(), gap.clone()]).await.is_err());
-    assert_eq!(s.dirty_count_for_test(), 0);
+    let err = s
+        .remove_many(vec![w.clone(), x.clone(), gap.clone(), z.clone()])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DbError::Storage(ref m) if m == "injected get failure"),
+        "the inner error must surface unchanged"
+    );
+    // The prefix (`w`, `x`) is published; `x` was already dirty, so only
+    // `w` is new — and `z` (suffix) keeps its set value.
+    assert_eq!(s.dirty_count_for_test(), 3);
+    assert!(s.get(x.clone()).await.is_err());
+    assert!(s.get(gap.clone()).await.is_err());
+    assert!(s.get(w.clone()).await.is_err());
+    assert_eq!(s.get(z.clone()).await.unwrap(), Bytes::from_static(b"nz"));
+    assert_eq!(counting.get_many_existences.load(Ordering::Acquire), 2);
+}
+#[tokio::test]
+async fn rv_storage_2726_warm_cache_skips_existence_reads_for_both_ops() {
+    let r = InMemoryRepo::new();
+    let backing = r.store_get("2726-warm").await.unwrap();
+    let a = RecordKey::from_slice(b"a");
+    let b = RecordKey::from_slice(b"b");
+    for k in [&a, &b] {
+        backing
+            .set(k.clone(), Bytes::from_static(b"v"))
+            .await
+            .unwrap();
+    }
+    let counting = Arc::new(CountingInner {
+        inner: backing,
+        gets: AtomicUsize::new(0),
+        get_manys: AtomicUsize::new(0),
+        get_many_existences: AtomicUsize::new(0),
+        fail_get_on: Mutex::new(None),
+    });
+    let s = MemBufferStore::new(counting.clone(), config(10));
+    s.disable_background_flusher_for_test();
+    s.get(a.clone()).await.unwrap();
+    s.run_pending_cache_tasks().await;
+    counting.reset_counts();
+    assert_eq!(
+        s.set_many(vec![(a, Bytes::from_static(b"na"))])
+            .await
+            .unwrap(),
+        vec![false]
+    );
+    assert_eq!(counting.gets.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_manys.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_many_existences.load(Ordering::Acquire), 0);
+    s.get(b.clone()).await.unwrap();
+    s.run_pending_cache_tasks().await;
+    counting.reset_counts();
+    assert_eq!(s.remove_many(vec![b]).await.unwrap(), vec![true]);
+    assert_eq!(counting.gets.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_manys.load(Ordering::Acquire), 0);
+    assert_eq!(counting.get_many_existences.load(Ordering::Acquire), 0);
 }
 #[tokio::test]
 async fn rv_storage_2726_batch_flags_inner_dirty_and_duplicate_semantics() {
