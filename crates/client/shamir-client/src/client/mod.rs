@@ -37,7 +37,7 @@ pub(crate) use api::{decode_replication_status, replication_status_via};
 pub(crate) use api::TestRequestFrame;
 
 #[cfg(test)]
-pub(crate) use handshake::{run_key_login, run_scram, KeyLoginRequest, ScramRequest};
+pub(crate) use handshake::{run_key_login, run_scram, KeyLoginRequest, ScramOutcome, ScramRequest};
 #[cfg(test)]
 pub(crate) use session::{
     test_holder_verifier, TEST_CONNECTION_NONCE, TEST_GENERATION, TEST_GENERATION_NONCE,

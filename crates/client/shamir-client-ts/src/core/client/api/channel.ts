@@ -51,6 +51,9 @@ export interface ChannelSession {
   generationNonce: Uint8Array;
   connectionNonce: Uint8Array;
   holder: HolderSigner;
+  /** Negotiated query-language major; stamped over every outgoing
+   * `query_version` the builder embedded. */
+  queryVersion: number;
 }
 
 type Reply = Record<string, unknown>;
@@ -172,19 +175,33 @@ export class RequestChannel {
 
   /**
    * Run `req` over another carrier (the REST listener) with this session's
-   * dictionaries: names go out as ids, the reply comes back named.
+   * dictionaries: names go out as ids, the reply comes back named. The
+   * carrier stamps `queryVersion` — the major the caller's REST session
+   * negotiated — over the builder-embedded constant.
    */
-  carry(req: object, transport: (body: Uint8Array) => Promise<Uint8Array>): Promise<Reply> {
+  carry(
+    req: object,
+    transport: (body: Uint8Array) => Promise<Uint8Array>,
+    queryVersion?: number,
+  ): Promise<Reply> {
     return this.numeric.send(req, async (r, absent, ready) => {
       // Results arrive by operation slot; these carry the aliases back.
       const expected = deriveGrantExpectations((r as { batch?: object }).batch ?? {});
-      return decodeDbReply(await transport(this.encode(r, absent, ready)), expected);
+      return decodeDbReply(await transport(this.encode(r, absent, ready, queryVersion)), expected);
     });
   }
 
   /** Lowering attaches the `[repo, Inc]` scope table and turns field names into ids. */
-  private encode(req: object, absent: AbsentNames, ready?: { op: string }): Uint8Array {
-    return encodeDbRequest((ready ?? lowerForWire(this.dictionaries, req, absent)) as never);
+  private encode(req: object, absent: AbsentNames, ready?: { op: string }, stampQueryVersion?: number): Uint8Array {
+    const lowered = (ready ?? lowerForWire(this.dictionaries, req, absent)) as Record<string, unknown>;
+    // The negotiated major wins over whatever the builder embedded, so every
+    // request path (client, dictionary executor, visibility, cursors, admin)
+    // carries the session's agreed version. The carrier stamps the version
+    // its caller negotiated: the stream channel stamps the stream session's
+    // major (`roundtrip`), the REST carrier receives the REST session's major
+    // through `carry`.
+    if (stampQueryVersion !== undefined && 'query_version' in req) lowered['query_version'] = stampQueryVersion;
+    return encodeDbRequest(lowered as never);
   }
 
   private roundtrip(
@@ -231,7 +248,7 @@ export class RequestChannel {
 
       let body: Uint8Array;
       try {
-        body = this.encode(req, absent, ready);
+        body = this.encode(req, absent, ready, this.session.queryVersion);
       } catch (err) {
         this.takePending(rid);
         reject(err instanceof Error ? err : new Error(String(err)));

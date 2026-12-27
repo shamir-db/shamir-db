@@ -1401,6 +1401,18 @@
        "wire": "expires_at_ns",
        "type": "u64",
        "serde": []
+      },
+      {
+       "name": "query_version_min",
+       "wire": "query_version_min",
+       "type": "Option<u8>",
+       "serde": []
+      },
+      {
+       "name": "query_version_max",
+       "wire": "query_version_max",
+       "type": "Option<u8>",
+       "serde": []
       }
      ]
     },

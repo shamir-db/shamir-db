@@ -33,6 +33,32 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 ### Changed
 - Breaking: the native Node.js package is now `@shamir/client-node` instead of `shamir-client`. Update imports; release tarballs remain private artifacts (#2658). The compatibility promise made in 0.1.0 covers `@shamir/client` only, not the experimental `@shamir/client-node`.
 
+### Changed
+- CI: dropped `shamir-connect` from the semver gate's public-API crate list.
+  The crate is `publish = false`, the native Rust client consumes
+  `server::rest_nonce` internally, and the shared-only API stays reachable
+  through the existing `shamir-client` re-exports. No Rust API is removed;
+  not a breaking change.
+- Query-version negotiation now works both ways. Previously a session grant
+  announced only the highest supported query-language major, so a client could
+  not know the server's floor, and a server that announced nothing at all was
+  accepted with unknown capabilities. Now every session grant (password login,
+  key login, activation, reconnect) and the REST session reply carry both
+  bounds of the supported major range. The Rust, TypeScript and Node clients
+  negotiate the highest common major at the connection and send it in every
+  request; an incompatible or unannounced peer fails at the connection with
+  one typed error that names both ranges, before the first request
+  (`ClientError::QueryVersionIncompatible` in Rust,
+  `query_version_incompatible` in TypeScript and Node).
+- Breaking: clients now refuse servers that do not announce a query-version
+  range; such servers can no longer be connected to.
+- Breaking: the REST `rest_session_opened` reply gained two members carrying
+  the announced supported query-language range, `query_version_min` and
+  `query_version_max`. A server conforming to this release always sends both;
+  as additions to a success reply, a reply without them still decodes, and the
+  Rust, TypeScript and Node clients refuse such a grant with the typed
+  `query_version_incompatible` error before the first REST request.
+
 ### Added
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist
   of existing absolute root directories that operator-started online backup
@@ -93,6 +119,13 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   hook between the two catalogue writes), verify fail-closed reads in the
   window plus catalogue/registry names, artifact identity and invocation
   before and after a real restart.
+- Numeric outer buffer-configuration receipt (reply id 20): first-party clients
+  now skip members of the id-20 reply record they do not know — including
+  values nested inside a skipped member — do not return them to the caller and
+  do not write them back in any later request. Requests remain strict (an
+  unknown request member is refused) and a duplicate receipt id remains
+  invalid. This documents only the implemented id-20 behavior; it does not
+  imply that the remaining receipts or the named encodings are fixed.
 
 ### Vector search during a quantization transition no longer stalls the runtime
 - Fixed: while an SQ8 quantization fit was settling, filtered and unfiltered

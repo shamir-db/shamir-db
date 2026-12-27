@@ -522,6 +522,38 @@ test('session, envelope and deadline reasons are typed; only a refusal before ex
   }
 });
 
+test('a query-version mismatch is refused at connect with both ranges; a missing bound is null', async () => {
+  const options = { host: '127.0.0.1', port: 1, username: 'u', password: SECRET };
+  const cases = [
+    ['query_version_incompatible:2:4:1:3', 2, 4, 1, 3],
+    ['query_version_incompatible:2:4:none:3', 2, 4, null, 3],
+    ['query_version_incompatible:2:4:none:none', 2, 4, null, null],
+  ];
+  try {
+    for (const [reason, clientMin, clientMax, serverMin, serverMax] of cases) {
+      nativeFailure = reason;
+      await assert.rejects(() => wrapper.ShamirClient.connectPlain(options), error => {
+        assert.ok(error instanceof wrapper.QueryVersionIncompatibleError);
+        assert.equal(error.name, 'QueryVersionIncompatibleError');
+        assert.equal(error.code, 'query_version_incompatible');
+        assert.equal(error.retryable, false);
+        assert.equal(error.clientMin, clientMin);
+        assert.equal(error.clientMax, clientMax);
+        assert.equal(error.serverMin, serverMin);
+        assert.equal(error.serverMax, serverMax);
+        assert.match(error.message, /this client supports 2–4/);
+        const serverText = serverMin === null && serverMax === null
+          ? 'none–none'
+          : `${serverMin === null ? 'none' : serverMin}–${serverMax === null ? 'none' : serverMax}`;
+        assert.ok(error.message.includes(`the server supports ${serverText}`));
+        return true;
+      });
+    }
+  } finally {
+    nativeFailure = undefined;
+  }
+});
+
 test('the questions about an error have the TypeScript meaning', async () => {
   const db = code => new wrapper.ShamirDbError(code, '');
   assert.ok(wrapper.isOutcomeUnknown(new wrapper.ConnectionClosedError('peer eof')));

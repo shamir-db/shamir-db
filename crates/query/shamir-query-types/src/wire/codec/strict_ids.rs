@@ -83,6 +83,7 @@ struct ContextMap<'m, A> {
     fields: &'static [&'static str],
     member: &'m Cell<Option<u64>>,
     wrapped: &'m Cell<bool>,
+    seen: Option<shamir_collections::TSet<u64>>,
 }
 
 impl<'de, A: MapAccess<'de>> MapAccess<'de> for ContextMap<'_, A> {
@@ -95,7 +96,19 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for ContextMap<'_, A> {
         let result = self.inner.next_key_seed(StrictSeed(seed));
         match result {
             Ok(Some(key)) => {
-                self.member.set(LAST_IDENTIFIER.with(Cell::get));
+                let id = LAST_IDENTIFIER.with(Cell::get);
+                if let (Some(seen), Some(id)) = (&mut self.seen, id) {
+                    if !seen.insert(id) {
+                        self.wrapped.set(true);
+                        return Err(context_member(
+                            self.type_name,
+                            id,
+                            field_display_name(self.fields, id),
+                            <A::Error as de::Error>::custom("duplicate receipt member"),
+                        ));
+                    }
+                }
+                self.member.set(id);
                 Ok(Some(key))
             }
             Ok(None) => Ok(None),
@@ -164,6 +177,8 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for StructMapVisitor<V> {
             fields,
             member: &member,
             wrapped: &wrapped,
+            seen: (type_name == "MirrorBufferConfig" || type_name == "BufferConfigReceipt")
+                .then(shamir_collections::TSet::default),
         });
         match result {
             Err(error) if !wrapped.get() => {

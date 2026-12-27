@@ -212,11 +212,11 @@ describe('shared numeric vectors: fixture integrity', () => {
       'queryrecord-reject-typed-plan-empty-map',
       'queryrecord-reject-unknown-id-8',
     ]);
-    // The shared Rust JSON now carries 435 rejects (11 token accepts
+    // The shared Rust JSON now carries 434 rejects (11 token accepts
     // reclassified, two key-choice refusals added, the eight
     // `*-network-refused` artifact rows are accept rows again, two REST
     // session rows).
-    expect(rejects.length).toBe(435);
+    expect(rejects.length).toBe(434);
   });
 
   it('every vector name is unique', () => {
@@ -632,9 +632,16 @@ describe('shared numeric vectors: reject vectors throw the typed error', () => {
     }
   }
 
-  it('every reject vector throws WireStrictError with the JSON error kind', () => {
+  it('every reject vector throws WireStrictError with the JSON error kind, except legacy extensible payloads', () => {
+    // These shared rows still say reject; map-service-replies.test.ts checks
+    // their TypeScript decode and canonical re-encode as accept cases.
+    const legacyExtensiblePayloads = new Set([
+      'typed-reply-list-subscriptions-unknown-member',
+      'typed-reply-list-publications-unknown-member',
+    ]);
+    const currentRejects = rejects.filter((vector) => !legacyExtensiblePayloads.has(vector.name));
     const failures: string[] = [];
-    for (const vector of rejects) {
+    for (const vector of currentRejects) {
       const observed = observeReject(vector);
       if (observed.message !== undefined) {
         failures.push(`${vector.name}: ${observed.message}`);
@@ -644,7 +651,7 @@ describe('shared numeric vectors: reject vectors throw the typed error', () => {
         failures.push(`${vector.name}: expected kind ${String(vector.error)}, got ${observed.kind}`);
       }
     }
-    expect(failures, `${rejects.length} reject vectors`).toEqual([]);
+    expect(failures, `${currentRejects.length} reject vectors`).toEqual([]);
   });
 
   it('the thrown errors really are WireStrictError instances (spot check)', () => {

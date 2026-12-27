@@ -53,7 +53,6 @@ import type {
 import { PasswordChangedError, LoggedOutError } from '../support/errors.js';
 import { CursorIterator } from './cursor-iterator.js';
 import type { QueryBuildable } from './cursor-iterator.js';
-import { CURRENT_QUERY_LANG_VERSION } from '../protocol/scram.js';
 import type { RotationInProgress } from '../protocol/protocol.js';
 import { signCanonical } from '../protocol/hmac.js';
 import {
@@ -153,8 +152,9 @@ export class ShamirClient {
   /** Per-`(db, repo)` dictionaries delivered at authorization (FK1-D §4). */
   private readonly _dictionaries: DictionaryCache;
   /**
-   * Max query-language version advertised by the server in auth_ok / grant.
-   * 0 = pre-v2 server (no id-keyed write path). Set once at connect/reconnect.
+   * Query-language major negotiated at the connection (highest common major
+   * with the grant's announced range). Set once at connect/reconnect; every
+   * `query_version`-carrying request carries it.
    */
   private readonly _serverQueryVersion: number;
   /**
@@ -191,7 +191,7 @@ export class ShamirClient {
     this._holder = opened.holder;
     this._serverPubKey = opened.serverPubKey;
     this._expiresAtNs = opened.expiresAtNs;
-    this._serverQueryVersion = opened.serverQueryVersion ?? 0;
+    this._serverQueryVersion = opened.serverQueryVersion;
     this._normalizedUser = opened.normalizedUser;
     this._channelBinding = opened.binding;
     this._trustedPin = opened.trustedPin;
@@ -207,6 +207,7 @@ export class ShamirClient {
         generationNonce: opened.generationNonce,
         connectionNonce: opened.connectionNonce,
         holder: opened.holder,
+        queryVersion: this._serverQueryVersion,
       },
       this.subscriptionRouter,
       opened.dictionaries,
@@ -350,7 +351,7 @@ export class ShamirClient {
       holder: this._holder,
       requestTimeoutMs: this.channel.requestTimeoutMs,
       control: (req) => this.channel.send(req),
-      carry: (req, transport) => this.channel.carry(req, transport),
+      carry: (req, transport, queryVersion) => this.channel.carry(req, transport, queryVersion),
     }, authority, options);
   }
 
@@ -393,7 +394,7 @@ export class ShamirClient {
         ? { ...(batch as Record<string, unknown>) }
         : { ...(batch as object) };
     if (visibilityWait !== undefined) enrichedBatch.visibility_wait = normalizeWait(visibilityWait);
-    const r = await this.channel.send({ op: 'execute', query_version: CURRENT_QUERY_LANG_VERSION, db, batch: enrichedBatch }, options);
+    const r = await this.channel.send({ op: 'execute', query_version: this._serverQueryVersion, db, batch: enrichedBatch }, options);
     // DbResponse::Batch is `{ kind: "batch", response: BatchResponse }` —
     // unwrap the envelope so callers get the BatchResponse directly.
     if (r.kind === 'batch' && r.response !== undefined) {
@@ -416,7 +417,8 @@ export class ShamirClient {
   }
 
   /**
-   * Max query-language version advertised by the server. `0` means pre-v2.
+   * Query-language major negotiated at the connection; the value every
+   * `query_version`-carrying request carries.
    */
   serverQueryVersion(): number {
     return this._serverQueryVersion;
@@ -445,7 +447,7 @@ export class ShamirClient {
   ): Promise<TxOpened> {
     const r = await this.channel.send({
       op: 'tx_begin',
-      query_version: CURRENT_QUERY_LANG_VERSION,
+      query_version: this._serverQueryVersion,
       db,
       repo,
       ...(isolation !== undefined ? { isolation } : {}),
@@ -471,7 +473,7 @@ export class ShamirClient {
     batch: object,
     options?: CallOptions,
   ): Promise<BatchResponse> {
-    const r = await this.channel.send({ op: 'tx_execute', query_version: CURRENT_QUERY_LANG_VERSION, db, tx_handle: txHandle, batch }, options);
+    const r = await this.channel.send({ op: 'tx_execute', query_version: this._serverQueryVersion, db, tx_handle: txHandle, batch }, options);
     if (r.kind === 'tx_batch' && r.response !== undefined) {
       return r.response as BatchResponse;
     }

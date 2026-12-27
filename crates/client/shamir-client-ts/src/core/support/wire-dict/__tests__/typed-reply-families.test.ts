@@ -50,6 +50,7 @@ interface VectorRecord {
   readonly kind: 'accept' | 'reject';
   readonly error?: string;
   readonly hex: string;
+  readonly canonicalHex?: string;
 }
 
 const vectors = JSON.parse(readFileSync(VECTORS_URL, 'utf8')) as readonly VectorRecord[];
@@ -330,7 +331,7 @@ describe('replies as the Rust serializer writes them', () => {
     const failures = rows.flatMap((row) => {
       try {
         const actual = adapterRoundTrip(bytesOf(row.hex));
-        return actual === row.hex ? [] : [`${row.name}: ${actual}`];
+        return actual === (row.canonicalHex ?? row.hex) ? [] : [`${row.name}: ${actual}`];
       } catch (error) {
         return [`${row.name}: ${String(error)}`];
       }

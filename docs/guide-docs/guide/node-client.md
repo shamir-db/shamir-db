@@ -374,7 +374,7 @@ await client.revokeAuthKey(kid);
 
 ## Подсказки входа
 
-`client.rotationInProgress()` — идущая смена ключа сервера, о которой сообщил успешный вход (`previousPub`, `transitionUntilNs`), или `null`; `client.kdfUpgradeRequired()` — сервер просит сменить пароль ради усиления KDF; `client.serverQueryVersion()` — версия языка запросов сервера.
+`client.rotationInProgress()` — идущая смена ключа сервера, о которой сообщил успешный вход (`previousPub`, `transitionUntilNs`), или `null`; `client.kdfUpgradeRequired()` — сервер просит сменить пароль ради усиления KDF; `client.serverQueryVersion()` — согласованная при соединении мажорная версия языка запросов: наибольший общий мажор из диапазона `[min, max]`, который сервер объявил в grant. Если диапазоны не пересекаются или сервер диапазона не объявил, соединение не открывается: ошибка `QueryVersionIncompatibleError` (код `query_version_incompatible`) приходит до первого запроса и называет оба диапазона.
 
 ## Журнал изменений и пользователи
 
