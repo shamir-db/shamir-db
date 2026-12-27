@@ -213,12 +213,14 @@ function buildOp(op: FixtureOp): Parameters<typeof schemaMigration>[3][number] {
         arg<string>(a, 'to'),
       );
     case 'check_function': {
-      // Exactly one of source/wasm is passed through verbatim — no defaulting
-      // (`checkFunction` itself throws when neither or both are present).
-      return migrationDdl.checkFunction({
-        source: opt<string>(a, 'check_source'),
-        wasm: opt<string>(a, 'check_wasm'),
-      });
+      // Raw canonical fixture, as `create_function` above: the case names no
+      // language, which the typed wrapper requires with a source.
+      const spec: Record<string, unknown> = {};
+      const source = opt<string>(a, 'check_source');
+      if (source !== undefined) spec.source = source;
+      const wasm = opt<string>(a, 'check_wasm');
+      if (wasm !== undefined) spec.wasm = wasm;
+      return markBuilderMigrationOp({ operation: 'check_function', payload: { check_function: spec } as never });
     }
     case 'alter_function':
       return migrationDdl.alterFunction(
