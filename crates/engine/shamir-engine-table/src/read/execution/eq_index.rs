@@ -32,19 +32,27 @@ impl EqIndex {
     /// #2725: drop duplicate lookup sets, keeping the first-occurrence
     /// order. Hash and unique probes are deduped by canonical key, so
     /// distinct numeric forms of one value (`Int(7)` vs `F64(7.0)`) collapse
-    /// into one lookup; a sorted probe is deduped by its single sort key.
-    /// Sets with no key at all are kept (the lookup itself answers `None`).
+    /// into one lookup; a sorted probe is deduped by the key ranges its scan
+    /// actually expands to (`sort_codec::comparison_ranges`). A set with no
+    /// key is kept (the lookup itself answers `None`).
     pub(crate) fn dedup(self, mut sets: Vec<Vec<InnerValue>>) -> Vec<Vec<InnerValue>> {
-        let mut seen = shamir_collections::TSet::<Vec<u8>>::default();
-        sets.retain(|values| {
-            let key = match self.kind {
-                EqIndexKind::Hash | EqIndexKind::Unique => {
+        match self.kind {
+            EqIndexKind::Hash | EqIndexKind::Unique => {
+                let mut seen = shamir_collections::TSet::<Vec<u8>>::default();
+                sets.retain(|values| {
                     shamir_index::base_index::index_keys::canonical_from_values(values)
-                }
-                EqIndexKind::Sorted => values.first().and_then(sort_key),
-            };
-            key.is_none_or(|key| seen.insert(key))
-        });
+                        .is_none_or(|key| seen.insert(key))
+                });
+            }
+            EqIndexKind::Sorted => {
+                let mut seen = shamir_collections::TSet::default();
+                sets.retain(|values| {
+                    values.first().and_then(sort_key).is_none_or(|key| {
+                        seen.insert(sort_codec::comparison_ranges(Some(&key), Some(&key)))
+                    })
+                });
+            }
+        }
         sets
     }
 

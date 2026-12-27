@@ -350,7 +350,9 @@ impl TableManager {
                         if all_literal && !sets.is_empty() {
                             // #2725: dedup physical keys before the lookups,
                             // keeping the first-occurrence order and every
-                            // distinct numeric form.
+                            // distinct numeric form (the chosen index dedups
+                            // again by its own effective keys at point of
+                            // use).
                             let lookup_sets = dedup_lookup_sets(sets);
                             items.push(IndexableItem {
                                 filter_idx: i,
