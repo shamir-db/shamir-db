@@ -1,10 +1,10 @@
 בְּשֵׁם יהוה הָרַחֲמָן וְהַחַנּוּן
 
-# Node.js-клиент (`shamir-client`, napi)
+# Node.js-клиент (`@shamir/client-node`, napi)
 
-Как подключиться к серверу из Node.js нативным биндингом `shamir-client` (крейт `crates/client/shamir-client-node`). Какие способы входа и транспорты вообще есть — в [`client-matrix.md`](./client-matrix.md).
+Как подключиться к серверу из Node.js нативным биндингом `@shamir/client-node` (крейт `crates/client/shamir-client-node`). Какие способы входа и транспорты вообще есть — в [`client-matrix.md`](./client-matrix.md).
 
-Батчи собираются билдерами из `@shamir/client` (`Batch`, `ddl`, `write`, `Query`, `filter`): `Batch.create(id).add(alias, операция)....build()`. Объект `{ id, queries }` руками не пишется.
+Батчи собираются билдерами из `@shamir/client` (`Batch`, `ddl`, `write`, `Query`, `filter`): `Batch.create(id).add(alias, операция)....build()`. С 0.1.0 `@shamir/client` покрывают обещанием совместимости; `@shamir/client-node` — экспериментальный и вне его. Объект `{ id, queries }` руками не пишется.
 
 Схемные миграции приложения из Node идут через типизированный API `@shamir/client` (`ApplicationMigrationClient`, `ApplicationMigrationSet`) поверх этого же биндинга как транспорта — см. [`SCHEMA_MIGRATIONS.md`](../../../crates/client/shamir-client-ts/docs/SCHEMA_MIGRATIONS.md).
 
@@ -24,7 +24,7 @@
 <!-- js-declare admin: ShamirClient -->
 <!-- js-declare sessionHandle: bigint -->
 <!-- js-declare batch: object -->
-<!-- js-declare resp: import('shamir-client').BatchResponse -->
+<!-- js-declare resp: import('@shamir/client-node').BatchResponse -->
 <!-- js-declare reread: () => Promise<void> -->
 <!-- js-declare opId: string -->
 <!-- js-declare requestExecId: bigint -->
@@ -41,7 +41,7 @@ const { Batch, ddl, write, Query, filter } = require('@shamir/client');
 
 ## `execute`: имена полей и `@shamir/client`
 
-`execute(db, batch)` принимает объект из `Batch.build()` и возвращает результаты по алиасам, строки — с именами полей. По проводу идут только числа: имена в id и обратно переводит пакет `@shamir/client` (`@shamir/client/numeric`). У `shamir-client` это необязательная peer-зависимость той же версии, поэтому ставятся оба архива:
+`execute(db, batch)` принимает объект из `Batch.build()` и возвращает результаты по алиасам, строки — с именами полей. По проводу идут только числа: имена в id и обратно переводит пакет `@shamir/client` (`@shamir/client/numeric`). У `@shamir/client-node` это необязательная peer-зависимость той же версии, поэтому ставятся оба архива:
 
 ```sh
 npm install ./shamir-client-node-<target>-<tag>.tgz ./shamir-client-ts-<tag>.tgz
@@ -57,7 +57,7 @@ npm install ./shamir-client-node-<target>-<tag>.tgz ./shamir-client-ts-<tag>.tgz
 ## Сессия (SCRAM): TCP+TLS
 
 ```js
-const { ShamirClient } = require('shamir-client');
+const { ShamirClient } = require('@shamir/client-node');
 
 const client = await ShamirClient.connect({
   host: '127.0.0.1',
@@ -162,7 +162,7 @@ const client = await ShamirClient.connectKey({
 Без `trustedPin` и без `acceptNewHost: true` вход по паролю заканчивается ошибкой `UnknownServerError` до отправки чего-либо, производного от пароля. В `presentedPin` — отпечаток `SHA256(server_pub_key)`, который предъявил сервер: сверьте его по доверенному каналу и повторите вход с `trustedPin`.
 
 ```js
-const { ShamirClient, UnknownServerError } = require('shamir-client');
+const { ShamirClient, UnknownServerError } = require('@shamir/client-node');
 
 const options = { host: 'db.example.com', port: 7331, serverName: 'db.example.com', username: 'alice', password };
 let client;
@@ -281,14 +281,14 @@ controller.abort(); // pending отклоняется с ShamirAbortError (name:
 ## Квитанции
 
 ```js
-const { reconcileReceipts } = require('shamir-client');
+const { reconcileReceipts } = require('@shamir/client-node');
 
 const { receipts } = await client.executeWithReceipts('shop', batch); // нетранзакционный батч
 const seen = await reconcileReceipts(receipts, (repo, version) =>
   client.waitForVisibility('shop', repo, version, { mode: 'strict' }));
 ```
 
-`executeWithReceipts` и `reconcileReceipts` экспортирует и сам пакет `shamir-client`.
+`executeWithReceipts` и `reconcileReceipts` экспортирует и сам пакет `@shamir/client-node`.
 
 ## Курсоры
 

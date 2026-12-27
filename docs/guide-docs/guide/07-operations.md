@@ -322,7 +322,7 @@ listeners: [
 | Клиент | Вызов | Что он сообщает после успеха |
 |---|---|---|
 | Rust `shamir-client` | `client.change_password(old, new, ActiveKeysChoice::KeepActive \| RevokeAll)` | клиент закрыт; дальнейшие вызовы — `ConnectionClosed(CloseCause::PasswordChanged)` |
-| Node `shamir-client` | `client.changePassword(old, new, 'keep_active' \| 'revoke_all')` | дальнейшие вызовы — `PasswordChangedError` |
+| Node `@shamir/client-node` | `client.changePassword(old, new, 'keep_active' \| 'revoke_all')` | дальнейшие вызовы — `PasswordChangedError` |
 | TypeScript `@shamir/client` | `client.changePassword(old, new, 'keep_active' \| 'revoke_all')` | дальнейшие вызовы — `PasswordChangedError` |
 | Административная оболочка | `password change --active-keys keep_active\|revoke_all` | `sessions_ended: true`; следующая команда — `primary_login_required` |
 
