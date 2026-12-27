@@ -120,6 +120,23 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   typed newtype edge to the `RefStep` register row, so the reply-numbering
   gate covers the query-reference navigation too.
   Wire-format only; no API changed.
+
+- The offline logical import's validate stage reuses the per-table record
+  summary preflight already distilled instead of reading the input
+  artifact again; the whole-file digest computed at preflight is compared
+  again after validation, before the receipt is written and the target is
+  published, on the first import and on the idempotent-retry path alike.
+  The record loader moves the encoded record body into the WAL op as a
+  `bytes::Bytes` handle instead of cloning the body. The record load runs
+  on a fixed pool of workers, each fed through a bounded chunk queue:
+  records carry a global ordinal, at most two blocks per repository are
+  in flight, active names are unique, and the aggregate projected
+  preflush is bounded by the unsent-bytes budget except for a single
+  oversized row. On a worker failure the load stops, the `record_load`
+  line reports the counters as unavailable, one global import error is
+  surfaced, and nothing is published. A budget-timeout failure now names
+  the import phase that was running, and the budget test's elapsed-time
+  assertion names the slowest completed import phase.
 - Breaking: the native Node.js package is now `@shamir/client-node` instead of `shamir-client`. Update imports; release tarballs remain private artifacts (#2658). The compatibility promise made in 0.1.0 covers `@shamir/client` only, not the experimental `@shamir/client-node`.
 - CI: dropped `shamir-connect` from the semver gate's public-API crate list.
   The crate is `publish = false`, the native Rust client consumes
