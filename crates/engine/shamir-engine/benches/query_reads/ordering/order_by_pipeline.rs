@@ -182,14 +182,37 @@ async fn assert_index_control(mgr_sorted: &TableManager, mgr_plain: &TableManage
         }
     }
 
-    let read_rows = async |mgr: &TableManager| {
+    let read_result = async |mgr: &TableManager| {
         let interner = mgr.interner_for_test().get().await.unwrap();
         let refs = new_map();
         let ctx = FilterContext::new(interner, &refs);
-        mgr.read(&q, &ctx).await.unwrap().records
+        mgr.read(&q, &ctx).await.unwrap()
     };
-    let sorted_rows = read_rows(mgr_sorted).await;
-    let plain_rows = read_rows(mgr_plain).await;
+    let sorted_res = read_result(mgr_sorted).await;
+    let plain_res = read_result(mgr_plain).await;
+    // Actual reads: indexed stats must name the sorted-index first-K path, plain stats None.
+    let sorted_used = sorted_res
+        .stats
+        .as_ref()
+        .expect("indexed read stats")
+        .index_used
+        .as_deref();
+    assert!(
+        sorted_used.is_some_and(|i| i.starts_with("sorted_idx_") && i.ends_with("_first_k")),
+        "indexed read stats must report sorted_idx_.._first_k, got {sorted_used:?}"
+    );
+    let plain_used = plain_res
+        .stats
+        .as_ref()
+        .expect("plain read stats")
+        .index_used
+        .as_deref();
+    assert!(
+        plain_used.is_none(),
+        "plain-table read stats must not report an index, got {plain_used:?}"
+    );
+    let sorted_rows = sorted_res.records;
+    let plain_rows = plain_res.records;
     assert_eq!(sorted_rows.len(), 100, "indexed read must return 100 rows");
     assert_eq!(plain_rows.len(), 100, "plain read must return 100 rows");
     for (k, (a, b)) in sorted_rows.iter().zip(&plain_rows).enumerate() {

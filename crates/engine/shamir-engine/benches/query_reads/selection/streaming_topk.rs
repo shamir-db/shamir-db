@@ -151,6 +151,13 @@ fn assert_same_answer(streaming: &[QueryRecord], full: &[QueryRecord], k: u64) {
             s_score, f_score,
             "row {i}: ORDER BY answer diverged between paths (score)"
         );
+        // Zero-based position pin: scores are `(i * 7919) % n`, distinct and
+        // covering `0..n` (7919 coprime to 1000/2000), so ASC row `i` must
+        // carry score `i` — in the streaming cell AND therefore the full one.
+        assert_eq!(
+            s_score, i as i64,
+            "row {i}: ascending score must equal the zero-based row position, got {s_score}"
+        );
         assert_eq!(
             s_name, f_name,
             "row {i}: ORDER BY answer diverged between paths (name)"

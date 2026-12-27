@@ -90,6 +90,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
     it('Eq filter via litU64 for i64::MAX+1 matches only that row', async () => {
       const rows = await client!.db(dbName).query('vals')
         .where(filter.eq('n', filter.litU64(I64_MAX_PLUS_1))).rows();
+      expect(rows.length).toBe(1);
       expect(rows[0]!.id).toBe('big2');
       expect(rows[0]!.n).toBe(I64_MAX_PLUS_1);
     });

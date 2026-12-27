@@ -153,6 +153,18 @@ async fn walk_pages(mgr: &TableManager, depth: usize, check_every_y: bool) -> us
         );
 
         if check_every_y {
+            // Preflight-only pin: every page must take the sorted-index keyset path.
+            let used = result
+                .stats
+                .as_ref()
+                .expect("keyset page stats")
+                .index_used
+                .as_deref()
+                .expect("keyset page index_used");
+            assert!(
+                used.starts_with("sorted_idx_") && used.ends_with("_keyset"),
+                "page {p} of depth-{depth} walk must take the sorted-index keyset path, got `{used}`"
+            );
             for (j, r) in result.records.iter().enumerate() {
                 let y = r
                     .get_value_i64("y")
