@@ -16,6 +16,13 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Changed
+- CI: dropped `shamir-connect` from the semver gate's public-API crate list.
+  The crate is `publish = false`, the native Rust client consumes
+  `server::rest_nonce` internally, and the shared-only API stays reachable
+  through the existing `shamir-client` re-exports. No Rust API is removed;
+  not a breaking change.
+
 ### Added
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist
   of existing absolute root directories that operator-started online backup
