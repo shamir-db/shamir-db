@@ -369,9 +369,14 @@ impl OperationDoc {
             } => {
                 let mut create = ddl::create_function(name.clone()).hmac(String::new());
                 match (source, wasm_base64) {
-                    (Some(source), _) => {
-                        let lang = source_lang(lang.as_deref(), "create_function")?;
+                    (Some(source), wasm) => {
+                        let lang =
+                            source_lang(lang.as_deref(), "create_function").map_err(detail)?;
                         create = create.source(lang, source.clone());
+                        // Both given: passed on, the server refuses the pair.
+                        if let Some(wasm) = wasm {
+                            create = create.wasm(wasm.clone());
+                        }
                     }
                     (None, Some(wasm)) => {
                         wasm_lang(lang.as_deref()).map_err(detail)?;
@@ -410,9 +415,14 @@ impl OperationDoc {
             } => {
                 let mut check = ddl::check_function();
                 match (source, wasm_base64) {
-                    (Some(source), _) => {
-                        let lang = source_lang(lang.as_deref(), "check_function")?;
+                    (Some(source), wasm) => {
+                        let lang =
+                            source_lang(lang.as_deref(), "check_function").map_err(detail)?;
                         check = check.source(lang, source.clone());
+                        // Both given: passed on, the server refuses the pair.
+                        if let Some(wasm) = wasm {
+                            check = check.wasm(wasm.clone());
+                        }
                     }
                     (None, Some(wasm)) => {
                         wasm_lang(lang.as_deref()).map_err(detail)?;
@@ -436,9 +446,14 @@ impl OperationDoc {
             } => {
                 let mut create = ddl::create_validator(name.clone()).hmac(String::new());
                 match (source, wasm_base64) {
-                    (Some(source), _) => {
-                        let lang = source_lang(lang.as_deref(), "create_validator")?;
+                    (Some(source), wasm) => {
+                        let lang =
+                            source_lang(lang.as_deref(), "create_validator").map_err(detail)?;
                         create = create.source(lang, source.clone());
+                        // Both given: passed on, the server refuses the pair.
+                        if let Some(wasm) = wasm {
+                            create = create.wasm(wasm.clone());
+                        }
                     }
                     (None, Some(wasm)) => {
                         wasm_lang(lang.as_deref()).map_err(detail)?;

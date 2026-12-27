@@ -483,7 +483,7 @@ impl FunctionCreate {
             net_grants,
             optimize,
             yes,
-        } = *self;
+        } = self;
         let mut create = ddl::create_function(name.clone());
         create = match module(&file)? {
             Module::Wasm(wasm) => {

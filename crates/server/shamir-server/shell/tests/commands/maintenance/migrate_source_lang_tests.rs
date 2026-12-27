@@ -6,16 +6,16 @@ use std::path::PathBuf;
 
 use shamir_types::types::record_id::RecordId;
 
-use super::plan::{Plan, Refusal};
+use super::super::plan::{Plan, Refusal};
 use super::{plan_migration, MigrationStep};
 use crate::shell::output::ShellError;
 
 fn document(operations: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("mig_lang_{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("mig_lang_{}.json", RecordId::new()));
     fs::write(
         &path,
         format!(
-            r#"{"migrations":[{"id":"m1","ordinal":1,"name":"one","operations":[{operations}]}]}"#
+            r#"{{"migrations":[{{"id":"m1","ordinal":1,"name":"one","operations":[{operations}]}}]}}"#
         ),
     )
     .expect("write the document");
@@ -37,7 +37,9 @@ fn plan(operations: &str) -> Result<Plan, Refusal> {
 
 /// The refusal of a document whose source does not name `shamir`.
 fn refused(operations: &str) -> String {
-    let refusal = plan(operations).expect_err("the document must be refused");
+    let Err(refusal) = plan(operations) else {
+        panic!("the document must be refused: {operations}");
+    };
     assert_eq!(refusal.error, ShellError::InvalidDocument);
     refusal.detail.expect("a detail")
 }
@@ -79,14 +81,20 @@ fn a_wasm_module_refuses_a_foreign_language_tag() {
     assert!(detail.contains("wasm"), "detail: {detail}");
 }
 
+/// The document of a named `shamir` source is planned.
+fn planned(operations: &str) {
+    if let Err(refusal) = plan(operations) {
+        panic!("refused: {:?} {:?}", refusal.error, refusal.detail);
+    }
+}
+
 #[test]
 fn a_shamir_source_with_its_language_plans() {
-    plan(r#"{"create_function":{"name":"f","lang":"shamir","source":"@entry scalar f() -> i64 { return 1; }"}}"#)
-        .expect("a named shamir source plans");
-    plan(
+    planned(
+        r#"{"create_function":{"name":"f","lang":"shamir","source":"@entry scalar f() -> i64 { return 1; }"}}"#,
+    );
+    planned(
         r#"{"check_function":{"lang":"shamir","source":"@entry scalar f() -> i64 { return 1; }"}}"#,
-    )
-    .expect("a named shamir check plans");
-    plan(r#"{"create_validator":{"name":"v","lang":"shamir","source":"@validator v() {}"}}"#)
-        .expect("a named shamir validator plans");
+    );
+    planned(r#"{"create_validator":{"name":"v","lang":"shamir","source":"@validator v() {}"}}"#);
 }
