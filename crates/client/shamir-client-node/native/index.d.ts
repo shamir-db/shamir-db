@@ -268,7 +268,10 @@ export declare class ShamirClient {
   listShapeStats(db: string, repo: string, limit?: number | undefined | null): Promise<Buffer>
   /** Wipe the query-shape statistics of a repository. */
   resetShapeStats(db: string, repo: string): Promise<Buffer>
-  /** Highest query-language version the server advertised; `0` if none. */
+  /**
+   * Query-language major negotiated at the connection: the highest major
+   * both this client and the server support.
+   */
   serverQueryVersion(): number
   /** The server asks for a password change to upgrade the KDF. */
   kdfUpgradeRequired(): boolean
