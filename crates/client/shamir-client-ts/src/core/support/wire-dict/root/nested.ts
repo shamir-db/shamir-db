@@ -51,7 +51,7 @@ import {
   writeBaseValue,
   writeStructPayload,
 } from './payload.js';
-import { SLICE_ADAPTERS, SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES, SLICE_STRUCTS } from '../ids/generated/nested.gen.js';
+import { SLICE_ADAPTERS, SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES, SLICE_SPARSE_ENUMS, SLICE_STRUCTS } from '../ids/generated/nested.gen.js';
 import { getAdapter } from '../adapters/index.js';
 import { validateInsertOpRecords } from '../adapters/impl/c4e/insert-record.js';
 import { publishSliceCodec } from '../adapters/slice-codec.js';
@@ -90,6 +90,27 @@ interface ExtEnumTable {
 }
 
 const ENUMS: Readonly<Record<string, readonly string[]>> = SLICE_ENUMS;
+// Seeded unit enums whose variants carry EXPLICIT SPARSE numeric ids ([wire, id] pairs).
+const SPARSE_ENUMS = SLICE_SPARSE_ENUMS as unknown as Readonly<Record<string, readonly (readonly [string, number])[]>>;
+interface SparseEnumMaps {
+  readonly idByWire: ReadonlyMap<string, number>;
+  readonly wireById: ReadonlyMap<number, string>;
+}
+const SPARSE_ENUM_TABLES = new Map<string, SparseEnumMaps>();
+function sparseEnumTable(type: string): SparseEnumMaps {
+  const cached = SPARSE_ENUM_TABLES.get(type);
+  if (cached !== undefined) return cached;
+  const rows = SPARSE_ENUMS[type]!;
+  const idByWire = new Map<string, number>();
+  const wireById = new Map<number, string>();
+  for (const [wire, id] of rows) {
+    idByWire.set(wire, id);
+    wireById.set(id, wire);
+  }
+  const built = { idByWire, wireById };
+  SPARSE_ENUM_TABLES.set(type, built);
+  return built;
+}
 const NEWTYPES: Readonly<Record<string, string>> = SLICE_NEWTYPES;
 // The generated literal infers `serde` as `string[][]`, not the pair tuples of
 // `RootStructField`; the double cast is the same one the root tables use.
@@ -124,6 +145,11 @@ export function isSliceAdapter(type: string): boolean {
   // Own keys only: a name inherited from `Object.prototype` (e.g.
   // `constructor`, `toString`) must not count as adapter-owned.
   return Object.hasOwn(ADAPTER_OWNED, type);
+}
+
+/** True when the type names an explicit-sparse-id unit enum of the slice. */
+export function isSliceSparseEnum(type: string): boolean {
+  return Object.hasOwn(SPARSE_ENUMS, type);
 }
 
 /** The slice's unit-enum wire names of one enum type (declaration order). */
@@ -741,6 +767,19 @@ export function readSliceValue(reader: StrictReader, type: string, depth: number
     }
     return enumVariants[Number(index)];
   }
+  if (isSliceSparseEnum(type)) {
+    // The wire carries the EXPLICIT variant id; a retired id is a HOLE (the `decode` class, never a neighbor).
+    const id = reader.readU64();
+    if (id < 0n || id > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new WireStrictError('decode', `${type} variant id ${id} outside the sparse id table`);
+    }
+    const { wireById } = sparseEnumTable(type);
+    const wire = wireById.get(Number(id));
+    if (wire === undefined) {
+      throw new WireStrictError('decode', `${type} variant id ${id} is not in the sparse id table`);
+    }
+    return wire;
+  }
   const extTable = Object.hasOwn(EXT_ENUMS, type) ? effectiveExtTable(type, EXT_ENUMS[type]!) : undefined;
   if (extTable !== undefined) {
     // The Rust externally tagged grammar (`shamir-wire-derive/src/lib.rs`
@@ -838,6 +877,19 @@ export function writeSliceValue(writer: WireWriter, type: string, value: unknown
     writer.writeUnsigned(enumVariants.indexOf(value));
     return;
   }
+  if (isSliceSparseEnum(type)) {
+    // The named form writes the EXPLICIT id; an unknown wire name is refused.
+    if (typeof value !== 'string') {
+      throw new TypeError(`${type} requires a wire variant name of the sparse id table`);
+    }
+    const { idByWire } = sparseEnumTable(type);
+    const id = idByWire.get(value);
+    if (id === undefined) {
+      throw new TypeError(`${type} variant "${value}" is not in the sparse id table`);
+    }
+    writer.writeUnsigned(id);
+    return;
+  }
   const extTable = Object.hasOwn(EXT_ENUMS, type) ? effectiveExtTable(type, EXT_ENUMS[type]!) : undefined;
   if (extTable !== undefined) {
     // Named-form shape (see the module doc): a unit variant is the bare wire
@@ -931,7 +983,7 @@ export function writeSliceValue(writer: WireWriter, type: string, value: unknown
 
 export const SLICE_CODEC: SliceCodec = {
   owns: (type: string) =>
-    isSliceEnum(type) || isSliceExtEnum(type) || isSliceNewtype(type) || isSliceStruct(type) || isSliceAdapter(type),
+    isSliceEnum(type) || isSliceSparseEnum(type) || isSliceExtEnum(type) || isSliceNewtype(type) || isSliceStruct(type) || isSliceAdapter(type),
   read: readSliceValue,
   write: writeSliceValue,
 };

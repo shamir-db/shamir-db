@@ -19,6 +19,13 @@ def dictionary(variants, reserved=None):
 BASE = dictionary([("A", None), ("B", None)])
 
 
+def removed_dictionary(rows):
+    head = dictionary([("A", 0)])
+    head["types"] = {}
+    head["removed"] = rows
+    return head
+
+
 class WireNumbers(unittest.TestCase):
     def test_appending_passes(self):
         head = dictionary([("A", None), ("B", None), ("C", None)])
@@ -42,9 +49,132 @@ class WireNumbers(unittest.TestCase):
         head = dictionary([("A", 3), ("B", 3)])
         self.assertEqual(check.compare({}, head), ["Op: number 3 is used by A, B"])
 
+    def test_whole_scope_gone_without_register_fails(self):
+        head = dictionary([("A", 0)])
+        del head["types"]["Op"]
+        self.assertEqual(
+            check.compare(BASE, head), ["Op: the whole numbered list was removed"]
+        )
+
+    def test_whole_scope_gone_with_register_passes(self):
+        head = removed_dictionary({"Op": [0, 1]})
+        self.assertEqual(check.compare(BASE, head), [])
+
+    def test_register_row_must_pin_every_removed_number(self):
+        head = removed_dictionary({"Op": [1]})
+        self.assertEqual(
+            check.compare(BASE, head), ["Op: number 0 (A) was removed"]
+        )
+
+    def test_register_row_lists_unknown_number(self):
+        head = removed_dictionary({"Op": [0, 1, 7]})
+        self.assertEqual(
+            check.compare(BASE, head),
+            ["Op: removed register row lists number 7, which the scope never used"],
+        )
+
+    def test_registered_scope_coming_back_fails(self):
+        head = removed_dictionary({"Op": [0, 1]})
+        found = check.compare(BASE, head)
+        self.assertEqual(found, [])
+        reused = removed_dictionary({"Op": [0, 1]})
+        reused["types"]["Op"] = BASE["types"]["Op"]
+        self.assertEqual(
+            check.compare(BASE, reused),
+            ["Op: registered as removed but the numbered list is present"],
+        )
+
+    def test_freed_register_number_fails(self):
+        head = removed_dictionary({"Op": [0, 1]})
+        self.assertEqual(check.compare(BASE, head), [])
+        freed = removed_dictionary({"Op": [1]})
+        self.assertEqual(
+            check.compare(head, freed), ["Op: removed register row lost number 0"]
+        )
+
+    def test_register_row_must_cover_base_reserved_numbers(self):
+        base = dictionary([("A", 0)], [1])
+        head = removed_dictionary({"Op": [0, 1]})
+        head["types"] = {}
+        self.assertEqual(check.compare(base, head), [])
+        head["removed"] = {"Op": [0]}
+        self.assertEqual(
+            check.compare(base, head), ["Op: number 1 (reserved) was removed"]
+        )
+
+    def test_historical_row_may_not_expand(self):
+        head = removed_dictionary({"Op": [0, 1]})
+        self.assertEqual(check.compare(BASE, head), [])
+        grown = removed_dictionary({"Op": [0, 1, 2]})
+        self.assertEqual(
+            check.compare(head, grown), ["Op: removed register row gained number 2"]
+        )
+
+    def test_dropped_empty_register_row_fails(self):
+        head = removed_dictionary({"Op": []})
+        head["types"] = {}
+        self.assertEqual(
+            check.compare(BASE, head),
+            ["Op: number 0 (A) was removed", "Op: number 1 (B) was removed"],
+        )
+        gone = removed_dictionary({})
+        self.assertEqual(
+            check.compare(head, gone), ["Op: removed register row was dropped"]
+        )
+
+    def test_malformed_historical_row_does_not_crash_compare(self):
+        head = removed_dictionary({"Op": [0, 1]})
+        self.assertEqual(check.compare(BASE, head), [])
+        broken = removed_dictionary({"Op": 5})
+        self.assertEqual(
+            check.compare(head, broken),
+            [
+                "Op: removed register row must list numbers",
+                "Op: removed register row was dropped",
+            ],
+        )
+
+    def test_malformed_register_row_is_named(self):
+        head = removed_dictionary({"Op": "gone"})
+        self.assertEqual(
+            check.compare({}, head), ["Op: removed register row must list numbers"]
+        )
+        head = removed_dictionary({"removed": 5})
+        head["removed"] = 5
+        self.assertEqual(
+            check.compare({}, head),
+            ["removed: must be an object of scope -> number list"],
+        )
+
     def test_committed_dictionary_is_consistent(self):
         head = json.loads((ROOT / check.DICTIONARY).read_text(encoding="utf-8"))
         self.assertEqual(check.self_findings(head), [])
+
+
+class ReplyOptionalityTests(unittest.TestCase):
+    """#2618: a success reply only gains optional members inside one major."""
+
+    @staticmethod
+    def reply(*fields):
+        return {
+            "numbering": 1,
+            "types": {"TypedReplyDto": {"fields": list(fields)}},
+        }
+
+    def test_a_required_member_is_refused_inside_one_major(self):
+        base = self.reply({"name": "a"})
+        head = self.reply({"name": "a"}, {"name": "b"})
+        found = check.reply_optionality_findings(base, head, 5, 5)
+        self.assertEqual(len(found), 1)
+        self.assertIn("new reply member 1 (b) is required", found[0])
+
+    def test_an_optional_member_a_new_major_and_no_base_are_allowed(self):
+        base = self.reply({"name": "a"})
+        optional = self.reply({"name": "a"}, {"name": "b", "serde": [{"name": "default"}]})
+        required = self.reply({"name": "a"}, {"name": "b"})
+        self.assertEqual(check.reply_optionality_findings(base, optional, 5, 5), [])
+        self.assertEqual(check.reply_optionality_findings(base, required, 5, 6), [])
+        self.assertEqual(check.reply_optionality_findings(base, required, None, 5), [])
 
 
 if __name__ == "__main__":

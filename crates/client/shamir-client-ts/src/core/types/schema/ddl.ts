@@ -234,22 +234,21 @@ export interface Retention {
 
 /**
  * Full per-table buffer config (admin/types.rs `BufferConfigDto`).
- * `ttl_ms` is skip-if-none; the rest are required.
+ * `ttl_ms` is skip-if-none; the rest are required. Members 3/4 are reserved
+ * (the removed inert `flush_*` write-back knobs): the server loads the DTO
+ * with `deny_unknown_fields`, so a frame or config file carrying them is
+ * refused naming the member.
  *
  * `max_bytes`, `max_entries` and `ttl_ms` size and age the read cache of the
  * records and of the table's service store; they apply under the server-wide
- * `read_cache.max_bytes` ceiling. No write is delayed, so the
- * `flush_*` members act on nothing and the server refuses a value other than
- * the default (500 ms, 256). A table whose repository has no buffer
- * (`in_memory`, `hybrid`, or one recorded as `fjall_raw`) refuses every change
- * with `buffer_config_no_effect`.
+ * `read_cache.max_bytes` ceiling. No write is delayed. A table whose
+ * repository has no buffer (`in_memory`, `hybrid`, or one recorded as
+ * `fjall_raw`) refuses every change with `buffer_config_no_effect`.
  */
 export interface BufferConfigDto {
   max_bytes: number;
   max_entries: number;
   ttl_ms?: number;
-  flush_interval_ms: number;
-  flush_batch_size: number;
 }
 
 /**
@@ -264,8 +263,6 @@ export interface BufferConfigPatch {
   max_bytes?: number;
   max_entries?: number;
   ttl_ms?: number | null;
-  flush_interval_ms?: number;
-  flush_batch_size?: number;
 }
 
 /**
@@ -359,10 +356,6 @@ export interface AlterBufferConfigOp {
   alter_buffer_config: string;
   repo: string;
   patch: BufferConfigPatch;
-}
-
-export interface MigrationStatusOp {
-  migration_status: string;
 }
 
 /**
@@ -673,25 +666,6 @@ export interface DropIndexOp {
   request_id?: string;
 }
 
-export interface StartMigrationOp {
-  start_migration: string;
-  repo: string;
-  dst_repo: string;
-  dst_engine: string;
-  hmac: string;
-  dst_path?: string;
-}
-
-export interface CommitMigrationOp {
-  commit_migration: string;
-  hmac: string;
-}
-
-export interface RollbackMigrationOp {
-  rollback_migration: string;
-  hmac: string;
-}
-
 // ── Union ───────────────────────────────────────────────────────────
 
 /** Union of all DDL admin operations. */
@@ -718,10 +692,6 @@ export type DdlOp =
   | SetBufferConfigOp
   | GetBufferConfigOp
   | AlterBufferConfigOp
-  | MigrationStatusOp
-  | StartMigrationOp
-  | CommitMigrationOp
-  | RollbackMigrationOp
   | CreateFunctionOp
   | DropFunctionOp
   | RenameFunctionOp

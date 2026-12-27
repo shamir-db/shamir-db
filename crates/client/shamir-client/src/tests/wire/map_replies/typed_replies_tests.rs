@@ -399,8 +399,6 @@ async fn buffer_config_projects_reply_20() {
             max_bytes: 1024,
             max_entries: 2,
             ttl_ms: None,
-            flush_interval_ms: 3,
-            flush_batch_size: 4,
         })),
         op_kind: BufferConfigOpKind::Set,
         table: "t".into(),
@@ -412,8 +410,6 @@ async fn buffer_config_projects_reply_20() {
         max_bytes: 1024,
         max_entries: 2,
         ttl_ms: None,
-        flush_interval_ms: 3,
-        flush_batch_size: 4,
     };
     let decoded = exchange(
         |op| assert!(matches!(op, BatchOp::SetBufferConfig(_))),

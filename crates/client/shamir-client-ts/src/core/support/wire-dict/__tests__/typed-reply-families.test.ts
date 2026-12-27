@@ -373,7 +373,7 @@ describe('replies as the Rust serializer writes them', () => {
     const full = decoded('typed-reply-describe-table-full');
     expect(full['retention']).toEqual({ max_count: 100n });
     expect(full['buffer']).toEqual({
-      max_bytes: 1048576n, max_entries: 500n, flush_interval_ms: 2000n, flush_batch_size: 100n,
+      max_bytes: 1048576n, max_entries: 500n,
     });
     expect(full).toMatchObject({ owner: 'alice', group: 'staff', mode: 448 });
     expect(Object.keys(decoded('typed-reply-describe-table-receipt'))).not.toContain('retention');

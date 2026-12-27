@@ -155,8 +155,6 @@ fn buffer_config() -> BufferConfigReceipt {
             max_bytes: 1024,
             max_entries: 2,
             ttl_ms: None,
-            flush_interval_ms: 3,
-            flush_batch_size: 4,
         })),
         op_kind: BufferConfigOpKind::Set,
         table: "t".into(),
@@ -284,7 +282,7 @@ fn accept_goldens() -> Vec<(&'static str, TypedReplyDto, &'static str)> {
         (
             "buffer-config",
             TypedReplyDto::BufferConfig(buffer_config()),
-            "811484008400cd0400010203030404010102a17403a172",
+            "811484008200cd04000102010102a17403a172",
         ),
         (
             "list-directory",

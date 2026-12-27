@@ -130,6 +130,12 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - The text of the client's connect timeout now says that the server did not
   answer.
 
+- Retired the experimental table move operation (#2656).
+- Removed `flush_interval_ms` and `flush_batch_size` from per-table buffer DDL
+  because they had no effect on the server's read cache. Existing five-field
+  version-1 buffer-config rows remain readable and retain their stored flush
+  settings. Embedded write-back buffers still honor both settings (#2656).
+
 ### Added
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist
   of existing absolute root directories that operator-started online backup
@@ -164,6 +170,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   5-byte worst case) (#2625), so a single journal event that fits its real
   header is no longer refused as an empty page, and a full page that fits
   the budget is still returned as one whole encoding.
+- The TypeScript replication codec now rejects an unregistered fault id in a
+  `ReplResponse::error` frame on both the read and the write side, matching
+  the Rust and Node codecs, which already refuse unregistered numbers.
 - `shamir-server service install` on Windows now refuses to install, with a
   clear error and no change to the system, when the log file would be named
   like the server program or the configuration file, including the default
