@@ -142,13 +142,11 @@ function isMapMarker(marker: number): boolean {
   return (marker >= 0x80 && marker <= 0x8f) || marker === 0xde || marker === 0xdf;
 }
 
-/**
- * One `Single<T>` payload map (decoder lines 223-262): member id 0 is read
+/** One `Single<T>` payload map (decoder lines 223-262): member id 0 is read
  * with `readMember`, unknown ids are skipped (fully parsed, `IgnoredAny`),
  * a repeated id 0 and a missing id 0 are `decode`, a positional array at
- * the site is `positional-struct`, a scalar is `decode`.
- */
-function readSingleMap(reader: StrictReader, what: string, readMember: () => unknown): unknown {
+ * the site is `positional-struct`, a scalar is `decode`. */
+function readSingleMap(reader: StrictReader, what: string, readMember: () => unknown, budget: number, tolerateUnknown = false): unknown {
   const marker = reader.peekByte();
   if (marker === undefined) {
     decodeError('FilterValue: MessagePack input ended early');
@@ -176,6 +174,11 @@ function readSingleMap(reader: StrictReader, what: string, readMember: () => unk
       }
       seen = true;
       value = readMember();
+    } else if (tolerateUnknown) {
+      // Lane #2618: in a SUCCESS reply the unknown payload member is
+      // skipped whole with the REMAINING budget as the skip bound (the
+      // containers charge the same nesting budget the Rust decode pays).
+      reader.skipValue(budget, what);
     } else {
       // Strict `Single<T>`: an unknown member id is `invalid-identifier`
       // (decoder line 250), NOT a skipped extension.
@@ -296,7 +299,7 @@ function readRefNavStep(reader: StrictReader, what: string): unknown {
 }
 
 /** The `RefStep` payload of `QueryRef`: `{0: op u64, 1: [NavStep...]}`. */
-function readRefStep(reader: StrictReader, what: string): unknown {
+function readRefStep(reader: StrictReader, what: string, budget: number, tolerateUnknown = false): unknown {
   const count = reader.readMapHeader();
   let op: bigint | undefined;
   let steps: unknown[] | undefined;
@@ -314,6 +317,10 @@ function readRefStep(reader: StrictReader, what: string): unknown {
       const length = reader.readArrayHeader();
       steps = [];
       for (let e = 0; e < length; e += 1) steps.push(readRefNavStep(reader, what));
+    } else if (tolerateUnknown) {
+      // Lane #2618 reply context: the Rust `RefStepVisitor` tolerant arm;
+      // the remaining budget bounds the skip (see `readSingleMap`).
+      reader.skipValue(budget, what);
     } else {
       decodeError(`${what}: unknown query-reference field ${key}`);
     }
@@ -323,13 +330,8 @@ function readRefStep(reader: StrictReader, what: string): unknown {
   return { op, steps };
 }
 
-/** True for a fixmap/map16/32 marker byte (local narrow re-check). */
-function isMapMarkerByte(marker: number | undefined): boolean {
-  return marker !== undefined && (marker >= 0x80 && marker <= 0x8f || marker === 0xde || marker === 0xdf);
-}
-
 /** The `FnCall` grammar (fn_call_tests.rs lines 24-27, 40-66): id-dispatched. */
-export function readFnCall(reader: StrictReader, budget: number, what: string): FnCallNamed {
+export function readFnCall(reader: StrictReader, budget: number, what: string, tolerateUnknown = false): FnCallNamed {
   const variants: ExternalEnumVariant<unknown>[] = [
     {
       id: 0,
@@ -364,10 +366,10 @@ export function readFnCall(reader: StrictReader, budget: number, what: string): 
             const elementCount = payloadReader.readArrayHeader();
             args = [];
             for (let e = 0; e < elementCount; e += 1) {
-              args.push(readFilterValueInto(payloadReader, budget - 1));
+              args.push(readFilterValueInto(payloadReader, budget - 1, tolerateUnknown));
             }
           } else {
-            payloadReader.skipValue(MAX_SKIP_DEPTH, what);
+            payloadReader.skipValue(budget, what);
           }
         }
         if (name === undefined) {
@@ -381,7 +383,7 @@ export function readFnCall(reader: StrictReader, budget: number, what: string): 
 }
 
 /** The `FilterExpr` grammar (`82 00 <op id> 01 <args array>`, oracle line 65). */
-export function readFilterExpr(reader: StrictReader, budget: number, what: string): Record<string, unknown> {
+export function readFilterExpr(reader: StrictReader, budget: number, what: string, tolerateUnknown = false): Record<string, unknown> {
   const codec = sliceCodec();
   const count = readStructHeaderOrDecode(reader, what);
   let op: unknown;
@@ -404,11 +406,11 @@ export function readFilterExpr(reader: StrictReader, budget: number, what: strin
       const elementCount = reader.readArrayHeader();
       const items: unknown[] = [];
       for (let e = 0; e < elementCount; e += 1) {
-        items.push(readFilterValueInto(reader, budget - 1));
+        items.push(readFilterValueInto(reader, budget - 1, tolerateUnknown));
       }
       args = items;
     } else {
-      reader.skipValue(MAX_SKIP_DEPTH, what);
+      reader.skipValue(budget, what);
     }
   }
   if (!seenOp || !seenArgs) {
@@ -418,7 +420,7 @@ export function readFilterExpr(reader: StrictReader, budget: number, what: strin
 }
 
 /** The `Cond` grammar (`83 00 <Filter> 01 <then> 02 <else>`, oracle line 84). */
-export function readCond(reader: StrictReader, budget: number, what: string): Record<string, unknown> {
+export function readCond(reader: StrictReader, budget: number, what: string, tolerateUnknown = false): Record<string, unknown> {
   const codec = sliceCodec();
   const count = readStructHeaderOrDecode(reader, what);
   const members = new Map<number, unknown>();
@@ -432,11 +434,12 @@ export function readCond(reader: StrictReader, budget: number, what: string): Re
     }
     const codecType = key === 0 ? 'Filter' : 'FilterValue';
     if (key === 0 || key === 1 || key === 2) {
-      members.set(key, codec.read(reader, codecType, budget - 1));
+      // Lane #2618: the reply context recurses into Filter/FilterValue.
+      members.set(key, codec.read(reader, codecType, budget - 1, tolerateUnknown));
     } else {
       // Unknown member id under a PERMISSIVE derived struct: the value is
       // still fully parsed (`IgnoredAny`) and the decode succeeds.
-      reader.skipValue(MAX_SKIP_DEPTH, what);
+      reader.skipValue(budget, what);
     }
   }
   for (const id of [0, 1, 2]) {
@@ -447,18 +450,16 @@ export function readCond(reader: StrictReader, budget: number, what: string): Re
   return { if: members.get(0), then: members.get(1), else: members.get(2) };
 }
 
-/** Decode one `FilterValue` frame from `reader` (the recursion entry). */
-export function readFilterValueInto(reader: StrictReader, budget: number): unknown {
-  return FILTER_VALUE_ADAPTER.read(reader, budget);
+/** Decode one `FilterValue` frame (recursion entry); `tolerateUnknown` is
+ * the lane #2618 REPLY context (unknown payload member skipped whole). */
+export function readFilterValueInto(reader: StrictReader, budget: number, tolerateUnknown = false): unknown {
+  return FILTER_VALUE_ADAPTER.read(reader, budget, tolerateUnknown);
 }
 
-/**
- * The variant callback table of one decode invocation: a FACTORY over the
- * per-call `budget` so every recursion edge captures the budget of ITS OWN
- * invocation (a module-level table with a shared mutable budget would let a
- * nested frame overwrite the sibling frames' budget).
- */
-function filterValueVariants(budget: number): readonly ExternalEnumVariant<unknown>[] {
+/** The variant callback table of one decode invocation: a FACTORY over the
+ * per-call `budget` (each recursion edge captures its own budget, never a
+ * shared mutable one). `tolerateUnknown` is the lane #2618 reply context. */
+function filterValueVariants(budget: number, tolerateUnknown = false): readonly ExternalEnumVariant<unknown>[] {
   return [
     { id: 0, unit: true, refuseMapForm: true },
     { id: 1, unit: false, readPayload: (r) => ({ value: r.readBool() }) },
@@ -486,7 +487,8 @@ function filterValueVariants(budget: number): readonly ExternalEnumVariant<unkno
         const count = r.readArrayHeader();
         const items: unknown[] = [];
         for (let i = 0; i < count; i += 1) {
-          items.push(readFilterValueInto(r, budget - 1));
+          // Lane #2618: the reply context recurses into nested frames.
+          items.push(readFilterValueInto(r, budget - 1, tolerateUnknown));
         }
         return { value: items };
       },
@@ -494,38 +496,38 @@ function filterValueVariants(budget: number): readonly ExternalEnumVariant<unkno
     {
       id: 7,
       unit: false,
-      readPayload: (r) => ({ path: readSingleMap(r, 'FilterValue.FieldRef', () => readFieldTarget(r, 'FilterValue.FieldRef')) }),
+      readPayload: (r) => ({ path: readSingleMap(r, 'FilterValue.FieldRef', () => readFieldTarget(r, 'FilterValue.FieldRef'), budget, tolerateUnknown) }),
     },
     {
       id: 8,
       unit: false,
       // The id-8 payload is the BARE RefStep map {0: op, 1: steps}.
-      readPayload: (r) => readRefStep(r, 'FilterValue.QueryRef'),
+      readPayload: (r) => readRefStep(r, 'FilterValue.QueryRef', budget, tolerateUnknown),
     },
     {
       id: 9,
       unit: false,
-      readPayload: (r) => ({ call: readSingleMap(r, 'FilterValue.FnCall', () => readFnCall(r, budget - 1, 'FilterValue.FnCall')) }),
+      readPayload: (r) => ({ call: readSingleMap(r, 'FilterValue.FnCall', () => readFnCall(r, budget - 1, 'FilterValue.FnCall', tolerateUnknown), budget, tolerateUnknown) }),
     },
     {
       id: 10,
       unit: false,
-      readPayload: (r) => ({ expr: readSingleMap(r, 'FilterValue.Expr', () => readFilterExpr(r, budget - 1, 'FilterValue.Expr')) }),
+      readPayload: (r) => ({ expr: readSingleMap(r, 'FilterValue.Expr', () => readFilterExpr(r, budget - 1, 'FilterValue.Expr', tolerateUnknown), budget, tolerateUnknown) }),
     },
     {
       id: 11,
       unit: false,
-      readPayload: (r) => ({ cond: readSingleMap(r, 'FilterValue.Cond', () => readCond(r, budget - 1, 'FilterValue.Cond')) }),
+      readPayload: (r) => ({ cond: readSingleMap(r, 'FilterValue.Cond', () => readCond(r, budget - 1, 'FilterValue.Cond', tolerateUnknown), budget, tolerateUnknown) }),
     },
     {
       id: 12,
       unit: false,
-      readPayload: (r) => ({ slot: readSingleMap(r, 'FilterValue.Param', () => r.readU64()) }),
+      readPayload: (r) => ({ slot: readSingleMap(r, 'FilterValue.Param', () => r.readU64(), budget, tolerateUnknown) }),
     },
     {
       id: 13,
       unit: false,
-      readPayload: (r) => ({ key: readSingleMap(r, 'FilterValue.LiteralKey', () => readFieldId(r, 'FilterValue.LiteralKey')) }),
+      readPayload: (r) => ({ key: readSingleMap(r, 'FilterValue.LiteralKey', () => readFieldId(r, 'FilterValue.LiteralKey'), budget, tolerateUnknown) }),
     },
     {
       id: 14,
@@ -536,20 +538,20 @@ function filterValueVariants(budget: number): readonly ExternalEnumVariant<unkno
           const items: unknown[] = [];
           for (let i = 0; i < length; i += 1) items.push(readRow10NavStep(r, 'FilterValue.Navigation'));
           return items;
-        }) as unknown[];
+        }, budget, tolerateUnknown) as unknown[];
         return { steps };
       },
     },
     {
       id: 15,
       unit: false,
-      readPayload: (r) => ({ value: readSingleMap(r, 'FilterValue.LiteralDocument', () => readDVal(r, 'FilterValue.LiteralDocument')) }),
+      readPayload: (r) => ({ value: readSingleMap(r, 'FilterValue.LiteralDocument', () => readDVal(r, 'FilterValue.LiteralDocument'), budget, tolerateUnknown) }),
     },
     {
       id: 16,
       unit: false,
       readPayload: (r) => {
-        const field = readSingleMap(r, 'FilterValue.Reactive', () => r.readU64()) as bigint;
+        const field = readSingleMap(r, 'FilterValue.Reactive', () => r.readU64(), budget, tolerateUnknown) as bigint;
         if (field > 3n) {
           identifierError(`FilterValue.Reactive: event field index ${field} is outside 0..=3`);
         }
@@ -812,11 +814,11 @@ function writeRow10Steps(writer: WireWriter, steps: unknown): void {
 export const FILTER_VALUE_ADAPTER: WireDictAdapter = {
   typeName: 'FilterValue',
 
-  read(reader, budget) {
+  read(reader, budget, tolerateUnknown = false) {
     if (budget <= 0) {
       throw new WireStrictError('decode', 'FilterValue: nested slice depth budget exceeded');
     }
-    const decoded = readExternalEnum(reader, filterValueVariants(budget), 'FilterValue');
+    const decoded = readExternalEnum(reader, filterValueVariants(budget, tolerateUnknown), 'FilterValue');
     if (decoded.id === 0) {
       return { variant: 'Null' };
     }

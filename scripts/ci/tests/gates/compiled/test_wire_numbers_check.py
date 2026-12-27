@@ -181,6 +181,47 @@ class NestedReplyClosureTests(unittest.TestCase):
     """#2618: the optionality closure must reach the nested strict types a
     success reply carries, not only the top receipt members."""
 
+    def test_reply_payload_sources_are_harvested(self):
+        """Lane #2618 round 2: the harvest reads the REAL hand-written
+        ``DbResponse`` payload sources under ``wire/preflight/reply`` (not
+        only the synthetic closure of the other tests), so the batch, tx
+        and admin-status reply carriers join the seeds from the source
+        text, ``pub(super)`` fields included."""
+        types = {
+            "BatchResponse": {"fields": []},
+            "OperatorStatus": {"fields": []},
+            "TransactionInfo": {"fields": []},
+            "VisibilityState": {"fields": []},
+            "FieldRuleDto": {"fields": []},
+        }
+        seeds = check.nested_reply_types(ROOT, types)
+        for name in (
+            "BatchResponse", "OperatorStatus", "TransactionInfo",
+            "VisibilityState", "FieldRuleDto",
+        ):
+            self.assertIn(name, seeds)
+
+    def test_batch_and_admin_reply_payloads_are_reply_roots(self):
+        """Lane #2618 round 2: the closure starts from the batch reply
+        (`BatchResponse`) and the admin status reply (`OperatorStatus`) too,
+        not only `TypedReplyDto`."""
+        types = {
+            "BatchResponse": {"fields": [{"name": "results", "type": "TMap<OpSlot, QueryResult>"}]},
+            "QueryResult": {"fields": [{"name": "receipt", "type": "Option<TransactionInfo>"}]},
+            "TransactionInfo": {"fields": [{"name": "visibility", "type": "Option<VisibilityState>"}]},
+            "VisibilityState": {"fields": []},
+            "OperatorStatus": {"fields": [{"name": "repositories", "type": "Vec<StatusRepository>"}]},
+            "StatusRepository": {"fields": [{"name": "effective", "type": "DurabilityOverride"}]},
+            "DurabilityOverride": {"fields": []},
+            "TypedReplyDto": {"fields": []},
+        }
+        closure = check.reply_type_closure(types)
+        for name in (
+            "BatchResponse", "QueryResult", "TransactionInfo", "VisibilityState",
+            "OperatorStatus", "StatusRepository", "DurabilityOverride",
+        ):
+            self.assertIn(name, closure)
+
     def test_generic_wrappers_are_followed(self):
         types = {
             "TypedReplyDto": {"fields": [{"name": "a", "type": "Vec<Inner>"}]},

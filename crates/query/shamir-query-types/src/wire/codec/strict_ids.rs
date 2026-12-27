@@ -93,6 +93,15 @@ fn tolerant_reply() -> bool {
     TOLERANT_REPLY.with(Cell::get)
 }
 
+/// True when the decode running on this thread sits inside a success-reply
+/// payload boundary (#2618): hand-written visitors (the `BatchResponse`
+/// member loop, the `RefStep` query-reference map) consult this to skip an
+/// unknown member instead of refusing it. Request decode never sets the
+/// flag, so the same visitors stay strict there.
+pub(crate) fn tolerant_reply_scope() -> bool {
+    tolerant_reply()
+}
+
 /// Reply-only scope (#2618): while it is alive, unknown members of structs
 /// decoded on this thread are skipped, recursively, at any depth. Entered at
 /// the typed-reply payload boundary — the same strict types keep refusing an

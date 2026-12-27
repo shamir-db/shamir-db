@@ -483,7 +483,7 @@ function writeVectorSimilarity(writer: WireWriter, value: Record<string, unknown
 export const FILTER_ADAPTER: WireDictAdapter = {
   typeName: 'Filter',
 
-  read(reader, budget) {
+  read(reader, budget, tolerant = false) {
     if (budget <= 0) {
       throw new WireStrictError('decode', 'Filter: nested slice depth budget exceeded');
     }
@@ -502,7 +502,9 @@ export const FILTER_ADAPTER: WireDictAdapter = {
         // The declaration-index keyed member map; nested members recurse at
         // `budget - 1` (one generated-graph level per adapter frame).
         // Rust `Filter` enum carries `#[serde(deny_unknown_fields)]` (filter_type.rs 15).
-        return readStructPayload(payloadReader, rows, codec, budget - 1, true, `Filter.${wire}`);
+        // Lane #2618: the reply context (a `Cond` inside a schema-receipt
+        // `default`) skips an unknown member instead of refusing it.
+        return readStructPayload(payloadReader, rows, codec, budget - 1, true, `Filter.${wire}`, undefined, tolerant, tolerant);
       },
     }));
     const decoded = readExternalEnum(reader, variants, 'Filter');

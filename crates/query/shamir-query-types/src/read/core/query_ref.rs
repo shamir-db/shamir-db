@@ -268,6 +268,12 @@ impl<'de> Visitor<'de> for RefStepVisitor {
                 0 if id.is_none() => id = Some(map.next_value::<StrictSlot>()?.0),
                 1 if steps.is_none() => steps = Some(map.next_value::<StrictRefSteps>()?.0),
                 0 | 1 => return Err(A::Error::custom("duplicate query-reference field")),
+                // #2618: inside a success reply (a schema-receipt `default`
+                // expression) an unknown reference field is skipped with its
+                // whole value; the request decode keeps refusing it.
+                _ if crate::wire::codec::strict_ids::tolerant_reply_scope() => {
+                    let _: serde::de::IgnoredAny = map.next_value()?;
+                }
                 _ => return Err(A::Error::custom("unknown query-reference field")),
             }
         }

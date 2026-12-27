@@ -736,7 +736,8 @@ function extEnumDecodeTable(type: string, extTable: ExtEnumTable): CachedExtTabl
       id: variant.index,
       unit: false as const,
       readPayload: (payloadReader: StrictReader, depth: number, tolerant: boolean) => {
-        return readStructPayload(payloadReader, fields, SLICE_CODEC, depth, extTable.deny, type, structMemberOverrides(type), tolerant && extTable.deny);
+        // Deny gates THIS frame's unknowns; `tolerant` (#2618) propagates.
+        return readStructPayload(payloadReader, fields, SLICE_CODEC, depth, extTable.deny, type, structMemberOverrides(type), tolerant && extTable.deny, tolerant);
       },
     };
   });
@@ -749,8 +750,7 @@ function extEnumDecodeTable(type: string, extTable: ExtEnumTable): CachedExtTabl
   return built;
 }
 
-/** Read one slice-typed value with the remaining `depth` budget; lane
- * #2618 `tolerant` (REPLY) SKIPS a deny frame's unknown member id. */
+/** Read one slice-typed value; #2618 `tolerant` (REPLY) skips unknowns. */
 export function readSliceValue(reader: StrictReader, type: string, depth: number, tolerant = false): unknown {
   if (depth <= 0) {
     throw depthError(type);
@@ -837,7 +837,8 @@ export function readSliceValue(reader: StrictReader, type: string, depth: number
     // `positional-struct` class, and a child member's `invalid-shape` is
     // preserved.
     const fields = STRUCT_FIELD_OVERLAYS[type] ?? table.fields;
-    const value = readStructPayload(reader, fields, SLICE_CODEC, depth - 1, table.deny, type, structMemberOverrides(type), tolerant && table.deny);
+    // Deny gates this frame's unknowns; `tolerant` (#2618) propagates.
+    const value = readStructPayload(reader, fields, SLICE_CODEC, depth - 1, table.deny, type, structMemberOverrides(type), tolerant && table.deny, tolerant);
     // Rust parity: `InsertOp::deserialize` runs `validate_insert_record` on
     // every record BIN (`types.rs` line 295), so a non-literal, non-template
     // record is the serde `custom` error — the `decode` class.
@@ -853,10 +854,9 @@ export function readSliceValue(reader: StrictReader, type: string, depth: number
     return value;
   }
   if (isSliceAdapter(type)) {
-    // An adapter-owned member routes through the closed registry; the budget
-    // is this frame's REMAINING depth, passed on unchanged (`adapter.ts`),
-    // and a missing adapter is the registry's fail-closed wiring bug.
-    return getAdapter(type).read(reader, depth);
+    // Adapter-owned member via the closed registry; budget = remaining
+    // depth (`adapter.ts`); #2618 `tolerant` rides along.
+    return getAdapter(type).read(reader, depth, tolerant);
   }
   throw new TypeError(`${type} is not a slice type of the wire dictionary`);
 }

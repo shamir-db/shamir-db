@@ -36,6 +36,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - A duplicated member id and a body over the depth cap are still refused, and
   requests are unchanged.
   Wire-format only; no API changed.
+- The same tolerance now covers every success reply root: inside a batch
+  reply a member added inside `BatchResponse` (its tombstoned member 6 and
+  duplicate ids stay refused), inside a visibility or transaction reply a
+  member added inside `VisibilityState::Pending`, and inside the operator
+  status reply a member added inside the per-repo `DurabilityOverride`. A
+  schema receipt's `default` expression (`FilterValue` and its
+  query-reference navigation) skips the added member the same way. Requests
+  are unchanged.
+  Wire-format only; no API changed.
 - Breaking: the native Node.js package is now `@shamir/client-node` instead of `shamir-client`. Update imports; release tarballs remain private artifacts (#2658). The compatibility promise made in 0.1.0 covers `@shamir/client` only, not the experimental `@shamir/client-node`.
 
 ### Changed

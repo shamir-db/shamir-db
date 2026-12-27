@@ -259,6 +259,11 @@ export function readStructPayload(
    * unknown member id is SKIPPED (drained with `depth - 1`, containers
    * included) instead of refused; a repeated id stays the `decode` class. */
   tolerateUnknown = false,
+  /** Lane #2618: propagate the reply context into the MEMBER reads, so a
+   * nested `deny_unknown_fields` value (even under a parent whose table is
+   * not deny-marked, e.g. `DurabilityOverride` inside `StatusRepository`)
+   * skips its unknown member too. */
+  memberTolerant = false,
 ): Record<string, unknown> {
   let count: number;
   try {
@@ -295,7 +300,7 @@ export function readStructPayload(
       continue;
     }
     const override = memberOverrides?.[field.wire];
-    const value = override !== undefined ? override(reader, field) : readFieldValue(reader, field, codec, depth, tolerateUnknown);
+    const value = override !== undefined ? override(reader, field) : readFieldValue(reader, field, codec, depth, memberTolerant);
     values.set(key, value);
   }
   const out: Record<string, unknown> = {};
@@ -487,10 +492,15 @@ export function payloadReadersFromTables(
   tables: RootPayloadFieldTables,
   codec?: SliceCodec,
   depth = SLICE_DEPTH_BUDGET,
+  /** Lane #2618: the ROOT reply payloads (DbResponse) tolerate an unknown
+   * member inside every nested `deny_unknown_fields` value; request roots
+   * keep the strict default. */
+  tolerateUnknown = false,
 ): RootPayloadReaders {
   const readers: Record<string, RootPayloadReader> = {};
   for (const [wire, fields] of Object.entries(tables)) {
-    readers[wire] = (reader: StrictReader) => readStructPayload(reader, fields, codec, depth, false, wire);
+    readers[wire] = (reader: StrictReader) =>
+      readStructPayload(reader, fields, codec, depth, false, wire, undefined, false, tolerateUnknown);
   }
   return readers;
 }

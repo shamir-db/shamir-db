@@ -46,7 +46,7 @@ import { sliceCodec } from '../../slice-codec.js';
 import type { StrictReader } from '../../../primitives/reader.js';
 import type { WireWriter } from '../../../primitives/writer.js';
 import type { WireDictAdapter } from '../../adapter.js';
-import { FILTER_VALUE_ADAPTER } from '../c4e/filter-value.js';
+import { FILTER_VALUE_ADAPTER, readFilterValueInto } from '../c4e/filter-value.js';
 import { isQueryValueMap, QUERY_VALUE_ADAPTER } from '../c4j/query-value.js';
 import { writeGeneralDVal } from '../c4e/dval.js';
 
@@ -293,7 +293,11 @@ function readStruct(reader: StrictReader, budget: number, tolerant: boolean): un
         break;
       }
       case DEFAULT:
-        values.set(key, readOption(reader, () => FILTER_VALUE_ADAPTER.read(reader, budget)));
+        // Lane #2618: the reply-context read skips an unknown member inside
+        // the `Single<T>` payload map (and the QueryRef `RefStep` map),
+        // mirroring the Rust scope at the typed-reply boundary; the strict
+        // read stays the default for standalone decode.
+        values.set(key, readOption(reader, () => readFilterValueInto(reader, budget, tolerant)));
         break;
       case ARRAY_OF:
       case SCALAR:

@@ -348,7 +348,10 @@ const PAYLOAD_ENUM_TABLES = DB_RESPONSE_PAYLOAD_ENUMS as unknown as Readonly<Rec
 
 const DEPTH_BUDGET = SLICE_DEPTH_BUDGET;
 const PAYLOAD_READERS: RootPayloadReaders = {
-  ...payloadReadersFromTables(PAYLOAD_TABLES, SLICE_CODEC, DEPTH_BUDGET),
+  // Lane #2618: a DbResponse SUCCESS payload tolerates an unknown optional
+  // member inside every nested `deny_unknown_fields` value (`BatchResponse`,
+  // `VisibilityState::Pending`, `DurabilityOverride` in the status reply).
+  ...payloadReadersFromTables(PAYLOAD_TABLES, SLICE_CODEC, DEPTH_BUDGET, true),
   ...payloadEnumReadersFromTables(PAYLOAD_ENUM_TABLES, SLICE_CODEC, DEPTH_BUDGET),
   // Numeric round: the `error` payload is the Rust `WireFault` map, not the
   // retired `{code, message}` struct the generated table pins.

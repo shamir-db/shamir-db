@@ -117,13 +117,13 @@ describe('hostile: byte substitutions 00/ff/7f/80 at every offset', () => {
     // 1063 (644 / 419).
     expect(
       corpusSize,
-      `corpus size mismatch: expected 1063 vectors, got ${corpusSize}; ` +
+      `corpus size mismatch: expected 1088 vectors, got ${corpusSize}; ` +
         `${diagnostic(meta, input)}`,
-    ).toBe(1063);
+    ).toBe(1088);
     expect(
       accepts.length,
-      `accept seed count mismatch: expected 644, got ${accepts.length}; ` +
+      `accept seed count mismatch: expected 658, got ${accepts.length}; ` +
         `${diagnostic(meta, input)}`,
-    ).toBe(644);
+    ).toBe(658);
   });
 });

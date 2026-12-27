@@ -39,6 +39,12 @@ RUST_MAJOR_FILE = "crates/query/shamir-query-types/src/wire/db_message.rs"
 # The hand-written numeric receipts record their members in the register only
 # in prose; their nested payload types are harvested from these sources.
 RECEIPTS_DIR = "crates/query/shamir-query-types/src/read/receipts"
+# The hand-written ``DbResponse`` reply payloads (lane #2618 round 2): the
+# batch, tx and admin-status reply carriers live beside the codec.
+REPLY_PAYLOADS_DIR = "crates/query/shamir-query-types/src/wire/preflight/reply"
+# Like ``STRUCT_FIELD_RE`` but also matches ``pub(super)``/``pub(crate)``
+# fields (the payload structs of the hand-written codec use them).
+VISIBILITY_STRUCT_FIELD_RE = re.compile(r"pub(?:\(\w+\))?\s+\w+\s*:\s*([^\n,]+)")
 MAJOR_RE = re.compile(r"CURRENT_QUERY_LANG_VERSION\s*:\s*u32\s*=\s*(\d+)")
 TYPE_RE = re.compile(r"\b[A-Z][A-Za-z0-9_]*\b")
 STRUCT_FIELD_RE = re.compile(r"pub\s+\w+\s*:\s*([^\n,]+)")
@@ -103,20 +109,27 @@ def type_refs(type_text):
 
 
 def nested_reply_types(root, types):
-    """Dictionary type names nested in the hand-written numeric receipts.
+    """Dictionary type names nested in the hand-written numeric replies.
 
     The numeric receipts (``SchemaGetReceipt``, ``BufferConfigReceipt`` and
     their siblings) carry strict payload types such as ``FieldRuleDto`` or
     ``Retention`` inside success replies, but the register lists their
-    members only in prose.  This harvests every struct field and tuple
-    variant payload in the receipt sources; names that are dictionary keys
-    join the reply closure (a rare false positive only widens the check).
-    Missing sources yield nothing; the tests pin the real harvest.
+    members only in prose.  Lane #2618 round 2: the hand-written
+    ``DbResponse`` reply payloads under ``REPLY_PAYLOADS_DIR`` carry the
+    batch reply (``BatchResponse``), the operator status
+    (``OperatorStatus``/``StatusRepository``) and the tx replies
+    (``TransactionInfo``, ``VisibilityState``) the same way, so their field
+    sources are harvested too (``pub(super)`` fields included).  Names that
+    are dictionary keys join the reply closure (a rare false positive only
+    widens the check).  Missing sources yield nothing; the tests pin the
+    real harvest.
     """
     found = set()
-    for path in (root / RECEIPTS_DIR).rglob("*.rs"):
+    sources = list((root / RECEIPTS_DIR).rglob("*.rs"))
+    sources.extend((root / REPLY_PAYLOADS_DIR).glob("*.rs"))
+    for path in sources:
         text = path.read_text(encoding="utf-8")
-        fragments = STRUCT_FIELD_RE.findall(text)
+        fragments = VISIBILITY_STRUCT_FIELD_RE.findall(text)
         fragments.extend(TUPLE_VARIANT_RE.findall(text))
         for fragment in fragments:
             found.update(n for n in TYPE_RE.findall(fragment) if n in types)
@@ -128,7 +141,9 @@ def reply_type_closure(types, seeds=()):
     fields, including generic wrappers (``Option<Retention>``) and the
     nested types harvested from the receipt sources (cycles guarded)."""
     out = set()
-    pending = ["TypedReplyDto"]
+    # Lane #2618 round 2: every success-reply root starts the closure — the
+    # typed receipts AND the batch and admin status reply payloads.
+    pending = ["TypedReplyDto", "BatchResponse", "OperatorStatus"]
     pending.extend(seeds)
     while pending:
         name = pending.pop()

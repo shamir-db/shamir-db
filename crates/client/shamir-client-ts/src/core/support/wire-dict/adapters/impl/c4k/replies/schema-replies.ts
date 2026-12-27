@@ -121,7 +121,10 @@ export function readSchemaReceipt(reader: StrictReader, depth: number): Record<s
       if (payload !== undefined) throw decodeError('schema receipt duplicate member 1');
       if (tag === undefined) throw decodeError('schema receipt operation tag must precede the payload');
       const fields = tag === SCHEMA_TAG_GET ? SCHEMA_GET_FIELDS : SCHEMA_MUTATION_FIELDS;
-      payload = readFieldMap(reader, fields, 'schema receipt', depth);
+      // The payload map is a container OF the receipt: it is charged its own
+      // depth slot, exactly like the unknown-member skip beside it, so the
+      // nested budget is one lower (lane #2618 round 2).
+      payload = readFieldMap(reader, fields, 'schema receipt', depth - 1);
     } else {
       if (unknownSeen.has(key)) throw decodeError(`schema receipt duplicate member ${key}`);
       unknownSeen.add(key);
