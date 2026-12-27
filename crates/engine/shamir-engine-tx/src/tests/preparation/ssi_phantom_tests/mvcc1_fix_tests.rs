@@ -441,32 +441,16 @@ async fn mvcc1_direct_insert_many_outside_range_does_not_abort_serializable_tx()
     );
 }
 
-/// #2665 — deferred batch completion on the direct `insert_many` path.
+/// #2665 — deferred batch completion with a REAL sorted index.
 ///
-/// OLD ordering (bug): `set_versioned_many_append_only_no_wait` committed the
-/// batch's version guards INSIDE `MvccStore`, and the SSI footprint was
-/// recorded only AFTER the counter / index awaits. Inside that window the
-/// contiguous watermark already covered the batch maximum, so a Serializable
-/// snapshot could open AT the batch maximum (or between two versions of the
-/// batch) with NO footprint in the commit-write log: the tx's later commit
-/// window `(snapshot, last_committed]` excluded the batch, and a phantom
-/// conflict went undetected.
-///
-/// NEW ordering: the footprint is recorded and `last_committed` raised to the
-/// batch maximum BEFORE any of the batch's version guards commits; the
-/// sorted postings land and only then `DeferredBatchWrite::complete`
-/// publishes the versions. This test parks a writer at the
-/// `TEST_SSI_PRE_COMPLETION_HOOK` seam (strictly after footprint +
-/// publication, strictly before completion) and proves the window: footprint
-/// present, contiguous watermark still below the batch, a Serializable
-/// snapshot opened inside the window registering below the whole batch and
-/// already conflicting with the recorded footprint — and that tx later
-/// committing with a TableScan predicate aborts with `PhantomConflict`.
-///
-/// The `TEST_SSI_POST_POSTINGS_PRE_LAST_COMMIT_HOOK` seam then parks the
-/// writer again after the postings have settled every guard except the last:
-/// a second Serializable snapshot registers strictly BETWEEN two versions of
-/// the batch, still below `last_committed`, and conflicts too.
+/// Two-row batch (ages 7, 42) under a registered sorted index; tx A holds a
+/// narrow IndexRange predicate matching ONLY the second row (age = 42).
+/// At the `TEST_SSI_PRE_COMPLETION_HOOK` seam the footprint already conflicts
+/// with a Serializable snapshot below the batch, yet the sorted range API
+/// still sees no posting. At the `TEST_SSI_POST_POSTINGS_PRE_LAST_COMMIT_HOOK`
+/// seam a snapshot strictly between the batch's versions conflicts too, and
+/// the age=42 posting (ids[1]) is now visible. Commit aborts with
+/// `PhantomConflict` naming `IndexRange`.
 #[tokio::test]
 async fn mvcc1_deferred_batch_footprint_visible_before_versions_snapshot_below_batch() {
     let repo = make_repo();
@@ -475,6 +459,22 @@ async fn mvcc1_deferred_batch_footprint_visible_before_versions_snapshot_below_b
     let table_token = table_token_for("t");
     let gate = repo.tx_gate().await.unwrap();
     let before = gate.last_committed();
+
+    // Real sorted index on "age" (same setup as the tests above).
+    let interner = tbl.interner().get().await.unwrap();
+    let age_ind = interner.touch_ind("age").unwrap().into_key();
+    let idx_id = age_ind.id();
+    tbl.sorted_indexes()
+        .register(crate::index::sorted_index_manager::SortedIndexDefinition::new(
+            idx_id,
+            vec![idx_id],
+        ))
+        .await
+        .unwrap();
+
+    // Encoded value bytes for the sorted manager range API (age = 42 only).
+    let mut enc42 = Vec::new();
+    shamir_types::core::sort_codec::encode_i64(&mut enc42, 42);
 
     let hook = std::sync::Arc::new(shamir_engine_table::PostBarrierPreWriteHook {
         reached: std::sync::atomic::AtomicUsize::new(0),
@@ -485,60 +485,56 @@ async fn mvcc1_deferred_batch_footprint_visible_before_versions_snapshot_below_b
         .set(std::sync::Arc::clone(&hook))
         .expect("hook installed once per test process");
 
-    // Two-row batch: the OLD code could park a snapshot strictly BETWEEN the
-    // two versions (the watermark moved per guard.commit inside the store);
-    // the NEW code moves it once, at token completion.
+    // Two-row batch: only the SECOND row (age = 42) hits the predicate.
     let tbl_w = tbl.clone();
     let writer = tokio::spawn(async move {
         tbl_w
-            .insert_many(&[
-                InnerValue::Str("batch_row_1".into()),
-                InnerValue::Str("batch_row_2".into()),
-            ])
+            .insert_many(&[row_owned(7, idx_id), row_owned(42, idx_id)])
             .await
     });
     while hook.reached.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         tokio::task::yield_now().await;
     }
 
-    // Inside the window: the footprint (and its eager publication of the
-    // batch maximum) is visible BEFORE any version guard has committed.
+    // Footprint published, versions not settled.
     assert!(
         gate.commit_log_len() >= 1,
         "footprint must be visible no later than the versions (#2665)"
     );
-    assert!(
-        gate.last_committed() > before,
-        "footprint publication must have raised last_committed to the batch \
-         maximum before the guards commit"
-    );
-    // The contiguous watermark — what snapshot REGISTRATION reads — is
-    // still below the batch: no snapshot can open at the batch maximum,
-    // and the batch's versions are not yet visible.
+    assert!(gate.last_committed() > before);
     assert_eq!(
         gate.visible_floor(),
         before,
-        "batch versions must not be settled while the writer is parked at \
-         the pre-completion seam"
+        "batch versions must not be settled at the pre-completion seam"
     );
 
-    // Serializable tx A opens its snapshot INSIDE the window: strictly below
-    // the whole batch — no snapshot at the batch maximum.
+    // REAL Serializable snapshot below the batch; narrow IndexRange [42, 43).
     let (mut tx_a, snapshot) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
+    assert!(snapshot.version() <= before);
+    let range_dep = PredicateDep::IndexRange {
+        table_token,
+        index_id: idx_id,
+        lo: Bound::Included(test_bound_key(idx_id, 42)),
+        hi: Bound::Excluded(test_bound_key(idx_id, 43)),
+    };
+    tx_a.predicate_set.push(range_dep.clone());
+
+    // Sorted postings have NOT landed yet: the manager range API is empty...
     assert!(
-        snapshot.version() <= before,
-        "snapshot opened inside the pending window must register below the \
-         batch: got {} (batch starts above {before})",
-        snapshot.version()
+        tbl.sorted_indexes()
+            .lookup_range(idx_id, Some(&enc42[..]), Some(&enc42[..]))
+            .await
+            .unwrap()
+            .is_empty(),
+        "age=42 posting must be absent at the pre-completion seam"
     );
-    tx_a.record_predicate_shared(PredicateDep::TableScan { table_token });
+    // ...but the recorded footprint ALREADY conflicts with the IndexRange.
     assert!(
-        gate.predicate_conflicts(&PredicateDep::TableScan { table_token }, snapshot.version()),
-        "footprint already conflicts with the snapshot below the batch"
+        gate.predicate_conflicts(&range_dep, snapshot.version()),
+        "footprint must conflict with the IndexRange snapshot below the batch"
     );
 
-    // Second seam: install the hook BEFORE resuming the first so the writer
-    // parks again once the postings settled every guard except the last.
+    // Park the writer again after the postings settled every guard but the last.
     let second = std::sync::Arc::new(shamir_engine_table::PostBarrierPreWriteHook {
         reached: std::sync::atomic::AtomicUsize::new(0),
         resume: tokio::sync::Notify::new(),
@@ -547,40 +543,35 @@ async fn mvcc1_deferred_batch_footprint_visible_before_versions_snapshot_below_b
     shamir_engine_table::TEST_SSI_POST_POSTINGS_PRE_LAST_COMMIT_HOOK
         .set(std::sync::Arc::clone(&second))
         .expect("hook installed once per test process");
-
-    // Release the writer; it lands the postings and parks at the second seam.
     hook.resume.notify_one();
     while second.reached.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         tokio::task::yield_now().await;
     }
 
-    // A Serializable tx opened now registers strictly BETWEEN two versions of
-    // the batch: above the watermark floor, below `last_committed` — and the
-    // already-recorded footprint still conflicts with it.
+    // Midpoint snapshot: strictly between the batch's versions, still
+    // conflicting with the same IndexRange footprint.
     let (_tx_b, mid) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
+    assert!(before < mid.version() && mid.version() < gate.last_committed());
     assert!(
-        before < mid.version() && mid.version() < gate.last_committed(),
-        "mid-batch snapshot must register strictly between the batch's \
-         versions: {} vs window ({before}, {})",
-        mid.version(),
-        gate.last_committed()
-    );
-    assert!(
-        gate.predicate_conflicts(&PredicateDep::TableScan { table_token }, mid.version()),
-        "footprint must conflict with the snapshot registered inside the batch"
+        gate.predicate_conflicts(&range_dep, mid.version()),
+        "footprint must conflict with the mid-batch IndexRange snapshot"
     );
 
-    // Finish the batch; the token completion publishes the versions.
+    // Postings settled: the manager range API now sees exactly the age=42 id.
+    let mid_ids = tbl
+        .sorted_indexes()
+        .lookup_range(idx_id, Some(&enc42[..]), Some(&enc42[..]))
+        .await
+        .unwrap();
+
+    // Finish the batch; the midpoint posting must be the SECOND row's id.
     second.resume.notify_one();
     let ids = writer.await.unwrap().unwrap();
     assert_eq!(ids.len(), 2);
-    assert!(
-        gate.last_committed() > before,
-        "token completion must advance the visible floor past the batch"
-    );
+    assert_eq!(mid_ids, vec![ids[1]]);
+    assert_eq!(gate.visible_floor(), gate.last_committed());
 
-    // The tx staged inside the window now commits: its commit window
-    // (snapshot, last_committed] contains the batch → phantom detected.
+    // Commit window (snapshot, last_committed] contains the batch.
     tbl.insert_tx(&InnerValue::Str("own_write".into()), Some(&mut tx_a))
         .await
         .unwrap();
@@ -588,16 +579,27 @@ async fn mvcc1_deferred_batch_footprint_visible_before_versions_snapshot_below_b
     match result {
         Err(CommitError::PhantomConflict { dep }) => {
             assert!(
-                dep.contains("TableScan"),
-                "dep summary should name TableScan: {dep}"
+                dep.contains("IndexRange"),
+                "dep summary should name IndexRange: {dep}"
             );
         }
         other => panic!(
-            "#2665: expected PhantomConflict(TableScan) for the snapshot taken \
-             inside the pending batch window, but got {:?}",
+            "#2665 (IndexRange seam): expected PhantomConflict but got {:?}",
             other
                 .map(|o| format!("Ok({:?})", o.commit_version))
                 .unwrap_or_else(|e| format!("Err({e})"))
         ),
     }
+}
+
+/// Closure-free row builder so the spawned writer can own its rows.
+fn row_owned(age: i64, idx_id: u64) -> InnerValue {
+    InnerValue::Map({
+        let mut m = new_map();
+        m.insert(
+            shamir_types::core::interner::InternerKey::new(idx_id),
+            InnerValue::Int(age),
+        );
+        m
+    })
 }
