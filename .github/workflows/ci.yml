@@ -219,6 +219,7 @@ jobs:
           python3 -I -m unittest discover -s scripts/ci/tests
           python3 -I -m unittest discover -s scripts/ci/tests/matrix
           python3 -I -m unittest discover -s .github/actions/docs/examples
+          python3 -I -m unittest discover -s .github/diagnostics
           python3 -I -m unittest discover -s scripts/bench -p 'test_bench_ab.py'
       - name: Run fixture collector tests
         run: python3 -I -m unittest discover -s packaging/licenses -p test_collect.py
@@ -324,6 +325,7 @@ jobs:
           python3 -I -m unittest discover -s scripts/ci/tests
           python3 -I -m unittest discover -s scripts/ci/tests/matrix
           python3 -I -m unittest discover -s .github/actions/docs/examples
+          python3 -I -m unittest discover -s .github/diagnostics
           python3 -I -m unittest discover -s scripts/bench -p 'test_bench_ab.py'
       - name: Run fixture collector tests
         run: python3 -I -m unittest discover -s packaging/licenses -p test_collect.py
@@ -1829,6 +1831,7 @@ jobs:
           python3 -I -m unittest discover -s scripts/ci/tests
           python3 -I -m unittest discover -s scripts/ci/tests/matrix
           python3 -I -m unittest discover -s .github/actions/docs/examples
+          python3 -I -m unittest discover -s .github/diagnostics
           python3 -I -m unittest discover -s scripts/bench -p 'test_bench_ab.py'
           python3 -I scripts/ci/matrix/test_matrix.py --check --metadata cargo-metadata.json
           # Every Rust test runs in some job, also when only its file changed.
