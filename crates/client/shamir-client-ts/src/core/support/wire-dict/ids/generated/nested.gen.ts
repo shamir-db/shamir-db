@@ -1123,6 +1123,7 @@ export const SLICE_STRUCTS = Object.freeze({
       Object.freeze({ index: 2, wire: 'wasm', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
       Object.freeze({ index: 3, wire: 'replace', type: 'bool', option: false, dv: false, serde: [['default']] }),
       Object.freeze({ index: 4, wire: 'hmac', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 5, wire: 'lang', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
     ]),
   }),
   'DropValidatorOp': Object.freeze({

@@ -18,12 +18,6 @@ fn default_repo() -> String {
 #[serde(deny_unknown_fields)]
 pub struct CreateValidatorOp {
     pub create_validator: String,
-    /// Source language, required when `source` is supplied (only `"shamir"`
-    /// is accepted — other values, e.g. `"rust"`, are refused server-side
-    /// with guidance to build the module as wasm and upload it via `wasm`).
-    /// Mirrors [`CreateFunctionOp`]'s `lang` field. Absent for wasm ops.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lang: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -32,6 +26,12 @@ pub struct CreateValidatorOp {
     pub replace: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hmac: Option<String>,
+    /// Source language, required when `source` is supplied (only `"shamir"`
+    /// is accepted — other values, e.g. `"rust"`, are refused server-side
+    /// with guidance to build the module as wasm and upload it via `wasm`).
+    /// Mirrors [`CreateFunctionOp`]'s `lang` field. Absent for wasm ops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
 }
 
 /// Drop a validator by name.
