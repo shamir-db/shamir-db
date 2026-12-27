@@ -757,6 +757,30 @@ async fn a_schema_refusal_stops_the_whole_subscription_until_repaired() {
     put_repo(&leader, "main", "m-2").await;
     put_repo(&leader, "other", "o-2").await;
 
+    // While stopped, the post-stop writes are provably absent. `main`
+    // refused its first event and stays empty at bookmark 0, so m-2 is
+    // absent without any timing assumption. `other` may already hold a
+    // pre-stop healthy prefix (o-1), so emptiness there would race it:
+    // o-2 carries a fresh record id that `leader_other` — captured before
+    // the stop — cannot contain, so the subset check proves o-2 absent
+    // whatever the pre-stop prefix was.
+    assert!(
+        repo_ids(&follower, "main").await.is_empty(),
+        "m-2 must be undelivered while the subscription is stopped"
+    );
+    assert_eq!(
+        repo_bookmark(&follower, "main").await,
+        0,
+        "m-2 must be undelivered while the subscription is stopped"
+    );
+    let follower_other = repo_ids(&follower, "other").await;
+    assert!(
+        follower_other.iter().all(|id| leader_other.contains(id)),
+        "o-2 must be undelivered while the subscription is stopped: \
+         the follower applied {follower_other:?} but only {leader_other:?} \
+         existed before the stop"
+    );
+
     // Repair, resume: both repositories catch up, including `other`'s event
     // published BEFORE the stop — nothing was lost.
     items_table_index(&follower, false).await;

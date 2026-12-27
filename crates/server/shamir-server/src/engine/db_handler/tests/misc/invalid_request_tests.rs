@@ -690,7 +690,7 @@ fn a_request_with_too_many_values_is_a_limit_refusal() {
 
 // --------------------------------------------------------------------------
 // `off_worker_if_large` (handler/core.rs) — large bodies decode through the
-// async-worker offload branch.
+// `block_in_place` offload branch.
 // --------------------------------------------------------------------------
 
 /// A syntactically valid `Execute` request whose encoded body exceeds
@@ -762,24 +762,25 @@ async fn assert_large_body_reached_db_layer(handler: &ShamirDbHandler, bytes: &[
 
 /// On a multi-thread runtime with a SINGLE worker thread, a >1 MiB body
 /// decodes through the `block_in_place` branch (`off_worker_if_large`) and
-/// the runtime keeps making progress DURING the decode: per tokio's docs,
-/// `block_in_place` "converts the current worker thread into a blocking
-/// thread, allowing the runtime to spawn a replacement worker and run other
-/// tasks".
+/// the runtime keeps scheduling other tasks INSIDE that closure, before the
+/// actual decode call. NARROW CLAIM: the handshake proves exactly that —
+/// not that the decode moved to the dedicated blocking pool. `block_in_place`
+/// keeps the task on its own converted worker; it never switches pools.
 ///
 /// Determinism (no wall-clock, no tick threshold): the decode runs through
-/// the per-handler `DecodeProbe` seam. The blocking decode marks the offload
-/// branch and then WAITS on the probe's condvar until the probe task has
-/// ticked at least once DURING the decode; the probe releases it. The
-/// handshaked tick snapshot is therefore >= 1 by construction whenever the
-/// runtime kept scheduling through the offloaded decode.
+/// the per-handler `DecodeProbe` seam. The decode caller inside the closure
+/// marks the offload branch and then WAITS on the probe's condvar until the
+/// probe task has ticked at least once AFTER entering the closure and BEFORE
+/// the decode runs; the probe releases it. The handshaked tick snapshot is
+/// therefore >= 1 by construction whenever the runtime kept scheduling inside
+/// the offload closure before the actual decode.
 ///
 /// Red-reason: on synchronous decoding (the mutation this test must reject)
 /// the offload branch is never entered, the witness stays unset, and the
 /// test fails on `entered_offload` — it neither hangs nor depends on
 /// machine speed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn large_body_decode_offloads_the_single_worker() {
+async fn large_body_decode_schedules_inside_the_offload_closure() {
     let db = ShamirDb::init_memory().await.expect("init shamir");
     let probe = Arc::new(DecodeProbe::default());
     let handler = ShamirDbHandler::new(Arc::new(db)).with_decode_offload_probe(Arc::clone(&probe));
@@ -788,7 +789,7 @@ async fn large_body_decode_offloads_the_single_worker() {
     let done = Arc::new(AtomicBool::new(false));
 
     // Probe FIRST, so it is parked on the worker before the handle task
-    // monopolises (or, with the offload, vacates) it.
+    // monopolises (or, inside the offload closure, shares) it.
     let probe_task = {
         let probe = Arc::clone(&probe);
         let done = Arc::clone(&done);
@@ -825,11 +826,11 @@ async fn large_body_decode_offloads_the_single_worker() {
     );
     assert!(
         probe.entered_offload(),
-        "the >1 MiB body must decode through the offload branch          (block_in_place), not synchronously on the worker"
+        "the >1 MiB body must decode through the offload branch (block_in_place), not the plain-decode branch"
     );
     assert!(
         probe.ticks_during_decode() >= 1,
-        "the probe must tick DURING the offloaded decode (handshaked          snapshot), got {}",
+        "the probe must tick inside the offload closure before the decode runs (handshaked snapshot), got {}",
         probe.ticks_during_decode()
     );
 }

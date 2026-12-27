@@ -137,7 +137,10 @@ async fn parsed_ktav_max_lifetime_reaches_handler_and_expires_cursor() {
     assert_eq!(base.security.cursors.max_lifetime_secs, 600);
     let text = EXAMPLE.replacen(
         "security: {",
-        "security: {\n    cursors: { max_lifetime_secs: 1 },",
+        // NOTE: no trailing comma — the injected `cursors` entry is a BLOCK
+        // entry whose value is an inline compound; ktav rejects any
+        // non-whitespace content after the inline `}` (MalformedInlineCompound).
+        "security: {\n    cursors: { max_lifetime_secs: 1 }",
         1,
     );
     assert_ne!(text, EXAMPLE, "the security injection point must exist");
