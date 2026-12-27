@@ -300,7 +300,7 @@ async fn create_validator_9d8c5f97_source_denied_under_hardened_wasm_compiler() 
 
     // Legacy Rust source is refused outright — no permission gate, no cargo.
     let err = shamir
-        .create_validator_from_source_as("val_denied", DOUBLE_SOURCE, false, actor)
+        .create_validator_from_source_as("val_denied", DOUBLE_SOURCE, false, actor.clone())
         .await
         .unwrap_err();
     let msg = err.to_string();
