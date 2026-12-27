@@ -7,33 +7,9 @@ use crate::shamir_db::shamir_db::ShamirDb;
 
 const SHAMIR_SRC: &str = "@entry scalar five() -> i64 { return 5; }";
 
-#[tokio::test]
-async fn shamir_validator_row_stamps_the_language_version() {
-    let db = ShamirDb::init_memory().await.expect("init");
-    db.create_validator_from_shamir_source("v", SHAMIR_SRC, false)
-        .await
-        .expect("create validator");
-
-    let row = db
-        .system_store()
-        .load_validator("v")
-        .await
-        .expect("load validator")
-        .expect("row exists");
-    assert_eq!(row["lang"].as_str(), Some("shamir"));
-    assert_eq!(
-        row["lang_version"].as_i64(),
-        Some(i64::from(LANGUAGE_VERSION))
-    );
-}
-
-#[tokio::test]
-async fn wasm_validator_row_has_no_language_version() {
-    let db = ShamirDb::init_memory().await.expect("init");
-    // The wasm path never writes `lang_version`, matching the row shape the
-    // pre-versioning catalogue left behind (same identity-echo module shape
-    // as `admitted_refusal_tests`).
-    let wasm = wat::parse_str(
+/// An identity-echo module (the shape of `admitted_refusal_tests`).
+fn echo_wasm() -> Vec<u8> {
+    wat::parse_str(
         r#"
         (module
           (memory (export "memory") 2)
@@ -59,7 +35,33 @@ async fn wasm_validator_row_has_no_language_version() {
         )
         "#,
     )
-    .expect("wat");
+    .expect("wat")
+}
+
+#[tokio::test]
+async fn shamir_validator_row_stamps_the_language_version() {
+    let db = ShamirDb::init_memory().await.expect("init");
+    db.create_validator_from_shamir_source("v", SHAMIR_SRC, false)
+        .await
+        .expect("create validator");
+
+    let row = db
+        .system_store()
+        .load_validator("v")
+        .await
+        .expect("load validator")
+        .expect("row exists");
+    assert_eq!(row["lang"].as_str(), Some("shamir"));
+    assert_eq!(
+        row["lang_version"].as_i64(),
+        Some(i64::from(LANGUAGE_VERSION))
+    );
+}
+
+#[tokio::test]
+async fn wasm_validator_row_has_no_language_version() {
+    let db = ShamirDb::init_memory().await.expect("init");
+    let wasm = echo_wasm();
     db.create_validator_from_wasm("v", &wasm, false)
         .await
         .expect("create validator");
@@ -70,5 +72,25 @@ async fn wasm_validator_row_has_no_language_version() {
         .await
         .expect("load validator")
         .expect("row exists");
-    assert!(row.get("lang_version").is_none());
+    assert_eq!(row["lang_version"].as_i64(), None);
+}
+
+#[tokio::test]
+async fn replacing_a_shamir_validator_with_wasm_drops_the_language_version() {
+    let db = ShamirDb::init_memory().await.expect("init");
+    db.create_validator_from_shamir_source("v", SHAMIR_SRC, false)
+        .await
+        .expect("create validator");
+    db.create_validator_from_wasm("v", &echo_wasm(), true)
+        .await
+        .expect("replace with wasm");
+
+    let row = db
+        .system_store()
+        .load_validator("v")
+        .await
+        .expect("load validator")
+        .expect("row exists");
+    assert_eq!(row["lang"].as_str(), Some("wasm"));
+    assert_eq!(row["lang_version"].as_i64(), None);
 }

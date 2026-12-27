@@ -500,28 +500,26 @@ impl ShamirDb {
             "_id".to_string(),
             shamir_types::types::value::QueryValue::Str(id.to_string()),
         );
-        if let Some(wasm_b64) = wasm_b64 {
-            m.insert(
-                "wasm_b64".to_string(),
-                shamir_types::types::value::QueryValue::Str(wasm_b64),
-            );
-        }
-        if let Some(module_hash) = module_hash {
-            m.insert(
-                "module_hash".to_string(),
-                shamir_types::types::value::QueryValue::Str(module_hash),
-            );
-        }
+        // The row is MERGED with the stored one, so a member that does not
+        // apply is written as null: a replacement must not keep the old value.
+        let text = |value: Option<String>| {
+            value.map_or(
+                shamir_types::types::value::QueryValue::Null,
+                shamir_types::types::value::QueryValue::Str,
+            )
+        };
+        m.insert("wasm_b64".to_string(), text(wasm_b64));
+        m.insert("module_hash".to_string(), text(module_hash));
         m.insert(
             "lang".to_string(),
             shamir_types::types::value::QueryValue::Str(lang.to_string()),
         );
-        if let Some(lang_version) = lang_version {
-            m.insert(
-                "lang_version".to_string(),
-                shamir_types::types::value::QueryValue::Int(lang_version as i64),
-            );
-        }
+        m.insert(
+            "lang_version".to_string(),
+            lang_version.map_or(shamir_types::types::value::QueryValue::Null, |version| {
+                shamir_types::types::value::QueryValue::Int(i64::from(version))
+            }),
+        );
         m.insert(
             "source".to_string(),
             match source {

@@ -144,12 +144,8 @@ pub(super) async fn fresh_db_read_cache_in_memory() -> Arc<ShamirDb> {
 
 #[cfg(feature = "fjall")]
 pub(super) async fn fresh_db_read_cache_fjall(path: &std::path::Path) -> Arc<ShamirDb> {
-    use shamir_storage::storage_membuffer::MemBufferConfig;
-    fresh_db_with(BoxRepoFactory::read_cached(
-        BoxRepoFactory::fjall(path.to_path_buf()),
-        MemBufferConfig::default(),
-    ))
-    .await
+    // The fjall factory carries its own read cache.
+    fresh_db_with(BoxRepoFactory::fjall(path.to_path_buf())).await
 }
 
 /// Seed `n` records via a single `insert_into` op (does NOT scan).

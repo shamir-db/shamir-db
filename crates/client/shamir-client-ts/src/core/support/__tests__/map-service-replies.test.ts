@@ -546,4 +546,20 @@ describe('frozen map-result service receipts: shared vectors', () => {
     expect(() => adapterRead(tooDeep))
       .toThrowError(expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }));
   });
+
+  it('describe function carries the language version as optional member 9 (#2661)', () => {
+    const base = readGeneric(bytesOf(vectorRow('typed-reply-function-validator-receipt-accept').hex));
+    const outer = base.entries[0]!;
+    const body = outer.value as WireMap;
+    // The receipt is `{op_kind, payload}`: the payload is the member that is a map.
+    const members = body.entries.map((entry) => {
+      const value = entry.value as Partial<WireMap> | null;
+      if (typeof value !== 'object' || value === null || !Array.isArray(value.entries)) return entry;
+      return { key: entry.key, value: { entries: [...value.entries, { key: 9, value: 1 }] } };
+    });
+    const bytes = bytesOf(writeGeneric({ entries: [{ key: outer.key, value: { entries: members } }] }));
+    const decoded = adapterRead(bytes) as { payload: Record<string, unknown> };
+    expect(decoded.payload['lang_version']).toBe(1);
+    expect(adapterRoundTrip(bytes)).toBe(hexOf(bytes));
+  });
 });
