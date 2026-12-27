@@ -567,4 +567,7 @@ async fn a_closed_frame_with_queue_room_flows_through_the_channel() {
     assert_eq!(handle.next().await, Some(envelope(3, 0)));
     assert_eq!(handle.next().await, Some(closed_envelope(3)));
     assert_eq!(handle.termination(), None);
+    // The route was retired behind the frame: the stream ends instead of
+    // waiting for ever (old code kept the route live for ever).
+    assert_eq!(handle.next().await, None);
 }

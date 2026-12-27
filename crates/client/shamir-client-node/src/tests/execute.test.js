@@ -45,8 +45,9 @@ let restFailure;
 // Frames `nextPush` hands out, and the subscription calls made.
 let pushes = [];
 let subscriptionCalls = [];
-// When set, `nextPush` answers with this deferred's pending promise: a test
-// holds the push pump of `on()` in place until it releases it.
+// When set, `nextPush` awaits this promise until it resolves (with a push
+// frame or `null`): a test holds the push pump of `on()` in place until it
+// releases it.
 let holdPush;
 function replay(what) {
   const next = script.shift();
@@ -85,7 +86,10 @@ class NativeClient {
   hmacTagHex(canonical) { return canonical.toString('hex'); }
   openSubscription(id) { subscriptionCalls.push(['open', id]); }
   async nextPush() {
-    if (holdPush !== undefined) return holdPush.promise;
+    if (holdPush !== undefined) {
+      holdPush.entered();
+      return holdPush.promise;
+    }
     return pushes.shift() ?? null;
   }
   closeSubscription(id) { subscriptionCalls.push(['close', id]); }
@@ -359,6 +363,14 @@ async function codec() {
   return {
     reply: value => Buffer.from(response.encodeDbResponse(value)),
     decodeRequest: bytes => request.decodeDbRequest(bytes),
+    // The native `execute` carries the BARE BatchRequest payload; the decode
+    // side needs the execute root wrapped around it (the codec-boundary test
+    // execute-roots.test.ts wraps its copied subframes the same way):
+    // `{2: payload}`, payload `{0:5, 1:"db0", 2: batch}`.
+    decodeBatch: bytes =>
+      request.decodeDbRequest(Buffer.concat([Buffer.from([
+        0x81, 0x02, 0x83, 0x00, 0x05, 0x01, 0xa3, 0x64, 0x62, 0x30, 0x02,
+      ]), bytes])).batch,
     pushData: value => Buffer.from(push.encodeSubscriptionData(value)),
     batch: row,
     result,
@@ -836,7 +848,7 @@ test('a subscription can be read by callback and counts what it lost', async () 
 // `unsubscribe()` early-returned on, so nothing reached the server.
 test('unsubscribe after close or stop sends the server op', async () => {
   const { subscribe } = await builders();
-  const { decodeRequest } = await codec();
+  const { decodeBatch } = await codec();
   const client = start('ack');
   const subscription = await client.subscription('shop', subscribe({ table: 'items' }), 7);
   subscription.close();
@@ -847,10 +859,12 @@ test('unsubscribe after close or stop sends the server op', async () => {
   await subscription.unsubscribe();
   assert.equal(sent.length, before + 1, 'no unsubscribe request after local close');
   // The op targets this subscription's id, not the batch slot of another one:
-  // the sole query of the batch is the unsubscribe of sub 7.
-  const ops = Object.values(decodeRequest(sent[before].bytes).batch.queries);
+  // the sole query of the batch is the unsubscribe of sub 7. The decoded
+  // `QueryEntry` carries its op as the `BatchOp` object; the Unsubscribe
+  // member holds the exact u64 sub id.
+  const ops = Object.values(decodeBatch(sent[before].bytes).queries);
   assert.equal(ops.length, 1);
-  assert.equal(BigInt(ops[0].unsubscribe), 7n);
+  assert.equal(BigInt(ops[0].op.unsubscribe), 7n);
   // The confirmed success of the first call ends it: no second op.
   await subscription.unsubscribe();
   assert.equal(sent.length, before + 1);
@@ -865,8 +879,14 @@ test('the stop function of on() before unsubscribe() sends the op', async () => 
   // The callback loop's first `next()` waits on this push until released, so
   // the test controls when the pump drains instead of spinning on setImmediate.
   let release;
-  holdPush = new Promise(resolve => { release = resolve; });
+  // `stop()` must only run once the loop's pull is parked INSIDE `#pull`
+  // awaiting the held push; earlier, `#done` would already be set when
+  // `#pull` runs and it would return DONE without ever seeing the null.
+  const parked = new Promise(resolve => {
+    holdPush = { entered: resolve, promise: new Promise(r => { release = r; }) };
+  });
   const stop = subscription.on(() => {});
+  await parked;
   stop();
   const before = sent.length;
   await subscription.unsubscribe();
@@ -899,7 +919,7 @@ test('unsubscribe after a server end sends nothing', async () => {
 
 test('a failed unsubscribe propagates and a retry sends again', async () => {
   const { subscribe } = await builders();
-  const { decodeRequest } = await codec();
+  const { decodeBatch } = await codec();
   const client = start(new Error('connection lost'), 'ack');
   const subscription = await client.subscription('shop', subscribe({ table: 'items' }), 7);
   await assert.rejects(() => subscription.unsubscribe(), /connection lost/);
@@ -908,11 +928,12 @@ test('a failed unsubscribe propagates and a retry sends again', async () => {
   // found the stream closed by the `finally` and sent nothing.
   assert.equal(sent.length, 2);
   // Both attempts target this subscription's id: no stale handle send goes
-  // to a replacement that took the route over.
+  // to a replacement that took the route over. Each entry's op is the
+  // decoded `BatchOp` object; Unsubscribe carries the exact u64 sub id.
   for (const { bytes } of sent) {
-    const ops = Object.values(decodeRequest(bytes).batch.queries);
+    const ops = Object.values(decodeBatch(bytes).queries);
     assert.equal(ops.length, 1);
-    assert.equal(BigInt(ops[0].unsubscribe), 7n);
+    assert.equal(BigInt(ops[0].op.unsubscribe), 7n);
   }
   assert.deepEqual(subscriptionCalls, [['open', 7n], ['close', 7n]]);
 });

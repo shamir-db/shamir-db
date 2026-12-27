@@ -173,11 +173,12 @@ impl SubscriptionRegistry {
     }
 
     /// Route one push to a live route. Returns eviction info when the route
-    /// was ended here because a `Closed` frame hit a full queue: the frame
-    /// itself is preserved on the terminal channel (the app sees it after
-    /// the buffered events), the sender is dropped so the stream ends after
-    /// the drain instead of waiting for ever, and the shared reader never
-    /// waits for room.
+    /// was ended here by a `Closed` frame: the route is retired regardless of
+    /// queue room (with room the frame flows through the channel; when full
+    /// it is preserved on the terminal channel — the app sees it after the
+    /// buffered events), the sender is dropped so the stream ends after the
+    /// drain instead of waiting for ever, and the shared reader never waits
+    /// for room.
     fn send_live(
         &self,
         id: u64,
@@ -192,7 +193,10 @@ impl SubscriptionRegistry {
             return None;
         }
         let preserved = match sender.try_send(env) {
-            Ok(()) => return None,
+            // The frame flows through the channel; retiring the route drops
+            // the registry's strong sender, so the stream ends right behind
+            // the delivered frame (`next()` → `None`).
+            Ok(()) => None,
             // Consumer dropped: the handle is gone, nothing to preserve.
             Err(mpsc::error::TrySendError::Closed(_)) => None,
             // The queue could not take the terminal frame. The frame is

@@ -53,6 +53,8 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   private serverEnded = false;
   /** The one unsubscribe request in flight; concurrent calls share it. */
   private unsubscribing: Promise<void> | undefined;
+  /** This handle itself unregistered its route (local stop, not a server end). */
+  private localStop = false;
 
   /**
    * Optional overflow observer: called with (totalDropped) when the live
@@ -84,9 +86,14 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
    * replaces it) BEFORE notifying, so a route that still exists for this
    * id belongs to the replacement — finish this stream only and leave
    * the route alone. Otherwise (clear(), connection end) unregister the
-   * owner's route as before.
+   * owner's route as before. A detach caused by THIS handle's own
+   * `close()` (the router fires `onDetached` from `unregister`) is a
+   * local stop: the server still owns the subscription, so it must not
+   * set `serverEnded` — `unsubscribe()` still has an op to send
+   * (report b25).
    */
   private onDetached(error?: Error): void {
+    if (this.localStop) return;
     if (this.router.has(this.subId)) {
       this.finish(error);
     } else {
@@ -143,6 +150,9 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   private close(error?: Error): void {
     if (this.done) return;
     this.finish(error);
+    // Mark the self-inflicted detach BEFORE unregistering: the router
+    // notifies `onDetached` synchronously inside `unregister`.
+    this.localStop = true;
     this.router.unregister(normalizeSubId(this.subId));
   }
 
@@ -203,6 +213,7 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
         .add('_unsub', unsubscribeOp(this.subId))
         .execute(this.client!, this.db!);
       this.serverEnded = true;
+      this.localStop = false; // the confirmed server end, not a local stop
       this.close();
     };
     this.unsubscribing = request();

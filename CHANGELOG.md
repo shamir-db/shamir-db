@@ -107,6 +107,14 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   re-applying an unchanged period, so silence longer than two periods was
   possible and the server could close the connection. The ping now counts
   from the last actual send.
+- The TypeScript client (and the Node package on it) could miss its keepalive
+  deadline the way the Rust one did: the ping timer restarted on any request
+  counter change and on re-applying an unchanged period, so silence longer
+  than two periods was possible and the server could close the connection.
+  The ping is now anchored on the monotonic time of the last frame that
+  actually left the channel — a request that was queued, dropped or failed
+  to send is not activity — and re-applying the period already in force does
+  nothing instead of restarting the interval (#2666).
 - The Rust client's `request_timeout` did not cover queueing for the writer
   or the send itself, so a request could exceed its budget; a deadline that
   could not be represented (`Duration::MAX`) panicked at connect. One

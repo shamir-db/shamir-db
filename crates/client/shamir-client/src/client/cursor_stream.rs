@@ -48,9 +48,8 @@ use shamir_query_types::read::{QueryRecord, QueryResult, ReadQuery, ScopeTable};
 use shamir_query_types::wire::{CursorId, DbResponse};
 
 use crate::builder::cursor::{cancel_cursor, create_cursor_with_version, fetch_next};
-use crate::error::ClientError;
 use crate::interner_cache::naming::{Absent, ReadNaming, SlotPlan};
-use crate::Client;
+use crate::{Client, ClientError};
 
 /// Evolving state driving the `unfold`-based inner stream.
 ///
@@ -311,6 +310,15 @@ pub struct CursorStream<'a> {
     /// itself does no work until first polled, so creation stays as lazy
     /// as it ever was.
     opening: Option<Opening<'a>>,
+    /// Set when the opening FAILED and that failure was already surfaced to
+    /// the consumer through `poll_next` — the original error cannot be kept
+    /// (it was moved into the yielded item), so a TYPED reconstruction of it
+    /// is persisted instead (`RequestTimeout(duration, outcome)` or
+    /// `ConnectionClosed(cause, outcome)`; errors that say plainly what
+    /// happened map to `None`). `close()` must re-report it: returning
+    /// `Ok(())` would confirm a release that never happened, while the
+    /// server may still hold a cursor this client never canceled.
+    failed_opening: Option<ClientError>,
     inner: Pin<Box<dyn Stream<Item = Result<QueryRecord, ClientError>> + 'a>>,
 }
 
@@ -341,6 +349,7 @@ impl<'a> CursorStream<'a> {
             started,
             resized,
             opening: Some(opening),
+            failed_opening: None,
             inner: Box::pin(stream::empty()),
         }
     }
@@ -397,6 +406,7 @@ impl<'a> CursorStream<'a> {
             started,
             resized,
             opening: None,
+            failed_opening: None,
             inner: Box::pin(inner),
         }
     }
@@ -448,9 +458,19 @@ impl<'a> CursorStream<'a> {
     /// the idle-timeout reaper. Once the id is known the cursor is canceled
     /// and the cancel reply is propagated; if the create itself failed, that
     /// error is propagated instead (nothing was left to cancel).
+    ///
+    /// If the opening already failed AND that failure was yielded to the
+    /// consumer (e.g. the opening `CreateCursor` timed out), the outcome is
+    /// unknown — the server may have registered a cursor nobody will ever
+    /// cancel — so `close()` re-reports an error carrying that unknown
+    /// outcome instead of returning `Ok(())`.
     pub async fn close(mut self) -> Result<(), ClientError> {
         if self.started.load(Ordering::Relaxed) {
             self.finish_opening().await?;
+        }
+
+        if let Some(reported) = self.failed_opening.take() {
+            return Err(reported);
         }
 
         let Some(cursor_id) = self.cursor_id() else {
@@ -489,7 +509,21 @@ impl<'a> Stream for CursorStream<'a> {
                         async move { step(state, &resized).await }
                     }));
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),
+                Poll::Ready(Err(e)) => {
+                    // The error moves into the yielded item, so a typed
+                    // reconstruction of it is kept for a later `close()`
+                    // (see the field doc on `failed_opening`).
+                    self.failed_opening = match &e {
+                        ClientError::RequestTimeout(duration, outcome) => {
+                            Some(ClientError::RequestTimeout(*duration, *outcome))
+                        }
+                        ClientError::ConnectionClosed(cause, outcome) => {
+                            Some(ClientError::ConnectionClosed(cause.clone(), *outcome))
+                        }
+                        _ => None,
+                    };
+                    return Poll::Ready(Some(Err(e)));
+                }
             }
         }
         self.inner.as_mut().poll_next(cx)

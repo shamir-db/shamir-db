@@ -386,4 +386,19 @@ describe('unsubscribe after a local close (report b25)', () => {
     await expect(handle.unsubscribe()).resolves.toBeUndefined();
     expect((await handle.next()).done).toBe(true);
   });
+
+  it('the local close sequence resolves the waiter, unregisters, and still unsubscribes', async () => {
+    const router = new SubscriptionRouter();
+    const sent: SentBatch[] = [];
+    const handle = new SubscriptionHandle(27, router, recordingClient(sent), 'shop');
+    const waiting = handle.next(); // a waiter is parked
+    await expect(handle.return()).resolves.toMatchObject({ done: true });
+    // The waiter wakes done (no hang), and the local close unregisters the id.
+    await expect(waiting).resolves.toMatchObject({ done: true });
+    expect(router.has(27)).toBe(false);
+    // The route is gone locally but the server side is not: exactly one op.
+    await handle.unsubscribe();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].db).toBe('shop');
+  });
 });

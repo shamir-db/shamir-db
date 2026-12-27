@@ -10,8 +10,9 @@ use crate::error::CloseCause;
 /// balloon client memory unboundedly — the reader task drops new data
 /// pushes (with a `tracing::warn!`) when this many envelopes are already
 /// queued for the sub. The drop never hides the end of the subscription: a
-/// `closed` frame that hits a full queue retires the route instead, so the
-/// stream ends after the buffered events. This local overflow is
+/// `closed` frame retires the route whether or not the queue took it (a
+/// full queue preserves the frame on the terminal channel), so the stream
+/// ends after the buffered events. This local overflow is
 /// independent of the server-side `slow_consumer` push, which is not
 /// guaranteed to arrive first.
 //

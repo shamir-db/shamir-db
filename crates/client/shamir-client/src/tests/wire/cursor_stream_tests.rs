@@ -3,6 +3,7 @@
 //! server over `Client::for_test` duplex pipes.
 
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use futures::StreamExt;
 use shamir_connect::common::envelope::ResponseEnvelope;
@@ -13,7 +14,7 @@ use shamir_query_types::wire::{CursorId, DbRequest, DbResponse};
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
 
 use crate::client::TestRequestFrame;
-use crate::Client;
+use crate::{Client, ClientError};
 
 #[tokio::test]
 async fn empty_first_page_publishes_cursor_before_fetch_completes() {
@@ -206,7 +207,7 @@ async fn close_awaits_an_in_flight_create_and_cancels_the_cursor() {
 /// network call (no reply would ever come to unblock one).
 #[tokio::test]
 async fn close_before_the_first_poll_makes_no_network_call() {
-    let (client_io, server_io) = tokio::io::duplex(65536);
+    let (client_io, _server_io) = tokio::io::duplex(65536);
     let (reader, writer) = tokio::io::split(client_io);
     let client = Client::for_test(reader, writer, crate::client::LifecycleHooks::default());
     let stream = client.stream_cursor(
@@ -224,4 +225,57 @@ async fn close_before_the_first_poll_makes_no_network_call() {
     // Nothing was sent: the server side reads nothing (a read would hang),
     // which is why the assertion above completing at all proves the no-op.
     drop(_server_io);
+}
+
+/// B22, round 2: once `next()` has surfaced the opening failure (here the
+/// opening `CreateCursor` is sent whole but never answered, so the request
+/// budget expires at `request_timeout`), the server may still hold a cursor
+/// this client never learned the id of — so `close()` must re-report the
+/// same typed timeout instead of returning `Ok(())`. On the old code it
+/// returned `Ok(())`: the failure consumed the opening future and the id
+/// cell was never filled, which looked like "nothing to cancel".
+/// `CreateCursor` is a read (receipts/client_action.rs), so its lost
+/// outcome is `NothingApplied` — reported with the FULL configured budget.
+/// `start_paused` drives the 30s budget instantly; no wall-clock sleep
+/// anywhere.
+#[tokio::test(start_paused = true)]
+async fn close_after_a_failed_opening_reports_the_unknown_outcome() {
+    let (client_io, server_io) = tokio::io::duplex(65536);
+    // The peer never reads, but the 64 KiB duplex buffer swallows the whole
+    // opening frame — the send SUCCEEDS and only the reply wait times out.
+    // Holding the server half open (unread) keeps the connection alive.
+    let (_srv_r, _srv_w) = tokio::io::split(server_io);
+    let (reader, writer) = tokio::io::split(client_io);
+    let client = Client::for_test_with_timeout(
+        reader,
+        writer,
+        crate::client::LifecycleHooks::default(),
+        Some(Duration::from_secs(30)),
+    );
+    let mut stream = client.stream_cursor(
+        "db",
+        Query::from("items").unwrap_build(),
+        2,
+        vec![shamir_query_types::read::ScopeTable {
+            repo: "db".into(),
+            incarnation: vec![0u8; 16],
+        }],
+    );
+    match stream.next().await {
+        Some(Err(ClientError::RequestTimeout(duration, crate::LostOutcome::NothingApplied))) => {
+            assert_eq!(duration, Duration::from_secs(30));
+        }
+        other => panic!("expected the opening timeout, got {other:?}"),
+    }
+    let result = stream.close().await;
+    assert!(
+        matches!(
+            result,
+            Err(ClientError::RequestTimeout(
+                duration,
+                crate::LostOutcome::NothingApplied
+            )) if duration == Duration::from_secs(30)
+        ),
+        "close after a failed opening must re-report the same typed timeout, got {result:?}"
+    );
 }
