@@ -145,7 +145,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   from the `backup` block are unaffected (#2630).
 
 ### Fixed
-- Replication status checks no longer scan the subscription catalogue or wait on status updates in other database instances (#2701).
+- Replication status checks no longer perform a separate unfiltered
+  pre-read of the subscription catalogue and no longer take the
+  process-wide status mutex (#2701).
 - `DROP USER` no longer deletes from the directory when the target's
   ownership cannot be resolved. Previously, with a user-administration port
   installed but no principal resolver (or a resolver that did not know the

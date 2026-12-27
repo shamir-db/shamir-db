@@ -392,7 +392,12 @@ async fn receipt_crash_child_scenario() {
     // Stalled-child regression scenario (D5 4.2): validate the phase, then
     // report readiness, hold the fjall lock, and wait forever — the PARENT's
     // deadline (short post-ready grace) must be what ends this process.
+    // With STALL_EOF=1 the marker goes to BOTH stdout and stderr, so both
+    // parent-side pipes hit (simulated) EOF while this process still runs.
     if std::env::var("SHAMIR_RECEIPT_CRASH_STALL").is_ok_and(|v| v == "1") {
+        if std::env::var("SHAMIR_RECEIPT_CRASH_STALL_EOF").is_ok_and(|v| v == "1") {
+            println!("{READY_MARKER}");
+        }
         eprintln!("{READY_MARKER}");
         std::future::pending::<()>().await;
         unreachable!("pending never resolves");
@@ -421,14 +426,55 @@ async fn receipt_crash_child_scenario() {
 /// process-global infrastructure.
 static PARENT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Outcome of one bounded child run. `timed_out == true` means the local
-/// deadline fired and the child was killed: it never reached its abort
-/// point, and the `output` is the PARTIAL stdout+stderr captured up to the
-/// kill (the diagnostics D5 4.1 asks for).
+/// Outcome of one bounded child run. Every late-failure signal is
+/// collected (never unwrapped): `wait_error` is a `wait()` failure, the
+/// `drain_error` a pipe-read failure, and `kill_error` / `reap_error` the
+/// results of the explicit bounded kill-and-reap cleanup. `timed_out` is
+/// true when the local deadline fired: the child never reached its abort
+/// point, and `output` is the PARTIAL stdout+stderr captured up to the kill
+/// (the diagnostics D5 4.1 asks for).
 struct ChildOutcome {
     status: Option<ExitStatus>,
     output: String,
     timed_out: bool,
+    /// True when BOTH pipes returned EOF before the deadline/kill.
+    eof_before_kill: bool,
+    wait_error: Option<std::io::Error>,
+    drain_error: Option<std::io::Error>,
+    kill_error: Option<std::io::Error>,
+    reap_error: Option<std::io::Error>,
+}
+
+impl ChildOutcome {
+    /// One line naming every failure signal, plus the partial output —
+    /// used by ALL failure paths (deadline kill, wait error, pipe error).
+    fn diagnostics(&self, point: &str) -> String {
+        let mut why = String::new();
+        if self.timed_out {
+            // Never claim a kill that failed.
+            if self.kill_error.is_some() {
+                why.push_str("deadline fired, kill FAILED; ");
+            } else {
+                why.push_str("deadline fired, child killed; ");
+            }
+        }
+        if let Some(e) = &self.wait_error {
+            why.push_str(&format!("wait failed: {e}; "));
+        }
+        if let Some(e) = &self.drain_error {
+            why.push_str(&format!("pipe read failed: {e}; "));
+        }
+        if let Some(e) = &self.kill_error {
+            why.push_str(&format!("kill failed: {e}; "));
+        }
+        if let Some(e) = &self.reap_error {
+            why.push_str(&format!("reap failed: {e}; "));
+        }
+        format!(
+            "crash point {point}: {}status: {:?}; partial output: {}",
+            why, self.status, self.output
+        )
+    }
 }
 
 /// Parent-side LOCAL deadline for one child run (well inside any nextest
@@ -442,30 +488,60 @@ const REAP_DEADLINE: Duration = Duration::from_secs(15);
 /// Child → parent readiness marker (D5 4.2 stall scenario).
 const READY_MARKER: &str = "SHAMIR_RECEIPT_CHILD_READY";
 
-fn wait_status(result: std::io::Result<ExitStatus>) -> ExitStatus {
-    result.unwrap_or_else(|e| panic!("crash child wait failed: {e}"))
-}
-
 /// Reads `reader` to EOF into `buf`, notifying `ready` once the readiness
-/// marker has flowed through. Cancelled reads keep what they already read,
-/// so a deadline kill retains the partial output.
+/// marker has flowed through. With `sim_eof` the drain returns OK right
+/// after its OWN pipe saw the marker (simulated EOF: the test child prints
+/// the marker on BOTH streams, so both drains return while the child is
+/// still alive). Cancelled reads keep what they already read, so a deadline
+/// kill retains the partial output.
 async fn drain_into<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     ready: &Notify,
-) {
+    sim_eof: bool,
+) -> std::io::Result<()> {
     let mut chunk = [0u8; 4096];
     loop {
         match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => return,
+            Ok(0) => return Ok(()),
+            Err(e) => return Err(e),
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if String::from_utf8_lossy(buf).contains(READY_MARKER) {
                     ready.notify_one();
+                    if sim_eof {
+                        // Simulated EOF on this pipe after ready.
+                        return Ok(());
+                    }
                 }
             }
         }
     }
+}
+
+/// Explicit bounded kill AND reap, the single cleanup path for every
+/// failure route (deadline, wait error, pipe error). A failing `kill` never
+/// blocks the reap; all three results are returned for the report.
+async fn kill_and_reap(
+    child: &mut tokio::process::Child,
+) -> (
+    Option<ExitStatus>,
+    Option<std::io::Error>,
+    Option<std::io::Error>,
+) {
+    let kill_error = child.start_kill().err();
+    let (status, reap_error) = match tokio::time::timeout(REAP_DEADLINE, child.wait()).await {
+        Ok(Ok(status)) => (Some(status), None),
+        Ok(Err(e)) => (None, Some(e)),
+        Err(_) => (
+            None,
+            Some(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "child did not exit within the reap window",
+            )),
+        ),
+    };
+    (status, kill_error, reap_error)
 }
 
 /// Spawns the child scenario in this binary and runs it to completion under
@@ -473,10 +549,13 @@ async fn drain_into<R: tokio::io::AsyncRead + Unpin>(
 /// and both pipes are drained concurrently into borrowed buffers, so partial
 /// output is retained even when the deadline fires mid-stream. If the child
 /// signals readiness (`SHAMIR_RECEIPT_CHILD_READY`), only the short
-/// `READY_GRACE` remains. A child that stalls past its deadline is
-/// `start_kill()`-ed, awaited to exit within `REAP_DEADLINE`, and returned
-/// as `timed_out` with its partial output — the parent never blocks
-/// unboundedly (audit D5 2.2).
+/// `READY_GRACE` remains. EOF on both pipes BEFORE the exit is reaped does
+/// NOT end the wait: the `drained` flag disables that select branch and the
+/// SAME deadline stays active — a stalled child with closed pipes is still
+/// killed at the deadline, not trusted to exit. Every failure route
+/// (deadline, wait error, pipe error) goes through the single bounded
+/// `kill_and_reap` and carries the partial output and phase in the failure
+/// diagnostics (audit D5 2.2).
 async fn spawn_child(path: &Path, extra_env: &[(&str, &str)]) -> ChildOutcome {
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
     command
@@ -499,47 +578,78 @@ async fn spawn_child(path: &Path, extra_env: &[(&str, &str)]) -> ChildOutcome {
     let stderr = child.stderr.take().expect("stderr piped");
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let (status, timed_out, _) = {
+    // Simulated-EOF mode: the child prints the readiness marker on both streams.
+    let sim_eof = extra_env
+        .iter()
+        .any(|(k, v)| *k == "SHAMIR_RECEIPT_CRASH_STALL_EOF" && *v == "1");
+    let (status, timed_out, eof_before_kill, wait_error, drain_error, kill_error, reap_error) = {
         let ready = Arc::new(Notify::new());
         let ready_err = Arc::clone(&ready);
         let (mut so, mut se) = (stdout, stderr);
         let drain = async {
-            let _ = tokio::join!(
-                drain_into(&mut so, &mut out, &ready),
-                drain_into(&mut se, &mut err, &ready_err)
-            );
+            tokio::try_join!(
+                drain_into(&mut so, &mut out, &ready, sim_eof),
+                drain_into(&mut se, &mut err, &ready_err, sim_eof)
+            )
+            .map(|_| ())
         };
         tokio::pin!(drain);
         let deadline = tokio::time::sleep(CHILD_DEADLINE);
         tokio::pin!(deadline);
         let mut ready_fired = false;
-        let pair = loop {
+        // EOF on both pipes before the exit was reaped only sets this flag:
+        // the drain branch is disabled and the SAME deadline stays active
+        // (a closed-pipe stall is killed, never trusted to exit).
+        let mut drained = false;
+        let (status, timed_out, wait_error, drain_error, kill_error, reap_error) = loop {
             tokio::select! {
-                r = child.wait() => break (wait_status(r), false, false),
-                _ = &mut drain => {
-                    // EOF on both pipes before the exit was reaped: bound
-                    // the remaining wait instead of trusting the exit.
-                    let s = wait_status(
-                        tokio::time::timeout(REAP_DEADLINE, child.wait())
-                            .await
-                            .expect("child must exit within the reap window after EOF"),
-                    );
-                    break (s, false, true);
+                r = child.wait() => {
+                    // Normal exit — flush the pipes; or a wait error, which
+                    // routes through the same bounded kill-and-reap cleanup
+                    // as any other failure.
+                    match r {
+                        Ok(status) => {
+                            if drained {
+                                break (Some(status), false, None, None, None, None);
+                            }
+                            let flush_error =
+                                match tokio::time::timeout(REAP_DEADLINE, &mut drain).await {
+                                    Ok(Ok(())) => None,
+                                    Ok(Err(e)) => Some(e),
+                                    Err(_) => Some(std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "output drain did not reach EOF after exit",
+                                    )),
+                                };
+                            break (Some(status), false, None, flush_error, None, None);
+                        }
+                        Err(e) => {
+                            let (s, kill, reap) = kill_and_reap(&mut child).await;
+                            break (s, false, Some(e), None, kill, reap);
+                        }
+                    }
+                }
+                r = &mut drain, if !drained => {
+                    // Both pipes hit EOF before the exit was reaped: disable
+                    // this branch; the buffers already hold everything read
+                    // and the SAME deadline stays active. A pipe ERROR (not
+                    // EOF) is itself a failure route: kill and reap too.
+                    drained = true;
+                    match r {
+                        Ok(()) => continue,
+                        Err(e) => {
+                            let (s, kill, reap) = kill_and_reap(&mut child).await;
+                            break (s, false, None, Some(e), kill, reap);
+                        }
+                    }
                 }
                 _ = &mut deadline => {
                     // Deadline: the child never reached its abort point.
-                    // Kill it (the Result is handled, never ignored) and
-                    // prove it exits within the reap window; the partial
-                    // output is the report.
-                    child.start_kill().unwrap_or_else(|e| {
-                        panic!("failed to kill stalled crash child: {e}")
-                    });
-                    let s = wait_status(
-                        tokio::time::timeout(REAP_DEADLINE, child.wait())
-                            .await
-                            .expect("killed child must exit within the reap window"),
-                    );
-                    break (s, true, false);
+                    // Kill and reap it through the common bounded path, even
+                    // if the kill itself fails; the partial output is the
+                    // report.
+                    let (s, kill, reap) = kill_and_reap(&mut child).await;
+                    break (s, true, None, None, kill, reap);
                 }
                 // Readiness signal (D5 4.2): once the child reports READY,
                 // swap the full deadline for the short post-ready grace.
@@ -551,38 +661,49 @@ async fn spawn_child(path: &Path, extra_env: &[(&str, &str)]) -> ChildOutcome {
                 }
             }
         };
-        let drained = pair.2;
-        // Flush whatever the pipes still hold (EOF follows exit), bounded.
-        if !drained {
-            tokio::time::timeout(REAP_DEADLINE, &mut drain)
-                .await
-                .expect("output drain must finish once the child exited");
-        }
-        pair
+        (
+            status,
+            timed_out,
+            drained,
+            wait_error,
+            drain_error,
+            kill_error,
+            reap_error,
+        )
     };
+    // Output formatting OUTSIDE the drain's borrow scope (no drop needed).
     ChildOutcome {
-        status: Some(status),
+        status,
         output: format!(
             "{}{}",
             String::from_utf8_lossy(&out),
             String::from_utf8_lossy(&err)
         ),
         timed_out,
+        eof_before_kill,
+        wait_error,
+        drain_error,
+        kill_error,
+        reap_error,
     }
 }
 
 fn assert_child_died(child: &ChildOutcome, point: &str) {
-    // A deadline kill is NOT the expected abort (D5 4.1): the phase marker
-    // assertions below would fail on the partial output anyway, but fail
-    // here first with the full diagnostics (phase, partial output, kill).
-    if child.timed_out {
+    // ANY collected failure signal (deadline kill, wait error, pipe error,
+    // failed kill or reap) is NOT the expected abort (D5 4.1): fail here
+    // first, with the phase and the full partial-output diagnostics.
+    let died_cleanly = child.status.is_some()
+        && child.wait_error.is_none()
+        && child.drain_error.is_none()
+        && child.kill_error.is_none()
+        && child.reap_error.is_none();
+    if child.timed_out || !died_cleanly {
         panic!(
-            "child at crash point {point} never reached its abort within its \
-             local deadline and was killed; partial output: {}",
-            child.output
+            "child at crash point {point} did not run to its abort: {}",
+            child.diagnostics(point)
         );
     }
-    let status = child.status.expect("status present when not timed out");
+    let status = child.status.expect("status present when died cleanly");
     let output = &child.output;
     assert!(
         !status.success(),
@@ -765,4 +886,49 @@ async fn stalled_child_is_killed_reaped_and_reported() {
     let name = repo_name(temp.path());
     let repo = open_with_retry(temp.path(), &name).await;
     close(repo).await;
+}
+
+/// Regression: EOF on both pipes before exit must NOT trust exit — deadline kills the stalled child.
+#[tokio::test]
+async fn eof_before_exit_does_not_trust_exit_child_still_killed() {
+    let _guard = PARENT_LOCK.lock().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let child = spawn_child(
+        temp.path(),
+        &[
+            ("SHAMIR_RECEIPT_CRASH_POINT", "prepared"),
+            ("SHAMIR_RECEIPT_CRASH_STALL", "1"),
+            ("SHAMIR_RECEIPT_CRASH_STALL_EOF", "1"),
+        ],
+    )
+    .await;
+
+    assert!(
+        child.eof_before_kill,
+        "both pipes must return EOF BEFORE the deadline kill: {}",
+        child.diagnostics("eof-stall")
+    );
+    assert!(
+        child.timed_out,
+        "a stalled child whose pipes closed early must still be deadline-\
+         killed, not trusted to exit: {}",
+        child.diagnostics("eof-stall")
+    );
+    assert!(
+        child.kill_error.is_none() && child.reap_error.is_none(),
+        "kill-and-reap cleanup must succeed: {}",
+        child.diagnostics("eof-stall")
+    );
+    let status = child
+        .status
+        .expect("child must be reaped before spawn_child returns");
+    assert!(
+        !status.success(),
+        "deadline-killed child must not exit cleanly"
+    );
+    assert!(
+        child.output.contains(READY_MARKER),
+        "partial output (with the readiness marker) must be retained: {}",
+        child.output
+    );
 }
