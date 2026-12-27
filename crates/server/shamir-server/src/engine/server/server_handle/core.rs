@@ -911,14 +911,4 @@ impl ServerHandle {
     pub fn first_ipc_path(&self) -> Option<&str> {
         self.bound_ipc_paths.iter().find_map(|p| p.as_deref())
     }
-
-    /// Whether the experimental online storage-migration API
-    /// (`StartMigration`/`CommitMigration`/`RollbackMigration`/`MigrationStatus`)
-    /// is enabled on this server. `true` only when
-    /// `security.enable_experimental_migration_api` was set at boot (default `false`).
-    /// Primarily exposed to test that `server_launcher/launch.rs` wired the toggle
-    /// read by every `StartMigration` handler.
-    pub fn experimental_migration_enabled(&self) -> bool {
-        self.shamir.experimental_migration_enabled()
-    }
 }

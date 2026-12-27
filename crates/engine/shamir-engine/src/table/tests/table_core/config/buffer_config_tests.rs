@@ -5,7 +5,10 @@
 //!   * `get_buffer_config` reads it back,
 //!   * `alter_buffer_config` partially-updates,
 //!   * the value SURVIVES a TableManager reopen (factory rebuilt),
-//!   * defaults stay `None` when no DDL was ever issued.
+//!   * defaults stay `None` when no DDL was ever issued,
+//!   * the stored row: v2 rows carry only the live members; a raw
+//!     envelope-v1 row (all five fields) still decodes through the
+//!     real load path.
 
 use std::sync::Arc;
 
@@ -57,6 +60,8 @@ async fn set_then_get_buffer_config_roundtrip() {
     assert_eq!(got.max_bytes, cfg.max_bytes);
     assert_eq!(got.max_entries, cfg.max_entries);
     assert_eq!(got.ttl_ms, cfg.ttl_ms);
+    // The flush knobs are retained: a config with nondefault knobs is
+    // written as a five-field v1 row and decoded exactly.
     assert_eq!(got.flush_interval_ms, cfg.flush_interval_ms);
     assert_eq!(got.flush_batch_size, cfg.flush_batch_size);
 }
@@ -271,6 +276,8 @@ async fn save_then_load_roundtrip() {
     assert_eq!(loaded.max_bytes, cfg().max_bytes);
     assert_eq!(loaded.max_entries, cfg().max_entries);
     assert_eq!(loaded.ttl_ms, cfg().ttl_ms);
+    // Knobs are retained on a v1 row — the saved config has nondefault
+    // flush knobs, so they round-trip exactly.
     assert_eq!(loaded.flush_interval_ms, cfg().flush_interval_ms);
     assert_eq!(loaded.flush_batch_size, cfg().flush_batch_size);
 }
@@ -398,8 +405,6 @@ async fn load_fails_closed_on_pre_envelope_raw_blob() {
 
 // ---- Durable record: current envelope pinned, retired record refused ----
 
-const GOLDEN_WRITTEN_AT_NANOS: u64 = 1_700_000_000_000_000_000;
-
 fn golden_cfg_ttl_some() -> MemBufferConfig {
     MemBufferConfig {
         max_bytes: 2 * 1024 * 1024,
@@ -433,6 +438,7 @@ async fn ttl_none_config_round_trips_through_the_current_codec() {
     assert_eq!(loaded.max_bytes, want.max_bytes);
     assert_eq!(loaded.max_entries, want.max_entries);
     assert_eq!(loaded.ttl_ms, None);
+    // Nondefault flush knobs round-trip exactly through the v1 row.
     assert_eq!(loaded.flush_interval_ms, want.flush_interval_ms);
     assert_eq!(loaded.flush_batch_size, want.flush_batch_size);
 }
@@ -468,34 +474,37 @@ const LEGACY_ENVELOPE_TTL_NONE: [u8; 47] = [
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-#[test]
-fn current_envelope_header_is_pinned_and_payload_comes_from_the_encoder() {
-    // The current record: `[magic][version u16 LE][written_at u64 LE]
-    // [postcard payload]`. The header is the family's own pinned framing; the
-    // payload bytes are the REAL encoder's output for the same value, so a
-    // field added, dropped or retyped in `MemBufferConfig` changes this
-    // comparison instead of sliding silently past a hand-typed literal.
-    let cfg = golden_cfg_ttl_some();
-    let env = crate::meta::MetaEnvelope {
-        magic: crate::meta::ENVELOPE_MAGIC,
-        version: crate::meta::ENVELOPE_VERSION,
-        written_at_nanos: GOLDEN_WRITTEN_AT_NANOS,
-        payload: cfg.clone(),
+#[tokio::test]
+async fn current_envelope_header_is_pinned_and_payload_comes_from_the_encoder() {
+    // The current record, as `save` actually writes it: `[magic][version
+    // u16 LE][written_at u64 LE][postcard payload]` with payload schema
+    // version 2 and the THREE live members. The payload bytes are
+    // compared against an INDEPENDENT tuple encoding (postcard
+    // positional encoding of a struct and a tuple agree), so a field
+    // added, dropped or retyped in the stored shape changes this
+    // comparison instead of sliding silently past a literal.
+    let repo = InMemoryRepo::new();
+    let info_store: Arc<dyn Store> = repo.store_get("info").await.unwrap();
+    let cfg = MemBufferConfig {
+        // Default flush knobs: this is the shape that writes a reduced
+        // v2 row; the active members stay the golden values.
+        flush_interval_ms: MemBufferConfig::default().flush_interval_ms,
+        flush_batch_size: MemBufferConfig::default().flush_batch_size,
+        ..golden_cfg_ttl_some()
     };
-    let bytes = env.encode().unwrap();
+    save(&info_store, &cfg).await.unwrap();
+
+    let bytes = info_store.get(raw_buffer_config_key()).await.unwrap();
+    let bytes = bytes.as_ref();
 
     assert_same_bytes("envelope magic", &bytes[..4], &crate::meta::ENVELOPE_MAGIC);
-    assert_same_bytes(
-        "envelope version",
-        &bytes[4..6],
-        &crate::meta::ENVELOPE_VERSION.to_le_bytes(),
-    );
-    assert_same_bytes(
-        "envelope written_at_nanos",
-        &bytes[6..ENVELOPE_HEADER_LEN],
-        &GOLDEN_WRITTEN_AT_NANOS.to_le_bytes(),
-    );
-    let payload = shamir_types::codecs::basic::postcard::to_bytes(&cfg).unwrap();
+    assert_same_bytes("envelope version", &bytes[4..6], &2u16.to_le_bytes());
+    let payload = shamir_types::codecs::basic::postcard::to_bytes(&(
+        cfg.max_bytes,
+        cfg.max_entries,
+        cfg.ttl_ms,
+    ))
+    .unwrap();
     assert_same_bytes("envelope payload", &bytes[ENVELOPE_HEADER_LEN..], &payload);
 }
 
