@@ -45,6 +45,14 @@ REPLY_PAYLOADS_DIR = "crates/query/shamir-query-types/src/wire/preflight/reply"
 # Like ``STRUCT_FIELD_RE`` but also matches ``pub(super)``/``pub(crate)``
 # fields (the payload structs of the hand-written codec use them).
 VISIBILITY_STRUCT_FIELD_RE = re.compile(r"pub(?:\(\w+\))?\s+\w+\s*:\s*([^\n,]+)")
+# Lane #2618: the query-reference types ride success replies inside the
+# schema ``default`` expression (``FilterValue::QueryRef`` -> ``RefStep``
+# -> ``NavStep``); their numbered members are recorded in prose only, so
+# their declared type names are harvested from these sources.
+NAVIGATION_SOURCES = (
+    "crates/query/shamir-query-types/src/read/core/query_ref.rs",
+)
+DECLARATION_RE = re.compile(r"(?:pub(?:\(\w+\))?\s+)?(?:struct|enum)\s+(\w+)")
 MAJOR_RE = re.compile(r"CURRENT_QUERY_LANG_VERSION\s*:\s*u32\s*=\s*(\d+)")
 TYPE_RE = re.compile(r"\b[A-Z][A-Za-z0-9_]*\b")
 STRUCT_FIELD_RE = re.compile(r"pub\s+\w+\s*:\s*([^\n,]+)")
@@ -52,18 +60,26 @@ TUPLE_VARIANT_RE = re.compile(r"^\s*[A-Z][A-Za-z0-9_]*\(([^)]*)\)", re.M)
 
 
 def scopes(dictionary):
-    """(scope name, entries, reserved) of every numbered list."""
+    """(scope name, entries, reserved) of every numbered list.
+
+    Lane #2618: a variant scope whose numbers are pinned by a ``removed``
+    register row is retired — its row is checked like a gone list — but the
+    variant itself may keep a single typed payload edge (the ``QueryRef``
+    newtype edge to ``RefStep``), which the reply closure still follows; the
+    edge carries no live number of its own.
+    """
+    retired = dictionary.get("removed", {})
     for name, entry in dictionary["types"].items():
         for key in ("variants", "fields"):
             if key in entry:
                 yield name, entry[key], entry.get("reserved", [])
         for variant in entry.get("variants", []):
-            if "fields" in variant:
-                yield (
-                    "%s::%s" % (name, variant["name"]),
-                    variant["fields"],
-                    variant.get("reserved", []),
-                )
+            if "fields" not in variant:
+                continue
+            scope = "%s::%s" % (name, variant["name"])
+            if scope in retired:
+                continue
+            yield (scope, variant["fields"], variant.get("reserved", []))
 
 
 def numbers(entries):
@@ -119,7 +135,11 @@ def nested_reply_types(root, types):
     batch reply (``BatchResponse``), the operator status
     (``OperatorStatus``/``StatusRepository``) and the tx replies
     (``TransactionInfo``, ``VisibilityState``) the same way, so their field
-    sources are harvested too (``pub(super)`` fields included).  Names that
+    sources are harvested too (``pub(super)`` fields included).  Lane #2618:
+    the query-reference types (``RefStep``, ``NavStep``) nest the same way
+    inside the schema ``default`` expression
+    (``FilterValue::QueryRef`` -> ``RefStep`` -> ``NavStep``); their
+    dictionary rows are harvested from ``NAVIGATION_SOURCES``.  Names that
     are dictionary keys join the reply closure (a rare false positive only
     widens the check).  Missing sources yield nothing; the tests pin the
     real harvest.
@@ -133,6 +153,12 @@ def nested_reply_types(root, types):
         fragments.extend(TUPLE_VARIANT_RE.findall(text))
         for fragment in fragments:
             found.update(n for n in TYPE_RE.findall(fragment) if n in types)
+    for name in NAVIGATION_SOURCES:
+        path = root / name
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8")
+        found.update(n for n in DECLARATION_RE.findall(text) if n in types)
     return sorted(found)
 
 
@@ -214,6 +240,12 @@ def reply_optionality_findings(base, head, base_major, head_major, seeds=()):
     return findings
 
 
+def _is_payload_edge_only(fields):
+    """True for the single newtype payload edge (field ``0``) a retired
+    variant may keep — the ``FilterValue::QueryRef`` -> ``RefStep`` edge."""
+    return len(fields) == 1 and fields[0].get("name") == "0"
+
+
 def removal_findings(dictionary):
     """Structural findings on the top-level ``removed`` register."""
     registered = dictionary.get("removed", {})
@@ -223,8 +255,15 @@ def removal_findings(dictionary):
     live = {name for name in dictionary["types"]}
     for name, entry in dictionary["types"].items():
         for variant in entry.get("variants", []):
-            if "fields" in variant:
-                live.add("%s::%s" % (name, variant["name"]))
+            if "fields" not in variant:
+                continue
+            scope = "%s::%s" % (name, variant["name"])
+            if scope in registered and _is_payload_edge_only(variant["fields"]):
+                # Lane #2618: a retired variant keeps its single typed
+                # newtype payload edge (``QueryRef`` -> ``RefStep``); that
+                # is not the numbered list coming back.
+                continue
+            live.add(scope)
     for scope, row in registered.items():
         if not isinstance(row, list) or not all(
             isinstance(number, int) and not isinstance(number, bool)

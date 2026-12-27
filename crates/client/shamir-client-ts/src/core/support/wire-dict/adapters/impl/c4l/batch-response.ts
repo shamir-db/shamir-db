@@ -158,7 +158,7 @@ function planEntry(item: unknown): bigint {
 export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
   typeName: 'BatchResponse',
 
-  read(reader: StrictReader, budget: number, tolerant = false): unknown {
+  read(reader: StrictReader, budget: number, tolerant = reader.tolerant): unknown {
     if (budget <= 0) throw decodeError('nested slice depth budget exceeded');
     const count = readWireStructHeader(reader);
     const seen = new Set<number | bigint>();

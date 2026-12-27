@@ -348,7 +348,10 @@ describe('replies as the Rust serializer writes them', () => {
     const failures = roots.flatMap((row) => {
       try {
         const actual = hexOf(encodeDbResponse(decodeDbResponse(bytesOf(row.hex))));
-        return actual === row.hex ? [] : [`${row.name}: ${actual}`];
+        // A lane #2618 row carries an unknown member the reply codec SKIPS,
+        // so the canonical re-encode drops it — the same rule the root
+        // slice test pins with `canonicalHex`.
+        return actual === (row.canonicalHex ?? row.hex) ? [] : [`${row.name}: ${actual}`];
       } catch (error) {
         return [`${row.name}: ${String(error)}`];
       }

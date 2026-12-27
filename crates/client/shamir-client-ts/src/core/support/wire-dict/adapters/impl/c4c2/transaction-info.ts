@@ -195,7 +195,7 @@ function checkU64(raw: unknown, name: string): bigint {
 export const TRANSACTION_INFO_ADAPTER: WireDictAdapter = {
   typeName: 'TransactionInfo',
 
-  read(reader, budget, tolerant = false) {
+  read(reader, budget, tolerant = reader.tolerant) {
     if (budget <= 0) {
       throw new WireStrictError('decode', 'TransactionInfo: nested slice depth budget exceeded');
     }

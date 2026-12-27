@@ -159,9 +159,27 @@ export type WireValue =
 export class StrictReader {
   private readonly bytes: Uint8Array;
   private pos = 0;
+  private replyScope = false;
 
   constructor(bytes: Uint8Array) {
     this.bytes = bytes;
+  }
+
+  /** True inside a success-reply payload; nested reads default their
+   * reply tolerance from this flag (unknown members skip, repeats refuse). */
+  get tolerant(): boolean {
+    return this.replyScope;
+  }
+
+  /** Run `body` with the reply context established, restored afterwards. */
+  inReplyScope<T>(body: (reader: StrictReader) => T): T {
+    const saved = this.replyScope;
+    this.replyScope = true;
+    try {
+      return body(this);
+    } finally {
+      this.replyScope = saved;
+    }
   }
 
   /** A second cursor at the same position, for looking ahead. */
@@ -944,4 +962,20 @@ export function readExternalEnum<T>(
   // Any other wrong shape is fully consumed/validated by `skipValue` first: truncated → `decode`, complete → plain `decode` / non-plain `invalid-shape`.
   reader.skipValue(MAX_SKIP_DEPTH, what);
   wrongEnumMapShape('wire enum must be an unsigned unit index or map');
+}
+
+/** Lane #2618 shared unknown-member arm: skip the whole value with `budget`
+ * as the nesting bound; a REPEAT of the same unknown id stays `decode`. */
+export function skipUnknownMember(
+  reader: StrictReader,
+  key: number | bigint,
+  budget: number,
+  what: string,
+  seen: Set<number | bigint>,
+): void {
+  if (seen.has(key)) {
+    fail('decode', `${what}: duplicate unknown member id ${String(key)}`);
+  }
+  seen.add(key);
+  reader.skipValue(budget, what);
 }

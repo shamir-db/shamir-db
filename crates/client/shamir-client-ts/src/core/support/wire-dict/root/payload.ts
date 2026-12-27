@@ -29,10 +29,8 @@ import {
  */
 export interface SliceCodec {
   readonly owns: (type: string) => boolean;
-  /** Lane #2618: `tolerant` selects the REPLY-context read — a
-   * `deny_unknown_fields` struct/variant payload SKIPS an unknown member id
-   * (drained with the depth budget) instead of refusing it. Requests and
-   * the standalone sites keep the strict default. */
+  /** Lane #2618: whether an unknown member of a `deny_unknown_fields`
+   * payload SKIPS or refuses follows the reader's reply scope. */
   readonly read: (reader: StrictReader, type: string, depth: number, tolerant?: boolean) => unknown;
   readonly write: (writer: WireWriter, type: string, value: unknown, depth: number) => void;
 }
@@ -90,17 +88,17 @@ function ridesLiteralDvals(field: RootStructField): boolean {
  * The unwrapped base value of one member: a nested slice type (through the
  * slice codec, `Vec` as an array of slice values) or a terminal.
  */
-function readBaseValue(reader: StrictReader, field: RootStructField, codec: SliceCodec | undefined, depth: number, tolerant = false): unknown {
+function readBaseValue(reader: StrictReader, field: RootStructField, codec: SliceCodec | undefined, depth: number): unknown {
   if (codec !== undefined && codec.owns(field.type)) {
     if (field.vec === true) {
       const count = reader.readArrayHeader();
       const items: unknown[] = [];
       for (let i = 0; i < count; i += 1) {
-        items.push(codec.read(reader, field.type, depth, tolerant));
+        items.push(codec.read(reader, field.type, depth));
       }
       return items;
     }
-    return codec.read(reader, field.type, depth, tolerant);
+    return codec.read(reader, field.type, depth);
   }
   if (field.vec === true) {
     const count = reader.readArrayHeader();
@@ -181,7 +179,7 @@ const PINNED_VALUE_VALIDATORS: Readonly<Record<string, { readonly check: (value:
  * Exported for the NEWTYPE-variant payload engine of `./nested.ts` (round
  * C4c-1): a newtype variant's `{id: payload}` payload is exactly one such
  * field value. */
-export function readFieldValue(reader: StrictReader, field: RootStructField, codec: SliceCodec | undefined, depth: number, tolerant = false): unknown {
+export function readFieldValue(reader: StrictReader, field: RootStructField, codec: SliceCodec | undefined, depth: number): unknown {
   if (field.option && reader.peekByte() === NIL) {
     // Round C4j2 (task #2140): the `deserialize_aggregate_input` member
     // (`SelectItem.aggregate.input` / `SelectItem.aggregate_fn.input`,
@@ -215,7 +213,7 @@ export function readFieldValue(reader: StrictReader, field: RootStructField, cod
     }
     return readDVal(reader, field.wire);
   }
-  const value = readBaseValue(reader, field, codec, depth, tolerant);
+  const value = readBaseValue(reader, field, codec, depth);
   // The shared reader narrows every safe-range terminal integer exactly like
   // `readTerminalValue` (`normalizeInt`, `root/common.ts`); larger values stay `bigint`.
   if ((field.type === 'u64' || field.type === 'i64') && typeof value === 'bigint') return normalizeInt(value);
@@ -255,15 +253,6 @@ export function readStructPayload(
   /** Per-member read overrides keyed by wire name; routes numeric-grammar
    * overrides (see `./nested.ts`). */
   memberOverrides?: Readonly<Record<string, StructMemberReadOverride>>,
-  /** Lane #2618: the REPLY context of a `deny_unknown_fields` struct — an
-   * unknown member id is SKIPPED (drained with `depth - 1`, containers
-   * included) instead of refused; a repeated id stays the `decode` class. */
-  tolerateUnknown = false,
-  /** Lane #2618: propagate the reply context into the MEMBER reads, so a
-   * nested `deny_unknown_fields` value (even under a parent whose table is
-   * not deny-marked, e.g. `DurabilityOverride` inside `StatusRepository`)
-   * skips its unknown member too. */
-  memberTolerant = false,
 ): Record<string, unknown> {
   let count: number;
   try {
@@ -293,14 +282,14 @@ export function readStructPayload(
     // unsigned member no field owns (its value is still fully parsed).
     const field = typeof key === 'number' ? fields.find((candidate) => candidate.index === key) : undefined;
     if (typeof key !== 'number' || field === undefined) {
-      if (denyUnknownFields && !tolerateUnknown) {
+      if (denyUnknownFields && !reader.tolerant) {
         throw new WireStrictError('decode', `struct denies the unknown member index ${String(key)}`);
       }
       reader.skipValue(denyUnknownFields ? depth - 1 : MAX_SKIP_DEPTH, what);
       continue;
     }
     const override = memberOverrides?.[field.wire];
-    const value = override !== undefined ? override(reader, field) : readFieldValue(reader, field, codec, depth, memberTolerant);
+    const value = override !== undefined ? override(reader, field) : readFieldValue(reader, field, codec, depth);
     values.set(key, value);
   }
   const out: Record<string, unknown> = {};
@@ -492,15 +481,16 @@ export function payloadReadersFromTables(
   tables: RootPayloadFieldTables,
   codec?: SliceCodec,
   depth = SLICE_DEPTH_BUDGET,
-  /** Lane #2618: the ROOT reply payloads (DbResponse) tolerate an unknown
-   * member inside every nested `deny_unknown_fields` value; request roots
-   * keep the strict default. */
-  tolerateUnknown = false,
+  /** Lane #2618: establish the reader's SUCCESS-REPLY scope for the root
+   * reply payloads (DbResponse); nested reads inherit it from the reader. */
+  replyScope = false,
 ): RootPayloadReaders {
   const readers: Record<string, RootPayloadReader> = {};
   for (const [wire, fields] of Object.entries(tables)) {
     readers[wire] = (reader: StrictReader) =>
-      readStructPayload(reader, fields, codec, depth, false, wire, undefined, false, tolerateUnknown);
+      replyScope
+        ? reader.inReplyScope((r) => readStructPayload(r, fields, codec, depth, false, wire))
+        : readStructPayload(reader, fields, codec, depth, false, wire);
   }
   return readers;
 }
@@ -530,10 +520,15 @@ export function payloadEnumReadersFromTables(
   tables: Readonly<Record<string, string>>,
   codec: SliceCodec,
   depth = SLICE_DEPTH_BUDGET,
+  /** Lane #2618: see `payloadReadersFromTables`. */
+  replyScope = false,
 ): RootPayloadReaders {
   const readers: Record<string, RootPayloadReader> = {};
   for (const [wire, type] of Object.entries(tables)) {
-    readers[wire] = (reader: StrictReader) => codec.read(reader, type, depth) as Record<string, unknown>;
+    readers[wire] = (reader: StrictReader) =>
+      replyScope
+        ? reader.inReplyScope((r) => codec.read(r, type, depth))
+        : codec.read(reader, type, depth);
   }
   return readers;
 }

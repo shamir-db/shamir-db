@@ -24,7 +24,8 @@ export interface WireDictAdapter {
    * adapter must pass on, never a constant). `tolerant` is the REPLY
    * context of lane #2618: a `deny_unknown_fields` frame SKIPS an unknown
    * member id (its whole value, nesting budget charged) instead of
-   * refusing it; strict standalone decode passes `false`.
+   * refusing it; it DEFAULTS to the reader's reply scope
+   * (`StrictReader.tolerant`), so a reply inherits it without passing it.
    */
   read(reader: StrictReader, budget: number, tolerant?: boolean): unknown;
 

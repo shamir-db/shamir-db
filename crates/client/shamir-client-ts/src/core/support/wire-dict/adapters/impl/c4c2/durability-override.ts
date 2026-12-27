@@ -63,7 +63,7 @@
  */
 
 import { WireStrictError } from '../../../primitives/errors.js';
-import { type StrictReader } from '../../../primitives/reader.js';
+import { skipUnknownMember, type StrictReader } from '../../../primitives/reader.js';
 import { SLICE_ENUMS } from '../../../ids/generated/nested.gen.js';
 import type { WireWriter } from '../../../primitives/writer.js';
 import type { WireDictAdapter } from '../../adapter.js';
@@ -208,7 +208,7 @@ function isNone(raw: unknown): boolean {
 export const DURABILITY_OVERRIDE_ADAPTER: WireDictAdapter = {
   typeName: 'DurabilityOverride',
 
-  read(reader, budget, tolerant = false) {
+  read(reader, budget, tolerant = reader.tolerant) {
     if (budget <= 0) {
       throw new WireStrictError('decode', 'DurabilityOverride: nested slice depth budget exceeded');
     }
@@ -236,6 +236,7 @@ export const DURABILITY_OVERRIDE_ADAPTER: WireDictAdapter = {
       replication_serve: null,
     };
     const seen: boolean[] = [false, false, false, false, false, false];
+    const seenUnknown = new Set<number | bigint>();
     for (let entry = 0; entry < count; entry += 1) {
       const id = reader.readIdentifier('DurabilityOverride member id');
       if (typeof id !== 'number' || id >= MEMBER_COUNT) {
@@ -247,10 +248,12 @@ export const DURABILITY_OVERRIDE_ADAPTER: WireDictAdapter = {
         // counts its containers, and a repeated id stays the `decode` class.
         // The remaining budget is the skip bound: the containers of the
         // skipped value charge the same nesting budget the Rust decode pays.
-        reader.skipValue(budget, 'DurabilityOverride unknown member');
         if (!tolerant) {
+          reader.skipValue(budget, 'DurabilityOverride unknown member');
           throw new WireStrictError('decode', `DurabilityOverride: unknown member id ${id}`);
         }
+        // Lane #2618: a reply skips the unknown member; its repeat refuses.
+        skipUnknownMember(reader, id, budget, 'DurabilityOverride unknown member', seenUnknown);
         continue;
       }
       if (seen[id]!) {

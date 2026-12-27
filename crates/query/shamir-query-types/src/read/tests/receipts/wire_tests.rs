@@ -1,5 +1,12 @@
 use self::SpliceStep::{Key, Pos};
+use crate::admin::types::schema_migration::protocol::{
+    SchemaMigrationPlanRequest, SchemaMigrationPredecessor, SchemaMigrationSubmission,
+    SchemaMigrationTarget,
+};
+use crate::read::core::field_path::OpSlot;
+use crate::wire::codec::strict_ids::TolerantReplyScope;
 use crate::wire::codec::{wire_decode, wire_encode};
+use crate::wire::preflight::{decode_db_response, ReplyDecodeError};
 use serde::Serialize;
 
 use crate::batch::{TransactionInfo, TransactionStatus, VisibilityPendingReason, VisibilityState};
@@ -424,7 +431,7 @@ fn nested_unknown_members_stay_refused_in_strict_request_dtos() {
         "8500a16d010102a16e03010900",
     );
     let zeros = "0".repeat(64);
-    strict::<crate::admin::types::schema_migration::protocol::SchemaMigrationPredecessor>(
+    strict::<SchemaMigrationPredecessor>(
         &format!("82010002dc0020{zeros}"),
         &format!("83010002dc0020{zeros}0900"),
     );
@@ -434,46 +441,60 @@ fn nested_unknown_members_stay_refused_in_strict_request_dtos() {
     );
 }
 
-/// Re-encode `value`, insert the unknown member `9: nil` into the nested map
-/// reached by walking `path` — a numeric map KEY or, for the single entry
-/// of a wrapper map, the entry POSITION — and return the bytes. rmpv
-/// preserves key order and the smallest-marker form, so the untouched bytes
-/// are identical — only the injected member differs.
-#[derive(Clone, Copy)]
+/// Re-encode `value`, insert the unknown member `member: nil` into the
+/// nested map reached by walking `path` — a numeric map KEY or, for a
+/// wrapper map's single entry or an array ELEMENT, the entry/element
+/// POSITION — and return the bytes. rmpv preserves key order and the
+/// smallest-marker form, so the untouched bytes are identical — only the
+/// injected member differs.
+#[derive(Clone, Copy, Debug)]
 enum SpliceStep {
     Key(u64),
     Pos(usize),
 }
 
-fn with_unknown_member(value: &impl Serialize, path: &[SpliceStep]) -> Vec<u8> {
+fn with_unknown_member(value: &impl Serialize, member: u64, path: &[SpliceStep]) -> Vec<u8> {
     let bytes = wire_encode(value).expect("encode the control value");
     let mut tree = rmpv::decode::read_value(&mut &bytes[..]).expect("rmpv decode");
     // The cursor walks `&mut Value` places; the map patterns match through
     // the reference by default binding modes (`entries` is `&mut Vec<_>`).
     let mut cursor = &mut tree;
     for step in path {
-        let rmpv::Value::Map(entries) = &mut *cursor else {
-            panic!("expected a map along {path:?}, got {cursor:?}");
-        };
-        let index = match step {
-            // Match the key's integer on the REFERENCED value: u64 first,
-            // then a NON-NEGATIVE i64 (a negative key never names member 9).
-            Key(key) => entries
-                .iter()
-                .position(|(k, _)| match (k.as_u64(), k.as_i64()) {
-                    (Some(unsigned), _) => unsigned == *key,
-                    (_, Some(signed)) => signed >= 0 && signed as u64 == *key,
-                    (None, None) => false,
-                })
-                .unwrap_or_else(|| panic!("map has no key {key} along {path:?}")),
-            Pos(position) => *position,
-        };
-        cursor = &mut entries.get_mut(index).expect("map entry position").1;
+        match step {
+            Key(key) => {
+                let rmpv::Value::Map(entries) = &mut *cursor else {
+                    panic!("expected a map along {path:?}");
+                };
+                // Match the key's integer on the REFERENCED value: u64 first,
+                // then a NON-NEGATIVE i64 (a negative key never names a member).
+                let index = entries
+                    .iter()
+                    .position(|(k, _)| match (k.as_u64(), k.as_i64()) {
+                        (Some(unsigned), _) => unsigned == *key,
+                        (_, Some(signed)) => signed >= 0 && signed as u64 == *key,
+                        (None, None) => false,
+                    })
+                    .unwrap_or_else(|| panic!("map has no key {key} along {path:?}"));
+                cursor = &mut entries.get_mut(index).expect("map entry position").1;
+            }
+            Pos(position) => {
+                let place = &mut *cursor;
+                cursor = match place {
+                    rmpv::Value::Map(entries) => {
+                        &mut entries.get_mut(*position).expect("map entry position").1
+                    }
+                    rmpv::Value::Array(elements) => {
+                        elements.get_mut(*position).expect("array element position")
+                    }
+                    _ => panic!("expected a map or array at {step:?}"),
+                };
+            }
+        }
     }
     let rmpv::Value::Map(entries) = &mut *cursor else {
         panic!("the splice target must be a map");
     };
-    entries.push((rmpv::Value::from(9u64), rmpv::Value::Nil));
+    entries.push((rmpv::Value::from(member), rmpv::Value::Nil));
     let mut out = Vec::new();
     rmpv::encode::write_value(&mut out, &tree).expect("rmpv encode");
     out
@@ -613,7 +634,7 @@ fn visibility_reply_skips_unknown_pending_member() {
         blocking_version: 42,
         reason: VisibilityPendingReason::Timeout,
     });
-    let injected = with_unknown_member(&receipt, &[Key(8), Pos(0)]);
+    let injected = with_unknown_member(&receipt, 9, &[Key(8), Pos(0)]);
     assert!(
         wire_decode::<TransactionInfo>(&injected).is_err(),
         "the strict TransactionInfo decode refuses the unknown pending member"
@@ -637,9 +658,7 @@ fn skipped_nested_value_depth_boundary_is_exact() {
         let mut bytes = hex(PREFIX);
         // The injected value: one map plus `chain` nested arrays.
         bytes.extend_from_slice(&hex("8101"));
-        for _ in 0..chain {
-            bytes.push(0x91);
-        }
+        bytes.extend(std::iter::repeat_n(0x91, chain));
         bytes.push(0xc0);
         bytes.extend_from_slice(&hex(SUFFIX));
         bytes
@@ -664,7 +683,7 @@ fn skipped_nested_value_depth_boundary_is_exact() {
 /// decodes.
 #[test]
 fn enclosing_requests_stay_strict() {
-    use crate::read::core::field_path::{FieldId, IdPath, OpSlot};
+    use crate::read::core::field_path::{FieldId, IdPath};
     use crate::read::filter::{Filter, FilterValue};
     use crate::read::NavStep;
 
@@ -680,7 +699,7 @@ fn enclosing_requests_stay_strict() {
             ttl_ms: None,
         },
     };
-    let injected = with_unknown_member(&set, &[Key(2)]);
+    let injected = with_unknown_member(&set, 9, &[Key(2)]);
     assert!(
         wire_decode::<crate::admin::SetBufferConfigOp>(&injected).is_err(),
         "the request must refuse the unknown buffer-config member"
@@ -698,7 +717,7 @@ fn enclosing_requests_stay_strict() {
         },
         hmac: None,
     };
-    let injected = with_unknown_member(&set, &[Key(2)]);
+    let injected = with_unknown_member(&set, 9, &[Key(2)]);
     assert!(
         wire_decode::<crate::admin::SetRetentionOp>(&injected).is_err(),
         "the request must refuse the unknown retention member"
@@ -710,7 +729,7 @@ fn enclosing_requests_stay_strict() {
         alter_repo: "main".into(),
         durability: Some(crate::durability::DurabilityOverride::default()),
     };
-    let injected = with_unknown_member(&alter, &[Key(1)]);
+    let injected = with_unknown_member(&alter, 9, &[Key(1)]);
     assert!(
         wire_decode::<crate::admin::AlterRepoOp>(&injected).is_err(),
         "the request must refuse the unknown durability member"
@@ -725,7 +744,7 @@ fn enclosing_requests_stay_strict() {
         mode: 448,
         hmac: None,
     };
-    let injected = with_unknown_member(&chmod, &[Key(0), Pos(0)]);
+    let injected = with_unknown_member(&chmod, 9, &[Key(0), Pos(0)]);
     assert!(
         wire_decode::<crate::admin::ChmodOp>(&injected).is_err(),
         "the request must refuse the unknown resource-ref member"
@@ -765,80 +784,94 @@ fn enclosing_requests_stay_strict() {
         repo: "main".into(),
         rule: rule.clone(),
     };
-    // The flat rule member itself.
-    let injected = with_unknown_member(&add, &[Key(2)]);
+    // The flat rule member itself. FieldRuleDto declares members 0..=20
+    // (member 9 is the known `max_len`), so the unknown nested member is 21.
+    let injected = with_unknown_member(&add, 21, &[Key(2)]);
     assert!(
         wire_decode::<crate::admin::AddSchemaRuleOp>(&injected).is_err(),
         "the request must refuse the unknown rule member"
     );
     // The `default` FilterValue's RefStep map: rule key 12, the FilterValue
     // map's single entry, and that entry's value IS the RefStep map.
-    let injected = with_unknown_member(&add, &[Key(2), Key(12), Pos(0)]);
+    let injected = with_unknown_member(&add, 9, &[Key(2), Key(12), Pos(0)]);
     assert!(
         wire_decode::<crate::admin::AddSchemaRuleOp>(&injected).is_err(),
         "the request must refuse the unknown query-reference field"
     );
     // The compare and foreign-key descriptors.
-    let injected = with_unknown_member(&add, &[Key(2), Key(16)]);
+    let injected = with_unknown_member(&add, 9, &[Key(2), Key(16)]);
     assert!(
         wire_decode::<crate::admin::AddSchemaRuleOp>(&injected).is_err(),
         "the request must refuse the unknown compare member"
     );
-    let injected = with_unknown_member(&add, &[Key(2), Key(17)]);
+    let injected = with_unknown_member(&add, 9, &[Key(2), Key(17)]);
     assert!(
         wire_decode::<crate::admin::AddSchemaRuleOp>(&injected).is_err(),
         "the request must refuse the unknown foreign-key member"
     );
     assert!(wire_decode::<crate::admin::AddSchemaRuleOp>(&wire_encode(&add).unwrap()).is_ok());
 
-    // FilterValue/RefStep inside the request-side `Filter` grammar (the
-    // carrier a `ReadQuery` request embeds): an unknown `Single<T>` payload
-    // member at the `Param` leaf and an unknown `RefStep` field.
-    let param = Filter::Eq {
-        field: crate::read::FieldTarget::Source(field1()),
-        value: FilterValue::Param {
-            slot: crate::read::BindingSlot(5),
-        },
-    };
-    let injected = with_unknown_member(&param, &[Key(1)]);
-    assert!(
-        wire_decode::<Filter>(&injected).is_err(),
-        "the request filter must refuse the unknown payload member"
-    );
-    assert!(wire_decode::<Filter>(&wire_encode(&param).unwrap()).is_ok());
-
-    let reference = Filter::Eq {
-        field: crate::read::FieldTarget::Source(field1()),
-        value: FilterValue::QueryRef {
-            reference: crate::read::RefStep {
-                op: OpSlot(5),
-                steps: Vec::new(),
+    // FilterValue/RefStep inside the request-side `Filter` grammar, decoded
+    // through the ENCLOSING `DeleteOp` request (member 1 carries the
+    // `where` filter). The filter rides the Eq VARIANT id 0, whose payload
+    // map holds members 0 (field) and 1 (value): an unknown `Param` payload
+    // member behind value tag 12, and an unknown `RefStep` field behind
+    // value tag 8, each refuse the whole request.
+    let param = crate::ops::write::DeleteOp {
+        delete_from: "users".into(),
+        where_clause: Filter::Eq {
+            field: crate::read::FieldTarget::Source(field1()),
+            value: FilterValue::Param {
+                slot: crate::read::BindingSlot(5),
             },
         },
+        select: None,
+        expected_version: None,
     };
-    let injected = with_unknown_member(&reference, &[Key(1), Pos(0)]);
+    let injected = with_unknown_member(&param, 9, &[Key(1), Key(0), Key(1), Key(12)]);
     assert!(
-        wire_decode::<Filter>(&injected).is_err(),
-        "the request filter must refuse the unknown query-reference field"
+        wire_decode::<crate::ops::write::DeleteOp>(&injected).is_err(),
+        "the request must refuse the unknown Param payload member"
     );
-    assert!(wire_decode::<Filter>(&wire_encode(&reference).unwrap()).is_ok());
+    assert!(wire_decode::<crate::ops::write::DeleteOp>(&wire_encode(&param).unwrap()).is_ok());
+
+    let reference = crate::ops::write::DeleteOp {
+        delete_from: "users".into(),
+        where_clause: Filter::Eq {
+            field: crate::read::FieldTarget::Source(field1()),
+            value: FilterValue::QueryRef {
+                reference: crate::read::RefStep {
+                    op: OpSlot(5),
+                    steps: Vec::new(),
+                },
+            },
+        },
+        select: None,
+        expected_version: None,
+    };
+    let injected = with_unknown_member(&reference, 9, &[Key(1), Key(0), Key(1), Key(8)]);
+    assert!(
+        wire_decode::<crate::ops::write::DeleteOp>(&injected).is_err(),
+        "the request must refuse the unknown query-reference field"
+    );
+    assert!(wire_decode::<crate::ops::write::DeleteOp>(&wire_encode(&reference).unwrap()).is_ok());
 
     // SchemaMigrationTarget, SchemaMigrationPredecessor and (inside the
     // submission) SchemaMigrationMetadata inside the plan request. The
     // three nested values decode from the round-1 strict-control frames.
     let zeros = "0".repeat(64);
-    let target: crate::admin::types::schema_migration::protocol::SchemaMigrationTarget =
+    let target: SchemaMigrationTarget =
         wire_decode(&hex("8100b5384466626a584c7468374150767433715150677466")).unwrap();
-    let predecessor: crate::admin::types::schema_migration::protocol::SchemaMigrationPredecessor =
-        wire_decode(&format!("82010002dc0020{zeros}")).unwrap();
+    let predecessor: SchemaMigrationPredecessor =
+        wire_decode(&hex(&format!("82010002dc0020{zeros}"))).unwrap();
     let metadata: crate::admin::types::schema_migration::SchemaMigrationMetadata =
         wire_decode(&hex("8400a16d010102a16e0301")).unwrap();
-    let plan = crate::admin::types::schema_migration::protocol::SchemaMigrationPlanRequest {
+    let plan = SchemaMigrationPlanRequest {
         protocol_version: 1,
         target,
         expected_predecessor: predecessor,
         migrations: vec![{
-            crate::admin::types::schema_migration::protocol::SchemaMigrationSubmission {
+            SchemaMigrationSubmission {
                 metadata,
                 function_dependencies: Vec::new(),
                 operations: Vec::new(),
@@ -846,23 +879,85 @@ fn enclosing_requests_stay_strict() {
             }
         }],
     };
-    let plan_request = || {
-        wire_decode::<crate::admin::types::schema_migration::protocol::SchemaMigrationPlanRequest>
-    };
-    let injected = with_unknown_member(&plan, &[Key(1)]);
+    let plan_request = || wire_decode::<SchemaMigrationPlanRequest>;
+    let injected = with_unknown_member(&plan, 9, &[Key(1)]);
     assert!(
         plan_request()(&injected).is_err(),
         "the request must refuse the unknown migration-target member"
     );
-    let injected = with_unknown_member(&plan, &[Key(2)]);
+    let injected = with_unknown_member(&plan, 9, &[Key(2)]);
     assert!(
         plan_request()(&injected).is_err(),
         "the request must refuse the unknown predecessor member"
     );
-    let injected = with_unknown_member(&plan, &[Key(3), Pos(0), Key(0)]);
+    // migrations is a Vec: Key(3) reaches the array, Pos(0) its first
+    // submission, Key(0) that submission's metadata map.
+    let injected = with_unknown_member(&plan, 9, &[Key(3), Pos(0), Key(0)]);
     assert!(
         plan_request()(&injected).is_err(),
         "the request must refuse the unknown migration-metadata member"
     );
     assert!(plan_request()(&wire_encode(&plan).unwrap()).is_ok());
+}
+
+/// #2618 round 2: inside a reply scope the query-reference map skips a
+/// single unknown field but still refuses a REPEATED one — the same
+/// seen-set the strict-ids struct map inherits to every DTO. Red on the
+/// old code, whose tolerant arm skipped every unknown id without looking
+/// at repeats.
+#[test]
+fn reply_scope_refstep_skips_one_unknown_field_and_refuses_a_repeat() {
+    // {0: 5, 1: [], 9: nil} — the skippable neighbour path.
+    let single = hex("83000501900900");
+    // {0: 5, 1: [], 9: nil, 9: false} — the refused duplicate.
+    let duplicate = hex("8400050190090009c2");
+    // {0: 5, 1: [], 0: true} — a repeated KNOWN id stays refused too.
+    let duplicate_known = hex("830005019000c3");
+    {
+        let _scope = TolerantReplyScope::enter();
+        let skipped: crate::read::RefStep =
+            wire_decode(&single).expect("a single unknown field is skipped in the reply scope");
+        assert_eq!(skipped.op, OpSlot(5));
+        assert!(skipped.steps.is_empty());
+        assert!(
+            wire_decode::<crate::read::RefStep>(&duplicate).is_err(),
+            "the repeated unknown field must be refused"
+        );
+        assert!(
+            wire_decode::<crate::read::RefStep>(&duplicate_known).is_err(),
+            "the repeated known field must stay refused"
+        );
+    }
+    // The request scope (no reply boundary) keeps refusing the unknown id.
+    assert!(wire_decode::<crate::read::RefStep>(&single).is_err());
+}
+
+/// #2618 round 2: the peer reply gate keeps its raw-depth bound at the
+/// exact edge — a batch reply whose skipped unknown member hides a chain
+/// of containers reaching 256 open levels decodes, one level more (257)
+/// is refused by the raw walk before any typed decode. Red while nothing
+/// pinned the boundary through `decode_db_response`.
+#[test]
+fn peer_reply_raw_depth_boundary_is_exact_256() {
+    // The canonical batch reply opens THREE maps; byte 4 is the batch
+    // response map header. Member 9 is skipped in the reply scope, so its
+    // value is free to be a chain of `chain` one-element arrays ending nil.
+    let base = hex("81038100840005018002900405");
+    let frame = |chain: usize| {
+        let mut bytes = base.clone();
+        bytes[4] = 0x85; // the response map grows by the unknown member
+        bytes.push(0x09);
+        bytes.extend(std::iter::repeat_n(0x91, chain));
+        bytes.push(0xc0);
+        bytes
+    };
+    // 3 maps + 253 arrays = exactly 256 open containers.
+    let at_limit = decode_db_response(&frame(253))
+        .unwrap_or_else(|e| panic!("the 256th open container must decode: {e}"));
+    assert!(matches!(at_limit, crate::wire::DbResponse::Batch { .. }));
+    // One more array opens the 257th container: refused by the raw bound.
+    match decode_db_response(&frame(254)) {
+        Err(ReplyDecodeError::Raw(_)) => {}
+        other => panic!("the 257th open container must be refused raw: {other:?}"),
+    }
 }

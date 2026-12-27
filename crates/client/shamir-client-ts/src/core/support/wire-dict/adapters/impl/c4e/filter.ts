@@ -52,7 +52,7 @@
  */
 
 import { WireStrictError } from '../../../primitives/errors.js';
-import { type StrictReader, readExternalEnum, type ExternalEnumVariant } from '../../../primitives/reader.js';
+import { type StrictReader, readExternalEnum, type ExternalEnumVariant, skipUnknownMember } from '../../../primitives/reader.js';
 import { type WireWriter } from '../../../primitives/writer.js';
 import { readStructPayload, writeStructPayload, type SliceCodec } from '../../../root/payload.js';
 import { NIL, type RootStructField } from '../../../root/common.js';
@@ -270,6 +270,7 @@ function filterCodec(): SliceCodec {
   const base = sliceCodec();
   return {
     owns: (type: string) => type === FIELD_PATH || base.owns(type),
+    // Lane #2618: the reply scope recurses into the nested slice types.
     read: (reader: StrictReader, type: string, depth: number) =>
       type === FIELD_PATH ? readTarget(reader, 'Filter Target') : base.read(reader, type, depth),
     write: (writer: WireWriter, type: string, value: unknown, depth: number) => {
@@ -323,11 +324,15 @@ function readOptionF32(reader: StrictReader): number | null {
  * The `VectorSimilarity` payload (`filter_enum.rs` lines 182-191): members
  * `field` (0, string array), `query` (1, `Vec<f32>`), `k` (2, u32),
  * `ef_search` (3, `Option<u32>`) and `oversample` (4, `Option<f32>`); the
- * two options are omitted when `None`; unknown ids are ignored, a repeated
- * member is `decode`, a missing required member is `decode`, and a
- * positional array at the site keeps `positional-struct`.
+ * two options are omitted when `None`; in the STRICT context unknown ids are
+ * refused (`decode`) and a repeated member is `decode`, a missing required
+ * member is `decode`, and a positional array at the site keeps
+ * `positional-struct`. Lane #2618: in the REPLY context an unknown member
+ * (and the enum-level `deny_unknown_fields` over this variant) is SKIPPED
+ * whole with the remaining budget, and a REPEAT of the same unknown id is
+ * still the `decode` class.
  */
-function readVectorSimilarity(reader: StrictReader): Record<string, unknown> {
+function readVectorSimilarity(reader: StrictReader, budget: number): Record<string, unknown> {
   let count: number;
   try {
     count = reader.readStructHeader();
@@ -340,6 +345,7 @@ function readVectorSimilarity(reader: StrictReader): Record<string, unknown> {
     throw error;
   }
   const seen = new Map<number, unknown>();
+  const seenUnknown = new Set<number | bigint>();
   const requireNew = (id: number, what: string): void => {
     if (seen.has(id)) {
       throw new WireStrictError('decode', `Filter.vector_similarity repeats member ${what}`);
@@ -379,8 +385,13 @@ function readVectorSimilarity(reader: StrictReader): Record<string, unknown> {
         seen.set(4, readOptionF32(reader));
         break;
       default:
-        // The enum-level `deny_unknown_fields` covers the VectorSimilarity struct variant.
-        throw new WireStrictError('decode', `Filter.vector_similarity denies the unknown member id ${String(rawKey)}`);
+        if (!reader.tolerant) {
+          throw new WireStrictError('decode', `Filter.vector_similarity denies the unknown member id ${String(rawKey)}`);
+        }
+        // Lane #2618: a reply skips the unknown member; its repeat refuses.
+        // The RAW key (bigint kept) distinguishes every unknown id.
+        skipUnknownMember(reader, rawKey, budget, 'Filter.vector_similarity unknown member', seenUnknown);
+        break;
     }
   }
   for (const id of [0, 1, 2]) {
@@ -483,7 +494,7 @@ function writeVectorSimilarity(writer: WireWriter, value: Record<string, unknown
 export const FILTER_ADAPTER: WireDictAdapter = {
   typeName: 'Filter',
 
-  read(reader, budget, tolerant = false) {
+  read(reader, budget) {
     if (budget <= 0) {
       throw new WireStrictError('decode', 'Filter: nested slice depth budget exceeded');
     }
@@ -493,7 +504,7 @@ export const FILTER_ADAPTER: WireDictAdapter = {
       unit: false as const,
       readPayload: (payloadReader: StrictReader): Record<string, unknown> => {
         if (wire === 'vector_similarity') {
-          return { ...readVectorSimilarity(payloadReader) };
+          return { ...readVectorSimilarity(payloadReader, budget) };
         }
         const rows = VARIANT_ROWS[wire];
         if (rows === undefined) {
@@ -504,7 +515,7 @@ export const FILTER_ADAPTER: WireDictAdapter = {
         // Rust `Filter` enum carries `#[serde(deny_unknown_fields)]` (filter_type.rs 15).
         // Lane #2618: the reply context (a `Cond` inside a schema-receipt
         // `default`) skips an unknown member instead of refusing it.
-        return readStructPayload(payloadReader, rows, codec, budget - 1, true, `Filter.${wire}`, undefined, tolerant, tolerant);
+        return readStructPayload(payloadReader, rows, codec, budget - 1, true, `Filter.${wire}`);
       },
     }));
     const decoded = readExternalEnum(reader, variants, 'Filter');

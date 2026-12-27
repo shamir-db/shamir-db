@@ -179,7 +179,7 @@ type CachedExtVariant =
   | {
       readonly id: number;
       readonly unit: false;
-      readonly readPayload: (payloadReader: StrictReader, depth: number, tolerant: boolean) => Record<string, unknown>;
+      readonly readPayload: (payloadReader: StrictReader, depth: number) => Record<string, unknown>;
     };
 
 /** The per-type immutable decode structures, built once and reused. */
@@ -725,8 +725,8 @@ function extEnumDecodeTable(type: string, extTable: ExtEnumTable): CachedExtTabl
       return {
         id: variant.index,
         unit: false as const,
-        readPayload: (payloadReader: StrictReader, depth: number, tolerant: boolean) => {
-          const value = readFieldValue(payloadReader, field, SLICE_CODEC, depth, tolerant);
+        readPayload: (payloadReader: StrictReader, depth: number) => {
+          const value = readFieldValue(payloadReader, field, SLICE_CODEC, depth);
           return { [field.wire]: value } as Record<string, unknown>;
         },
       };
@@ -735,10 +735,9 @@ function extEnumDecodeTable(type: string, extTable: ExtEnumTable): CachedExtTabl
     return {
       id: variant.index,
       unit: false as const,
-      readPayload: (payloadReader: StrictReader, depth: number, tolerant: boolean) => {
-        // Deny gates THIS frame's unknowns; `tolerant` (#2618) propagates.
-        return readStructPayload(payloadReader, fields, SLICE_CODEC, depth, extTable.deny, type, structMemberOverrides(type), tolerant && extTable.deny, tolerant);
-      },
+      readPayload: (payloadReader: StrictReader, depth: number): Record<string, unknown> =>
+        // Deny gates THIS frame's unknowns; the reply scope inherits.
+        readStructPayload(payloadReader, fields, SLICE_CODEC, depth, extTable.deny, type, structMemberOverrides(type)),
     };
   });
   const rowById = new Map<number, ExtEnumVariantRow>();
@@ -750,10 +749,15 @@ function extEnumDecodeTable(type: string, extTable: ExtEnumTable): CachedExtTabl
   return built;
 }
 
-/** Read one slice-typed value; #2618 `tolerant` (REPLY) skips unknowns. */
-export function readSliceValue(reader: StrictReader, type: string, depth: number, tolerant = false): unknown {
+/** Read one slice-typed value; lane #2618: the reader's reply scope
+ * (`StrictReader.tolerant`) decides whether unknown members skip. An
+ * explicit `true` enters the scope for this one value; `false` is never forced. */
+export function readSliceValue(reader: StrictReader, type: string, depth: number, tolerant = reader.tolerant): unknown {
   if (depth <= 0) {
     throw depthError(type);
+  }
+  if (tolerant && !reader.tolerant) {
+    return reader.inReplyScope((r) => readSliceValue(r, type, depth));
   }
   if (isSliceAdapter(type)) {
     return getAdapter(type).read(reader, depth);
@@ -802,7 +806,7 @@ export function readSliceValue(reader: StrictReader, type: string, depth: number
         : {
             id: variant.id,
             unit: false as const,
-            readPayload: (payloadReader: StrictReader) => variant.readPayload(payloadReader, depth - 1, tolerant),
+            readPayload: (payloadReader: StrictReader) => variant.readPayload(payloadReader, depth - 1),
           },
     );
     const decoded = readExternalEnum(
@@ -837,8 +841,8 @@ export function readSliceValue(reader: StrictReader, type: string, depth: number
     // `positional-struct` class, and a child member's `invalid-shape` is
     // preserved.
     const fields = STRUCT_FIELD_OVERLAYS[type] ?? table.fields;
-    // Deny gates this frame's unknowns; `tolerant` (#2618) propagates.
-    const value = readStructPayload(reader, fields, SLICE_CODEC, depth - 1, table.deny, type, structMemberOverrides(type), tolerant && table.deny, tolerant);
+    // Deny gates this frame's unknowns; the reader's reply scope inherits.
+    const value = readStructPayload(reader, fields, SLICE_CODEC, depth - 1, table.deny, type, structMemberOverrides(type));
     // Rust parity: `InsertOp::deserialize` runs `validate_insert_record` on
     // every record BIN (`types.rs` line 295), so a non-literal, non-template
     // record is the serde `custom` error — the `decode` class.
@@ -852,11 +856,6 @@ export function readSliceValue(reader: StrictReader, type: string, depth: number
       validateInsertOpRecords((value as Record<string, unknown>)['records_idmsgpack']);
     }
     return value;
-  }
-  if (isSliceAdapter(type)) {
-    // Adapter-owned member via the closed registry; budget = remaining
-    // depth (`adapter.ts`); #2618 `tolerant` rides along.
-    return getAdapter(type).read(reader, depth, tolerant);
   }
   throw new TypeError(`${type} is not a slice type of the wire dictionary`);
 }
@@ -985,7 +984,7 @@ export function writeSliceValue(writer: WireWriter, type: string, value: unknown
 export const SLICE_CODEC: SliceCodec = {
   owns: (type: string) =>
     isSliceEnum(type) || isSliceSparseEnum(type) || isSliceExtEnum(type) || isSliceNewtype(type) || isSliceStruct(type) || isSliceAdapter(type),
-  read: (reader: StrictReader, type: string, depth: number, tolerant = false) => readSliceValue(reader, type, depth, tolerant),
+  read: readSliceValue,
   write: writeSliceValue,
 };
 // Publish the codec to the adapters' deferred holder (see

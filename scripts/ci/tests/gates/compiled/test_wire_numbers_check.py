@@ -146,6 +146,57 @@ class WireNumbers(unittest.TestCase):
             ["removed: must be an object of scope -> number list"],
         )
 
+    def test_variant_scope_gone_with_register_row_passes(self):
+        """#2618: a variant's numbered list (``FilterValue::QueryRef``) can
+        be retired like a type's: only with a register row that pins every
+        number; the row must not survive the list coming back."""
+        base = dictionary([("A", None)])
+        base["types"]["Op"]["variants"].append(
+            {"name": "V", "fields": [{"name": "a"}, {"name": "b"}]}
+        )
+        head = json.loads(json.dumps(base))
+        del head["types"]["Op"]["variants"][1]["fields"]
+        head["removed"] = {"Op::V": [0, 1]}
+        self.assertEqual(check.compare(base, head), [])
+        head["removed"] = {}
+        self.assertEqual(
+            check.compare(base, head),
+            ["Op::V: the whole numbered list was removed"],
+        )
+        head["removed"] = {"Op::V": [0, 1]}
+        head["types"]["Op"]["variants"][1]["fields"] = [{"name": "a"}, {"name": "b"}]
+        self.assertEqual(
+            check.compare(base, head),
+            ["Op::V: registered as removed but the numbered list is present"],
+        )
+
+    def test_retired_variant_keeps_a_single_typed_payload_edge(self):
+        """#2618: the retired ``FilterValue::QueryRef`` variant keeps its
+        newtype edge to ``RefStep`` so the reply closure stays machine
+        readable; the edge is no numbered member, and dropping the row (or
+        growing a second member) is still refused."""
+        base = dictionary([("A", None)])
+        base["types"]["Op"]["variants"].append(
+            {"name": "V", "fields": [{"name": "a"}, {"name": "b"}]}
+        )
+        head = json.loads(json.dumps(base))
+        head["types"]["Op"]["variants"][1]["fields"] = [
+            {"name": "0", "wire": "0", "type": "RefStep", "serde": []}
+        ]
+        head["removed"] = {"Op::V": [0, 1]}
+        self.assertEqual(check.compare(base, head), [])
+        head["removed"] = {}
+        self.assertEqual(
+            check.compare(base, head),
+            ["Op::V: number 0 was a and now is 0", "Op::V: number 1 (b) was removed"],
+        )
+        head["removed"] = {"Op::V": [0, 1]}
+        head["types"]["Op"]["variants"][1]["fields"].append({"name": "extra"})
+        self.assertEqual(
+            check.compare(base, head),
+            ["Op::V: registered as removed but the numbered list is present"],
+        )
+
     def test_committed_dictionary_is_consistent(self):
         head = json.loads((ROOT / check.DICTIONARY).read_text(encoding="utf-8"))
         self.assertEqual(check.self_findings(head), [])
@@ -295,6 +346,45 @@ class NestedReplyClosureTests(unittest.TestCase):
         closure = check.reply_type_closure(types)
         self.assertNotIn("SetRetentionOp", closure)
 
+    def test_typed_query_ref_edge_reaches_ref_step_without_harvest(self):
+        """#2618: the ``FilterValue::QueryRef`` newtype edge alone carries
+        ``RefStep`` (and through it ``NavStep``) into the closure — no
+        receipt harvest needed."""
+        types = {
+            "TypedReplyDto": {"fields": [{"name": "schema", "type": "FilterValue"}]},
+            "FilterValue": {
+                "variants": [
+                    {"name": "Null", "shape": "unit", "serde": []},
+                    {
+                        "name": "QueryRef",
+                        "shape": "newtype",
+                        "serde": [],
+                        "fields": [
+                            {"name": "0", "wire": "0", "type": "RefStep", "serde": []}
+                        ],
+                    },
+                ]
+            },
+            "RefStep": {
+                "fields": [
+                    {"name": "op", "wire": "op", "type": "OpSlot", "serde": []},
+                    {"name": "steps", "wire": "steps", "type": "Vec<NavStep>", "serde": []},
+                ]
+            },
+            "NavStep": {"fields": []},
+        }
+        closure = check.reply_type_closure(types)
+        for name in ("FilterValue", "RefStep", "NavStep"):
+            self.assertIn(name, closure)
+
+    def test_committed_closure_reaches_ref_step_from_filter_value_alone(self):
+        """#2618: the committed dictionary carries the typed edge, so the
+        closure reaches ``RefStep`` even with no harvested seeds."""
+        head = json.loads((ROOT / check.DICTIONARY).read_text(encoding="utf-8"))
+        closure = check.reply_type_closure(head["types"])
+        for name in ("FilterValue", "RefStep", "NavStep"):
+            self.assertIn(name, closure, "%s is not covered by the typed edge" % name)
+
     def test_committed_closure_reaches_nested_success_reply_types(self):
         head = json.loads((ROOT / check.DICTIONARY).read_text(encoding="utf-8"))
         seeds = check.nested_reply_types(ROOT, head["types"])
@@ -306,6 +396,8 @@ class NestedReplyClosureTests(unittest.TestCase):
             "ConstraintsDto",
             "SchemaIndexEntry",
             "ValidatorBindingDto",
+            "RefStep",
+            "NavStep",
         ):
             self.assertIn(name, closure, "%s is not covered" % name)
 
@@ -318,6 +410,8 @@ class NestedReplyClosureTests(unittest.TestCase):
             "Retention",
             "SchemaIndexEntry",
             "ValidatorBindingDto",
+            "RefStep",
+            "NavStep",
         ):
             self.assertIn(name, seeds, "%s is not harvested" % name)
 

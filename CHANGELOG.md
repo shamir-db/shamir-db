@@ -45,6 +45,24 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   query-reference navigation) skips the added member the same way. Requests
   are unchanged.
   Wire-format only; no API changed.
+- TypeScript follow-up: the same tolerance now really reaches every nested
+  hand-written value — a member added inside `vector_similarity`, inside a
+  nested `Filter`/`FilterValue` of a schema `default`, and inside the per-repo
+  `DurabilityOverride` of the status reply is skipped instead of failing the
+  whole reply; a repeated unknown member id still fails the decode
+  (duplicate-field rule), and requests are unchanged.
+  Wire-format only; no API changed.
+- The shared numeric wire vector for a schema receipt's `default` expression
+  recorded a malformed extra `{0: …}` wrapper around the `FilterValue` — a
+  form no encoder produces and the decoder refuses. The vector now pins the
+  bare canonical encoding (the Rust encoder's exact output), and its tolerant
+  sample differs from it by exactly one skipped unknown member inside the
+  query-reference map. The wire register no longer documents the fictional
+  `$query`/`path` members of `FilterValue::QueryRef`: its retired member
+  numbers are recorded in the register, and the variant now carries the
+  typed newtype edge to the `RefStep` register row, so the reply-numbering
+  gate covers the query-reference navigation too.
+  Wire-format only; no API changed.
 - Breaking: the native Node.js package is now `@shamir/client-node` instead of `shamir-client`. Update imports; release tarballs remain private artifacts (#2658). The compatibility promise made in 0.1.0 covers `@shamir/client` only, not the experimental `@shamir/client-node`.
 
 ### Changed
