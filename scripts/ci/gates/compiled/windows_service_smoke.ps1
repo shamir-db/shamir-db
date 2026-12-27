@@ -143,11 +143,11 @@ observability: { addr: 127.0.0.1:$healthPort }
     }
 
     # The openssl key existed before the install, so the recursive /T walk
-    # must have reached it. The key is a SECRET: mere presence of the account
-    # on the ACL is not enough — every Allow entry for the service account
-    # must hold READ rights only. Any right beyond read (the installer's
-    # `Modify` at `service/mod.rs:150` would be one) fails the gate with the
-    # EXACT rights granted, so an installer defect is reported, not accepted.
+    # must have reached it. The key lies in the data folder, where the server
+    # creates its TLS pair on a first start without one, so the installer
+    # grants `Modify` there (`service/mod.rs`) and that is the intended right.
+    # Anything beyond it (changing permissions or the owner) fails the gate
+    # with the exact rights granted.
     # The account is matched by its actual virtual-account SID, translated
     # from `NT SERVICE\shamir-server`, not by name or by any service SID.
     $account = [System.Security.Principal.NTAccount]'NT SERVICE\shamir-server'
@@ -175,19 +175,13 @@ observability: { addr: 127.0.0.1:$healthPort }
         })) {
         $granted = $granted -bor [int]$ace.FileSystemRights
     }
-    # Whitelist, not a blacklist of composites: only the atomic read rights
-    # (plus Synchronize and GenericRead) are allowed. Composite enums such as
-    # Modify or FullControl contain read bits and would wrongly flag a plain
-    # read grant if ORed into a forbidden mask.
-    $readOnly = [int]$fr::ReadData -bor [int]$fr::ListDirectory -bor
-        [int]$fr::ReadExtendedAttributes -bor [int]$fr::ReadAttributes -bor
-        [int]$fr::ReadPermissions -bor [int]$fr::ReadAndExecute -bor
-        [int]$fr::Synchronize -bor 0x80000000
-    $extra = $granted -band (-bnot $readOnly)
+    # `Modify` with Synchronize (and GenericRead, as some listings report it).
+    $allowed = [int]$fr::Modify -bor [int]$fr::Synchronize -bor 0x80000000
+    $extra = $granted -band (-bnot $allowed)
     Assert-True (($extra -eq 0) -and (($granted -band [int]$fr::ReadData) -ne 0)) (
-        "TLS key is not read-only for the service account ($accountSid); " +
+        "the service account ($accountSid) has other rights on the TLS key than Modify; " +
         "exact rights granted: $([System.Security.AccessControl.FileSystemRights]$granted); " +
-        "rights beyond read: $([System.Security.AccessControl.FileSystemRights]$extra); " +
+        "rights beyond Modify: $([System.Security.AccessControl.FileSystemRights]$extra); " +
         "raw ACL: $($keyAcl.AccessToString)")
 
     # The installer must never grant on the program or config folders.
