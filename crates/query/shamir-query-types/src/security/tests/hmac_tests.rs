@@ -489,6 +489,7 @@ fn rv_query_types_9cde03ef_required_schema_flag_list_option_flips() {
             vec![
                 BatchOp::CreateValidator(crate::admin::CreateValidatorOp {
                     create_validator: "v".into(),
+                    lang: None,
                     source: None,
                     wasm: None,
                     replace: false,
@@ -496,6 +497,7 @@ fn rv_query_types_9cde03ef_required_schema_flag_list_option_flips() {
                 }),
                 BatchOp::CreateValidator(crate::admin::CreateValidatorOp {
                     create_validator: "v".into(),
+                    lang: None,
                     source: Some("src".into()),
                     wasm: None,
                     replace: false,
@@ -503,6 +505,7 @@ fn rv_query_types_9cde03ef_required_schema_flag_list_option_flips() {
                 }),
                 BatchOp::CreateValidator(crate::admin::CreateValidatorOp {
                     create_validator: "v".into(),
+                    lang: None,
                     source: None,
                     wasm: Some("wasm".into()),
                     replace: false,
@@ -510,6 +513,7 @@ fn rv_query_types_9cde03ef_required_schema_flag_list_option_flips() {
                 }),
                 BatchOp::CreateValidator(crate::admin::CreateValidatorOp {
                     create_validator: "v".into(),
+                    lang: None,
                     source: None,
                     wasm: None,
                     replace: true,

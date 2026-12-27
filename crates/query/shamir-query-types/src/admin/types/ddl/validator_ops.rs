@@ -8,16 +8,22 @@ fn default_repo() -> String {
     "main".to_string()
 }
 
-/// Create (or replace) a validator from Rust source or pre-compiled WASM.
+/// Create (or replace) a validator from `shamir` source or pre-compiled WASM.
 ///
 /// ```text
-/// { "create_validator": "v_age", "source": "pub fn shamir_call …", "replace": false }
+/// { "create_validator": "v_age", "lang": "shamir", "source": "pub fn shamir_call …", "replace": false }
 /// { "create_validator": "v_age", "wasm": "<base64>", "replace": true }
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateValidatorOp {
     pub create_validator: String,
+    /// Source language, required when `source` is supplied (only `"shamir"`
+    /// is accepted — other values, e.g. `"rust"`, are refused server-side
+    /// with guidance to build the module as wasm and upload it via `wasm`).
+    /// Mirrors [`CreateFunctionOp`]'s `lang` field. Absent for wasm ops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

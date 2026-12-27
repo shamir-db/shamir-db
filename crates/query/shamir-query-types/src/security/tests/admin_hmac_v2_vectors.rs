@@ -272,6 +272,7 @@ fn batch_op(v: &Vector) -> BatchOp {
         }),
         "create_validator" => BatchOp::CreateValidator(CreateValidatorOp {
             create_validator: string(f, "name"),
+            lang: opt_string(f, "lang"),
             source: opt_string(f, "source"),
             wasm: opt_string(f, "wasm"),
             replace: boolean(f, "replace"),

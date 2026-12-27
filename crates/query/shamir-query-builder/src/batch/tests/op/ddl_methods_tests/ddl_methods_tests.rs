@@ -105,7 +105,7 @@ fn ddl_create_function_matches_op() {
             b.create_function(
                 "fn",
                 ddl::create_function("my_fn")
-                    .source("fn main(){}")
+                    .source("shamir", "fn main(){}")
                     .build()
                     .unwrap(),
             );
@@ -114,7 +114,7 @@ fn ddl_create_function_matches_op() {
             b.op(
                 "fn",
                 ddl::create_function("my_fn")
-                    .source("fn main(){}")
+                    .source("shamir", "fn main(){}")
                     .build()
                     .unwrap(),
             );

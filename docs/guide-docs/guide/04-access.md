@@ -350,11 +350,10 @@ and `chgrp` themselves are executed over the network by the superuser.
   so this also applies to the keys that it keeps. The same holds for a key in
   the `schema` of `create_table`.
 * The right on `compiler://` covers only the `shamir` language, compiled inside
-  the server. Rust source runs `cargo` on the host, and the macro check is not a
-  sandbox: such source, and validators made from it, are accepted over the
-  network from the superuser only. The superuser also keeps the upload of a
-  ready `.wasm`, `net_grants`, `secret_grants`, renaming, `alter_function`, and
-  the binding and unbinding of validators.
+  the server. Rust source is no longer accepted at all: the server does not run
+  a compiler for it — build the module yourself and upload a ready `.wasm`
+  (that upload, `net_grants`, `secret_grants`, renaming, `alter_function`, and
+  the binding and unbinding of validators stay superuser-only).
 * Grant this right as a right to execute code: the grantee's function, called by
   another user, works by default with the caller's rights.
 * An interactive transaction (`TxExecute`) accepts these operations from the

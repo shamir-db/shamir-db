@@ -12574,7 +12574,7 @@
    "kind": "struct",
    "impl": "derived",
    "verdict": "indexed",
-   "reason": "plain struct; the source/wasm members are opaque text values (Rust or shamir source; base64 module bytes) that the protocol never interprets",
+   "reason": "plain struct; the source/wasm members are opaque text values (shamir source; base64 module bytes) that the protocol never interprets",
    "serde": [
     {
      "name": "deny_unknown_fields"
@@ -12849,7 +12849,7 @@
    "kind": "struct",
    "impl": "derived",
    "verdict": "indexed",
-   "reason": "plain struct; the wasm/source members are opaque text values (base64 module bytes; Rust or shamir source) that the protocol never interprets",
+   "reason": "plain struct; the wasm/source members are opaque text values (base64 module bytes; shamir source) that the protocol never interprets",
    "serde": [
     {
      "name": "deny_unknown_fields"
@@ -14273,7 +14273,7 @@
    "kind": "struct",
    "impl": "derived",
    "verdict": "indexed",
-   "reason": "plain struct; the source/wasm members are opaque text values (Rust or shamir source; base64 module bytes) that the protocol never interprets",
+   "reason": "plain struct; the source/wasm members are opaque text values (shamir source; base64 module bytes) that the protocol never interprets",
    "serde": [
     {
      "name": "deny_unknown_fields"

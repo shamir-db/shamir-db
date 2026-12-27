@@ -22,7 +22,7 @@ pub(super) const INTERACTIVE_HELP: &str = r#"commands:
   function drop NAME [--if-exists] [--yes] | function rename NAME TO [--yes] | function alter NAME --optimize MODE [--yes]
   function folders | function folder-create PATH [--yes] | function folder-rename PATH TO [--yes]
   function call NAME [--repo REPO] [--file PATH] [--yes]
-  validator create NAME --file PATH [--replace] [--yes] | validator check --file PATH [--lang LANG] [--optimize MODE] | validator drop NAME [--if-exists] [--yes] | validator rename NAME TO [--yes]
+  validator create NAME --file PATH [--lang LANG] [--replace] [--yes] | validator check --file PATH [--lang LANG] [--optimize MODE] | validator drop NAME [--if-exists] [--yes] | validator rename NAME TO [--yes]
   validator bind NAME REPO TABLE --on insert,update,upsert,delete [--priority N] [--yes] | validator unbind NAME REPO TABLE [--yes] | validator list [REPO TABLE]
   status
   version show | version stamp | version migrate

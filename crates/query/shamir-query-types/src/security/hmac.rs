@@ -635,11 +635,15 @@ pub fn canonical_batch_op(db: &str, op: &BatchOp) -> Result<Vec<u8>, CanonicalOp
         CreateValidator(x) => {
             let crate::admin::CreateValidatorOp {
                 create_validator,
+                lang: _,
                 source,
                 wasm,
                 replace,
                 hmac: _,
             } = x;
+            // NOTE: `lang` is deliberately excluded from canonicalization —
+            // only one source lang ("shamir") is legal, so HMAC coverage
+            // adds nothing. Canonical form is unchanged.
             e = Encoder::new(OpTag::CreateValidator);
             e.str(create_validator)?;
             e.bool(*replace);

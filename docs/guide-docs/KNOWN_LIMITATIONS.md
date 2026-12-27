@@ -1228,20 +1228,25 @@ read cache.
   (`crates/foundation/shamir-types/src/entries/access/resource_meta.rs`).
 - Server-side source compilation (`compiler://`) is System-owned `0o700` by
   default: only a superuser can compile. A superuser grants it with
-  `chmod` / `chown` / `chgrp` on `compiler://`. Over the network the grant covers
-  only `lang = "shamir"`: Rust source runs `cargo` on the host and the
-  forbidden-macro guard is a lexical scan, not a sandbox
-  (`crates/wasm/shamir-wasm-host/src/compile.rs`), so Rust source and validators
-  from it are taken from superusers only. An embedded caller holding the right
-  still compiles Rust. A grantee's function runs with the rights of whoever
+  `chmod` / `chown` / `chgrp` on `compiler://`. The grant covers only
+  `lang = "shamir"`, compiled inside the server process. Rust source is not
+  accepted any more — the server no longer runs a compiler for it; build the
+  module yourself and upload a ready `.wasm`. A request with `source` must
+  carry `lang: "shamir"`: a missing `lang` is refused with a message naming the
+  accepted value, and `lang: "rust"` with a message pointing at the local build
+  and the `wasm` upload. A grantee's function runs with the rights of whoever
   calls it, unless it is a `definer` function. A database that already stores a
   `compiler://` entry keeps it, including an old `0o755`, which now lets every
   authenticated user compile `shamir` source over the network — review it; the
   server never writes the default itself, so an entry exists only if somebody
   set it. Logical export and import carry it; a group on it is refused, like
   every group ACL.
+- Functions and validators created earlier from Rust source keep their stored
+  module and go on working after an upgrade — calls, describe, export, rename,
+  backup and restore, logical dump are unchanged; only creating new ones from
+  Rust source is gone.
 - Over the network, other function and validator DDL needs a superuser,
-  including inside an application schema migration: Rust source, validators,
+  including inside an application schema migration: validators,
   uploading WASM bytes, `net_grants`, `secret_grants`, rename, `alter_function`,
   bind, unbind and drop are refused to everybody else with `permission_denied`,
   whatever `compiler://` or `fn://` grant. Drops need an HMAC tag and are refused

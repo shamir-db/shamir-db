@@ -1,4 +1,5 @@
 use shamir_engine::function::{CreateFunctionOptions, ModuleHash, TierMode};
+use shamir_wasm_test_compiler::{compile_rust_source, TestCompileError};
 
 use super::support::{annotated_wasm, create_echo, stored_row};
 use crate::shamir_db::{FunctionSource, FunctionState, ShamirDb};
@@ -79,26 +80,37 @@ async fn plain_module_defaults_abi_one_and_no_origin() {
 #[tokio::test]
 async fn rust_source_round_trips_through_export() {
     let db = ShamirDb::init_memory().await.expect("init");
-    match db
-        .create_function_from_source("double", DOUBLE_SRC, false)
+    // Compile the Rust fixture in-test (production no longer compiles Rust
+    // source) and upload the wasm artifact. SKIP on toolchain unavailable.
+    let src = DOUBLE_SRC.to_string();
+    let bytes = match tokio::task::spawn_blocking(move || compile_rust_source(&src))
         .await
+        .expect("fixture compile task")
     {
-        Ok(()) => {}
-        Err(DbError::Function(msg))
-            if msg.contains("toolchain unavailable")
-                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+        Ok(bytes) => bytes,
+        Err(TestCompileError::ToolchainUnavailable(msg))
+            if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
         {
             eprintln!("SKIP rust_source_round_trips_through_export: {msg}");
             return;
         }
         Err(e) => panic!("compile failed: {e}"),
-    }
+    };
+    db.create_function_with_opts(
+        "double",
+        FunctionSource::Wasm(&bytes),
+        CreateFunctionOptions::default(),
+    )
+    .await
+    .expect("create");
 
+    // Wasm rows store no source text: export returns bytes + hash only.
     let export = db.export_function("double").await.expect("export");
-    assert_eq!(export.source.as_deref(), Some(DOUBLE_SRC));
+    assert_eq!(export.bytes, bytes);
+    assert_eq!(export.source, None);
     assert_eq!(
         db.describe_function("double").await.expect("d").lang,
-        "rust"
+        "wasm"
     );
 
     db.create_function_from_wasm("copy", &export.bytes, false)
@@ -106,6 +118,7 @@ async fn rust_source_round_trips_through_export() {
         .expect("create copy");
     let copy = db.export_function("copy").await.expect("export copy");
     assert_eq!(copy.hash, export.hash);
+    assert_eq!(copy.source, None);
 }
 
 #[tokio::test]
@@ -117,11 +130,10 @@ async fn oversize_source_rejected_before_toolchain_and_stores_nothing() {
     let err = db
         .create_function_from_source("big", &source, false)
         .await
-        .expect_err("oversize source must fail");
+        .expect_err("Rust source must be refused");
 
     let msg = err.to_string();
-    assert!(msg.contains("limit"), "got: {msg}");
-    assert!(!msg.contains("toolchain"), "got: {msg}");
+    assert!(msg.contains("Rust source is not supported"), "got: {msg}");
     assert!(db
         .system_store()
         .load_function("big")
