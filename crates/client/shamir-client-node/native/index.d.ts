@@ -36,6 +36,11 @@ export declare class ReconnectState {
 export declare class RestSession {
   /** Absolute expiry of the REST session (unix nanoseconds). */
   expiresAtNs(): bigint
+  /**
+   * The query-language major negotiated from the REST grant's announced
+   * range (#2618); stamped into every request body of this session.
+   */
+  queryVersion(): number
   /** `GET /shamir/v1/ping` on the REST listener. */
   ping(): Promise<void>
   /**

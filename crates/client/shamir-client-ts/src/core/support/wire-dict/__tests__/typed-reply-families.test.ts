@@ -14,9 +14,9 @@
  *   `read/tests/receipts/seed_status_tests.rs` (`h("...")` literals).
  *
  * Oracles: byte-exact decode + re-encode of every accept frame; the typed
- * error kind of every reject frame; the strictness controls (unknown /
- * duplicate / missing member, wrong types, bad enum ids, scalar payload at
- * a struct site, id 3 and the out-of-range ids, second envelope entries,
+ * error kind of every reject frame; the strictness controls (duplicate / missing
+ * member, wrong types, bad enum ids, scalar payload at a struct site,
+ * id 3 and the out-of-range ids, second envelope entries,
  * trailing bytes).
  */
 
@@ -196,10 +196,12 @@ describe('typed reply families 0/1/2/4 (export receipts, changes-since)', () => 
   });
 
   it('strictness controls of the export and changes-since families', () => {
-    // Unknown member id, nil required value, a string payload at the
-    // struct site, missing required member, a bad bare-enum id, and a
-    // signed gap position.
-    expectKind('81008200a16101c0', 'decode');
+    // The unknown member 1 of the start receipt is skipped (lane #2618b): the
+    // frame decodes to its known member and re-encodes canonically without it.
+    expect(adapterRead(bytesOf('81008200a16101c0'))).toEqual({ typedReply: 0, export_id: 'a' });
+    expect(adapterRoundTrip(bytesOf('81008200a16101c0'))).toBe('81008100a161');
+    // Nil required value, string payload at the struct site, missing required
+    // member, bad bare-enum id, and signed gap position.
     expectKind('81008100c0', 'decode');
     expectKind('8100a178c0', 'decode');
     expectKind('81018100a161', 'decode');
@@ -404,18 +406,12 @@ describe('replies as the Rust serializer writes them', () => {
 // map/array is skipped, (b) the known members decode to their values, (c) a
 // duplicate of the UNKNOWN id is refused, and (d) a frame whose unknown
 // value nests exactly one level past the UNIFIED budget throws the
-// decode-class depth error while the same frame at the bound decodes. The
-// budget is the same for EVERY family: the envelope map and the payload map
-// each consumed one physical container (every physical container counts
-// once), so every family skips at MAX_SKIP_DEPTH - 2. All frames are built
-// programmatically; every test is red on the old code, which refused ANY
-// unknown member outright (so (a)/(b) threw and (c)/(d) had no tolerant
-// path to exercise).
+// decode-class depth error while the same frame at the bound decodes.
+// All frames are built programmatically.
 
-/** Budget left at the unknown-member skip of EVERY typed-reply family:
- * the envelope map and the payload map each consumed one level (every
- * physical container counts once). */
-const SKIP_BUDGET = MAX_SKIP_DEPTH - 2;
+/** nestedArrays(k) writes k + 1 containers. The envelope and payload maps
+ * own levels 1–2; SKIP_BUDGET + 1 goes one level past the bound. */
+const SKIP_BUDGET = MAX_SKIP_DEPTH - 3;
 
 function unsigned(value: number | bigint) {
   return (writer: WireWriter): void => {
@@ -632,16 +628,16 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
       typedReply: 25, table: 't', repo: 'r', schema: [], schema_version: 1,
       indexes: [], validators: [],
     };
-    const atBound = typedFrame(25, [...known, [9, nestedArrays(SKIP_BUDGET)]]);
+    const atBound = typedFrame(25, [...known, [12, nestedArrays(SKIP_BUDGET)]]);
     const canonical = typedFrame(25, known);
     expect(adapterRead(atBound)).toEqual(expected);
     expect(adapterRoundTrip(atBound)).toBe(hexOf(canonical));
-    expect(() => adapterRead(typedFrame(25, [...known, [9, unsigned(0)], [9, unsigned(0)]])))
+    expect(() => adapterRead(typedFrame(25, [...known, [12, unsigned(0)], [12, unsigned(0)]])))
       .toThrowError(expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }));
     expectDepthBound(
       canonical,
       atBound,
-      typedFrame(25, [...known, [9, nestedArrays(SKIP_BUDGET + 1)]]),
+      typedFrame(25, [...known, [12, nestedArrays(SKIP_BUDGET + 1)]]),
       expected,
     );
   });

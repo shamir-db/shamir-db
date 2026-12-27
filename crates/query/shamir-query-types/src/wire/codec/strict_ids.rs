@@ -100,12 +100,12 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for ContextMap<'_, A> {
                 if let (Some(seen), Some(id)) = (&mut self.seen, id) {
                     if !seen.insert(id) {
                         self.wrapped.set(true);
-                        return Err(context_member(
-                            self.type_name,
-                            id,
-                            field_display_name(self.fields, id),
-                            <A::Error as de::Error>::custom("duplicate receipt member"),
-                        ));
+                        let name = field_display_name(self.fields, id);
+                        let error = match name {
+                            Some(name) => A::Error::duplicate_field(name),
+                            None => A::Error::custom("duplicate receipt member"),
+                        };
+                        return Err(context_member(self.type_name, id, name, error));
                     }
                 }
                 self.member.set(id);

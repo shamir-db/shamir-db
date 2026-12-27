@@ -286,6 +286,26 @@ describe('ShamirClient request bodies carry CURRENT_QUERY_LANG_VERSION', () => {
     expect(req['query_version']).toBe(CURRENT_QUERY_LANG_VERSION);
     expect(req['query_version']).not.toBe(1);
   });
+
+  it('probeCursorOp() stamps the negotiated major when the caller omits query_version', async () => {
+    const session = await resumeV2Client();
+    const { client, socket } = session;
+    // A cursor requires the main repo's scope; avoid an interner dump.
+    client.dictionaries.applySnapshots([{
+      database: 'mydb', repo: 'main', incarnation: incBytes(),
+      watermark: 0n, complete: true, entries: [],
+    }]);
+    pushDbResponse(socket, 1, {
+      kind: 'batch',
+      response: { id: 1, results: {}, execution_plan: [], execution_time_us: 0 },
+    });
+    await client.probeCursorOp({ op: 'create_cursor', db: 'mydb', query: { from: 'users' }, page_size: 25 });
+    await waitFor(() => socket.bodySent.length >= 3, 2000, 'create_cursor request frame');
+    const req = decodeLastRequest(session);
+    expect(req['op']).toBe('create_cursor');
+    expect(req['query_version']).toBe(CURRENT_QUERY_LANG_VERSION);
+    expect(req['query_version']).not.toBe(0);
+  });
 });
 
 // ─── Finding 2.1: typed error surface (ShamirDbError) ────────────────────────

@@ -1,6 +1,5 @@
-use crate::client::handshake::{
-    negotiate_query_version, CLIENT_MAX_QUERY_VERSION, CLIENT_MIN_QUERY_VERSION,
-};
+use crate::client::handshake::negotiate_query_version;
+use crate::client::handshake::wire::{CLIENT_MAX_QUERY_VERSION, CLIENT_MIN_QUERY_VERSION};
 use crate::error::ClientError;
 
 fn err(server_min: Option<u8>, server_max: Option<u8>) -> ClientError {

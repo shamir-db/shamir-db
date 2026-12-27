@@ -531,10 +531,16 @@ test('session, envelope and deadline reasons are typed; only a refusal before ex
   }
 });
 
-test('a query-version mismatch is refused at connect with both ranges; a missing bound is null', async () => {
+test('a query_version_incompatible refusal converts to the typed error with both ranges; a missing bound is null', async () => {
   const options = { host: '127.0.0.1', port: 1, username: 'u', password: SECRET };
+  // The stub supplies the refusal reason; this tests error conversion only.
+  // Negotiation coverage in crates/client/shamir-client/src/client/:
+  //   handshake/tests/negotiate_tests.rs (overlap, disjoint, unannounced)
+  //   session/tests/login/key_login_tests.rs and
+  //   session/tests/resume/reconnect_tests.rs (legacy grant refusals)
+  //   api/admin/rest/tests/negotiate_tests.rs (compatible and disjoint grants)
   const cases = [
-    ['query_version_incompatible:2:4:1:3', 2, 4, 1, 3],
+    ['query_version_incompatible:2:4:5:6', 2, 4, 5, 6],
     ['query_version_incompatible:2:4:none:3', 2, 4, null, 3],
     ['query_version_incompatible:2:4:none:none', 2, 4, null, null],
   ];

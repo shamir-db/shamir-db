@@ -22,6 +22,7 @@ import { ActivityProtocolError } from '../../builders/admin/activity/error.js';
 import { SequenceClaimer, signProofRequestFrame, encodeProofRequestFrame } from '../../../session-wire/proof.js';
 import type { HolderSigner } from '../../../session-wire/credential.js';
 import { decodeServerSessionFrame, type ServerSessionFrame } from '../../../session-wire/session.js';
+import { DB_REQUEST_PAYLOAD_FIELDS } from '../../support/wire-dict/ids/generated/ids.gen.js';
 import { encodeDbRequest } from '../../support/wire-dict/root/request.js';
 import type { DictionaryCache } from '../../support/dictionary/dictionary-cache.js';
 import { wireDictionaryTransport } from '../../support/dictionary/dictionary-execute.js';
@@ -33,6 +34,13 @@ import { toPushEnvelope, type SubscriptionRouter } from '../subscription-router.
 import { abortable, type Call } from './abort.js';
 import { isRepeatable, refusedRequest } from './repeatable.js';
 import { requestDeadline } from './deadline.js';
+
+/** Ops whose request grammar carries the query-version member. */
+const QUERY_VERSION_OPS: ReadonlySet<string> = new Set(
+  Object.entries(DB_REQUEST_PAYLOAD_FIELDS)
+    .filter(([, fields]) => fields.some((field) => field.wire === 'query_version'))
+    .map(([op]) => op),
+);
 
 /** Options of one call. */
 export interface CallOptions {
@@ -52,7 +60,7 @@ export interface ChannelSession {
   connectionNonce: Uint8Array;
   holder: HolderSigner;
   /** Negotiated query-language major; stamped over every outgoing
-   * `query_version` the builder embedded. */
+   * `query_version` the builder embedded, or filled in if omitted where declared. */
   queryVersion: number;
 }
 
@@ -177,7 +185,8 @@ export class RequestChannel {
    * Run `req` over another carrier (the REST listener) with this session's
    * dictionaries: names go out as ids, the reply comes back named. The
    * carrier stamps `queryVersion` — the major the caller's REST session
-   * negotiated — over the builder-embedded constant.
+   * negotiated — over the builder-embedded constant, or fills it in if omitted
+   * on a request that declares it.
    */
   carry(
     req: object,
@@ -194,13 +203,14 @@ export class RequestChannel {
   /** Lowering attaches the `[repo, Inc]` scope table and turns field names into ids. */
   private encode(req: object, absent: AbsentNames, ready?: { op: string }, stampQueryVersion?: number): Uint8Array {
     const lowered = (ready ?? lowerForWire(this.dictionaries, req, absent)) as Record<string, unknown>;
-    // The negotiated major wins over whatever the builder embedded, so every
-    // request path (client, dictionary executor, visibility, cursors, admin)
-    // carries the session's agreed version. The carrier stamps the version
-    // its caller negotiated: the stream channel stamps the stream session's
-    // major (`roundtrip`), the REST carrier receives the REST session's major
-    // through `carry`.
-    if (stampQueryVersion !== undefined && 'query_version' in req) lowered['query_version'] = stampQueryVersion;
+    // The negotiated major wins over the builder's value and fills in an
+    // omitted member (which would otherwise encode the legacy default 0).
+    // Requests that do not declare the member are encoded unchanged.
+    if (stampQueryVersion !== undefined
+      && typeof lowered['op'] === 'string'
+      && QUERY_VERSION_OPS.has(lowered['op'])) {
+      lowered['query_version'] = stampQueryVersion;
+    }
     return encodeDbRequest(lowered as never);
   }
 

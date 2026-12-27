@@ -390,27 +390,51 @@ describe('root codec slice: exhaustive unit variants', () => {
   });
 
   it('the optional query-version members of rest_session_opened are not required on decode', () => {
-    // A grant WITHOUT the two range members (a peer that announces nothing):
-    // the members are decoder-optional `Option<u8>`, so encoding the
-    // five-member value must succeed and the REAL decoder must yield both
-    // members `null` — never the `missing struct field` decode error.
-    const fiveMembers: Record<string, unknown> = {
-      kind: 'rest_session_opened',
-      handle: new Uint8Array(32).fill(1),
-      generation: 2,
-      generation_nonce: new Uint8Array(32).fill(3),
-      certificate_sha256: new Uint8Array(32).fill(4),
-      expires_at_ns: 5000,
-    };
-    const bytes = encodeOf('DbResponse')(fiveMembers);
+    // The encoder cannot produce a five-member grant: it writes these
+    // absent plain Option members as nil, so write the legacy frame directly.
+    const writer = new WireWriter();
+    writer.writeMapHeader(1);
+    writer.writeUnsigned(RESPONSE_TABLE['rest_session_opened']!.id);
+    writer.writeMapHeader(5);
+    writer.writeUnsigned(0); writer.writeBin(new Uint8Array(32).fill(1)); // handle
+    writer.writeUnsigned(1); writer.writeUnsigned(2); // generation
+    writer.writeUnsigned(2); writer.writeBin(new Uint8Array(32).fill(3)); // generation_nonce
+    writer.writeUnsigned(3); writer.writeBin(new Uint8Array(32).fill(4)); // certificate_sha256
+    writer.writeUnsigned(4); writer.writeUnsigned(5000); // expires_at_ns
+    const bytes = writer.finish();
+    expect(bytes[2]).toBe(0x85); // The range members are absent.
     const decoded = decodeOf('DbResponse')(bytes);
     expect(decoded['query_version_min']).toBe(null);
     expect(decoded['query_version_max']).toBe(null);
-    // The production encoder writes every member its `skip_serializing_if`
-    // does not skip (`root/payload.ts`): a plain `Option` `None` is written
-    // as nil, so the decoded value re-encodes byte for byte to the canonical
-    // seven-member form of the `dbresponse-rest-session-opened` vector row.
-    expect(hexOf(encodeOf('DbResponse')(decoded))).toBe(hexOf(bytes));
+    const recoded = encodeOf('DbResponse')(decoded);
+    expect(recoded[2]).toBe(0x87); // canonical seven-member form
+    expect(JSON.stringify(decodeOf('DbResponse')(recoded))).toBe(JSON.stringify(decoded));
+  });
+
+  it('a repeated member id is refused whether the payload knows it or not', () => {
+    const decode = decodeOf('DbResponse');
+    const nonces = new Uint8Array([1, 2, 3, 4]);
+    const frame = (ids: readonly number[]) => {
+      const writer = new WireWriter();
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(RESPONSE_TABLE['rest_nonces_issued']!.id);
+      writer.writeMapHeader(ids.length);
+      for (const id of ids) {
+        writer.writeUnsigned(id);
+        if (id === 0) writer.writeBin(nonces);
+        else if (id === 1) writer.writeUnsigned(42);
+        else writer.writeNil();
+      }
+      return writer.finish();
+    };
+    const expected = { kind: 'rest_nonces_issued', nonces, ttl_ms: 42 };
+    expect(decode(frame([0, 1]))).toEqual(expected);
+    for (const ids of [[0, 0, 1], [0, 1, 200, 200]]) {
+      expect(() => decode(frame(ids))).toThrowError(
+        expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+      );
+    }
+    expect(decode(frame([0, 1, 200]))).toEqual(expected);
   });
 });
 

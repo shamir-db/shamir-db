@@ -81,6 +81,14 @@ function readGeneric(bytes: Uint8Array): WireMap {
   return value as WireMap;
 }
 
+/** Decode any MessagePack value, preserving integer map keys. */
+function readGenericValue(bytes: Uint8Array): WireValue {
+  const reader = new StrictReader(bytes);
+  const value = reader.readValue();
+  reader.finish();
+  return value;
+}
+
 function writeGeneric(value: WireValue): string {
   const writer = new WireWriter();
   writer.writeValue(value);
@@ -108,7 +116,7 @@ function withReplacedLastValue(hex: string, valueBytes: Uint8Array): string {
   const payload = entries[0]!.value as WireMap;
   const payloadEntries: WireMapEntry[] = [...payload.entries];
   const last = payloadEntries[payloadEntries.length - 1]!;
-  payloadEntries[payloadEntries.length - 1] = { key: last.key, value: readGeneric(valueBytes) };
+  payloadEntries[payloadEntries.length - 1] = { key: last.key, value: readGenericValue(valueBytes) };
   entries[0] = { key: entries[0]!.key, value: { entries: payloadEntries } };
   return writeGeneric({ entries });
 }
