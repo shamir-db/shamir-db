@@ -154,6 +154,10 @@ pub struct ShamirDb {
     /// rare, so holding this across the (bounded) await sequence mirrors
     /// `group_id_lock`'s established pattern.
     pub(super) db_create_lock: Arc<Mutex<()>>,
+    pub(in crate::shamir_db) ownership_gate: Arc<tokio::sync::RwLock<()>>,
+    #[cfg(test)]
+    pub(in crate::shamir_db) ownership_gate_probe:
+        Arc<std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>>>,
     /// Per-database lock map for repository create/rename admission, keyed by
     /// database name. Entries are retained forever, one per distinct key ever
     /// locked, inserted only after authorization at admin/DDL frequency. The
@@ -381,6 +385,9 @@ impl ShamirDb {
             function_ddl_locks: FunctionDdlLocks::new(),
             group_id_lock: Arc::new(Mutex::new(())),
             db_create_lock: Arc::new(Mutex::new(())),
+            ownership_gate: Arc::new(tokio::sync::RwLock::new(())),
+            #[cfg(test)]
+            ownership_gate_probe: Arc::new(std::sync::OnceLock::new()),
             repo_create_locks: Arc::new(DashMap::with_hasher(THasher::default())),
             validators,
             data_root,

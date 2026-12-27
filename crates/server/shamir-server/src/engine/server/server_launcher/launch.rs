@@ -536,12 +536,7 @@ impl ServerLauncher {
         .with_tx_limits(TxLimitsCap {
             max_tx_bytes: config.security.tx.max_tx_bytes,
         })
-        .with_cursor_limits(CursorLimitsCap {
-            max_cursors_per_session: config.security.cursors.max_cursors_per_session,
-            idle_timeout_secs: config.security.cursors.idle_timeout_secs,
-            max_lifetime_secs: config.security.cursors.max_lifetime_secs,
-            max_cursor_page_size: config.security.cursors.max_cursor_page_size,
-        })
+        .with_cursor_limits(CursorLimitsCap::from(&config.security.cursors))
         .with_byte_budget(byte_budget.clone())
         .with_session_store(session_store.clone())
         .with_session_family_store(family_store.clone())

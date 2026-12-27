@@ -209,6 +209,21 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   bytes. A schema change an older peer cannot name still takes a new
   `query_version`.
 
+- `DROP USER` can no longer lose the race against a concurrent create that
+  stamps the dropped principal as owner. The drop's owned-objects check and
+  the directory drop now run under an exclusive ownership gate, and every
+  owner-stamping create (databases, repositories, tables, functions,
+  function folders, validators and groups — for `User` and admin principals
+  alike) takes the same gate shared and re-validates that its owner still
+  exists before saving: the racing create is refused instead of committing
+  a catalogue row owned by a principal that no longer exists (#2630).
+- A transactional multi-row insert refused at a later row no longer leaves
+  that statement's vector embeddings staged in the transaction while its
+  rows are not. Vectors are now collected during per-row planning and
+  staged together with the rows after the last fallible step, so a refused
+  statement leaves neither; earlier statements of the same transaction keep
+  their staged rows and vectors (#2601).
+
 ### Vector search during a quantization transition no longer stalls the runtime
 - Fixed: while an SQ8 quantization fit was settling, filtered and unfiltered
   vector searches scored the candidate rows inline on an async worker. On

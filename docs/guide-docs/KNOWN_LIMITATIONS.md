@@ -1176,6 +1176,21 @@ read cache.
 
 ## 12. Security defaults
 
+- **A concurrent `chown` reassignment to a just-dropped principal can leave
+  stale ownership (task #2630).** `chown` resolves the target owner and then
+  writes it into the catalogue without holding the ownership gate across
+  check and write, so if the resolved principal is dropped in between, the
+  catalogue keeps an owner that no longer exists. The orphan is not itself a
+  drop blocker: the `drop user` owned-objects scan compares each record's
+  owner to the principal being dropped, so records owned by a *different*
+  deleted principal do not refuse anyone's drop. An administrator can repair
+  the row by transferring it (`chown`) to a live principal. Sources:
+  `crates/engine/shamir-db/src/shamir_db/execute/admin_meta/admin_access.rs`
+  (`handle_chown`),
+  `crates/engine/shamir-db/src/shamir_db/execute/admin_ddl/admin_users_roles.rs`
+  (`owned_objects`),
+  `crates/engine/shamir-db/src/shamir_db/shamir_db/access/meta.rs`
+  (`ownership_gate`).
 - A new database, repo, table, function, function folder or validator is
   private to its creator (`0o700`) until `chmod`-ed. The function namespace
   `fn://` is open (`0o777`) by default, as are folders that exist only as part of

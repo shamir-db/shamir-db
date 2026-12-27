@@ -666,10 +666,10 @@ async fn w2d_dec_big_invariant_index_key_parity() {
     }
 }
 
-/// `insert_tx_many` must retain vectors staged for earlier rows if a later
-/// row's index planner fails.
+/// A second-row index-planner failure must abort the whole `insert_tx_many`
+/// batch: no rows and no vectors may remain staged for the transaction.
 #[tokio::test]
-async fn insert_tx_many_vector_planner_error_preserves_prior_staging() {
+async fn insert_tx_many_vector_planner_error_stages_nothing() {
     let tbl = make_table().await;
     let descriptor = shamir_index::descriptor::IndexDescriptor::new(
         1,
@@ -703,8 +703,20 @@ async fn insert_tx_many_vector_planner_error_preserves_prior_staging() {
     ));
 
     let token = tbl.table_token();
-    assert_eq!(tx.staged_vectors_for(token).unwrap().len(), 1);
-    assert!(tx.write_set.contains_key(&token));
+    assert!(
+        tx.staged_vectors_for(token).is_none_or(|v| v.is_empty()),
+        "no vectors may be staged after the second-row planner failure"
+    );
+    // #2641: `insert_tx_many` ensures the table's StagingStore (via
+    // `ensure_table_staging`) BEFORE the fallible per-row planning loop, so
+    // on failure the entry itself remains — assert the staged ROWS are empty
+    // via the verified `StagingStore` API instead of write-set membership.
+    assert!(
+        tx.write_set
+            .get(&token)
+            .is_none_or(|staging| staging.is_empty()),
+        "no rows may be staged after the second-row planner failure"
+    );
 }
 
 /// RV-FUNCLIB-5FA455F7: inside one tx, `insert_tx_many`'s batch-local

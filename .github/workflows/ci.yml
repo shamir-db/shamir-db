@@ -1773,6 +1773,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: ./.github/actions/live-node
 
+      # #2594: `sc.exe`, `icacls` and the virtual account on a real machine.
+      # The node-e2e lane has just built `target\release\shamir-server.exe`
+      # (live-node `build:server`). That binary is installed as a Windows
+      # service through its own CLI, answers /healthz over HTTP, stops and is
+      # removed; a failure still cleans up.
+      - name: Windows service smoke
+        shell: pwsh
+        run: ./scripts/ci/gates/compiled/windows_service_smoke.ps1
+
   # Evidence that admitted `shamir` recursion and call chains fit the Wasm
   # stack in the release profile (fat LTO, as shipped); macOS runs it in macos.yml.
   # Weekly and manual runs only, never the pull request matrix. A leg that gets
