@@ -333,6 +333,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   history back, where it stayed. The shared cache state is now released when
   the repository's last subscription ends, and an insert at or below a
   version already evicted is refused instead of stored (#2667).
+
+- A repository's group-commit flush no longer hangs forever after its leader
+  task is destroyed while holding leadership (for example when the Tokio
+  runtime that spawned it shuts down and the same `GroupCommit` is used from
+  another runtime). The leader now owns a lifetime watch whose closure
+  signals its death; the next caller detects it, reclaims leadership, and
+  runs a fresh flush for itself, while waiters queued for the dead leader
+  are answered with an error instead of a fake success (the interrupted
+  flush's durability outcome is unknown) (#2692).
 - `DROP USER` no longer deletes from the directory when the target's
   ownership cannot be resolved. Previously, with a user-administration port
   installed but no principal resolver (or a resolver that did not know the
