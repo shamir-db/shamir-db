@@ -81,7 +81,7 @@ async fn the_journal_exists_when_the_on_disk_row_is_saved() {
 
     let config =
         RepoConfig::new("late", BoxRepoFactory::fjall_raw(&dir)).add_table(TableConfig::new("t"));
-    let mut tail = db.system_store().arm_durability_tail_rendezvous(1);
+    let tail = db.system_store().arm_durability_tail_rendezvous(1);
     let mut create = Box::pin(db.add_repo("a", config));
     tokio::select! {
         res = &mut create => panic!("the save was never parked at: {res:?}"),

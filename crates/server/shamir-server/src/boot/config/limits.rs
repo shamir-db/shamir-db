@@ -97,6 +97,21 @@ fn default_max_cursor_page_size() -> u32 {
     10_000
 }
 
+/// Single production mapping from the parsed `security.cursors` config
+/// block to the engine cap. `server_launcher/launch.rs` and the
+/// example-config `lifetime_expiry_tests` both go through this `From` impl
+/// so the field-by-field wiring exists in exactly one place.
+impl From<&CursorLimitsConfig> for crate::db_handler::config::CursorLimitsCap {
+    fn from(c: &CursorLimitsConfig) -> Self {
+        Self {
+            max_cursors_per_session: c.max_cursors_per_session,
+            idle_timeout_secs: c.idle_timeout_secs,
+            max_lifetime_secs: c.max_lifetime_secs,
+            max_cursor_page_size: c.max_cursor_page_size,
+        }
+    }
+}
+
 /// Server-side hard caps on `BatchRequest.limits`.
 ///
 /// Omitted fields use operator defaults; request limits may lower but never

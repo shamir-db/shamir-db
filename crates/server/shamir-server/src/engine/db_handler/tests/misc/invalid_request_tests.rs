@@ -733,7 +733,12 @@ fn large_valid_request_bytes() -> Vec<u8> {
     );
     // The fixture asserts its own admission: it must decode cleanly before
     // any test relies on the decode-succeeded (`unknown_db`) signal.
-    decode_request_gated(&bytes).expect("an admitted fixture must decode");
+    if let Err(refused) = decode_request_gated(&bytes) {
+        panic!(
+            "an admitted fixture must decode — refused: label={} message={}",
+            refused.label, refused.message
+        );
+    }
     bytes
 }
 

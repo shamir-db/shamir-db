@@ -467,7 +467,8 @@ async fn owner_liveness_covers_admin_principals_like_user_principals() {
     let err = shamir
         .create_db_as_checked("admin-orphan", Actor::Admin(alice))
         .await
-        .expect_err(
+        .err()
+        .expect(
             "defect: an admin principal the directory no longer resolves \
                      stamped its ownership — Admin is not owner-liveness-checked",
         );
@@ -586,7 +587,7 @@ async fn group_creation_shares_the_ownership_gate_behind_an_exclusive_holder() {
         .expect("the exclusive holder must acquire the gate");
 
     // Group creation as a LIVE admin principal: only the gate can stop it.
-    let mut create_fut = {
+    let create_fut = {
         let shamir = shamir.clone();
         async move { shamir.create_group_as("gated", &Actor::Admin(alice)).await }
     };

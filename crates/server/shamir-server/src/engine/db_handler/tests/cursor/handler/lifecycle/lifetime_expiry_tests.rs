@@ -115,16 +115,15 @@ const EXAMPLE: &str = include_str!(concat!(
 /// End-to-end through the REAL config surface: parse a ktav document that
 /// sets `security.cursors.max_lifetime_secs` to the config floor (1), pin
 /// both the serde field path and the documented default (600 when omitted),
-/// then mirror `server_launcher/launch.rs` field-by-field into
+/// then map it through the shared `From<&CursorLimitsConfig>` impl used by
 /// `CursorLimitsCap` and drive the PARSED value through the wire handler to
 /// a sweep-expired cursor.
 ///
 /// Red-reason: if the serde field is renamed or the key stops parsing, the
 /// value silently falls back to the 600 s default and the cap built below
 /// carries 600 — the +2 s sweep would reap 0 and this assertion (like the
-/// first test's `reaped == 1`) would fail. If `launch.rs` drops a field of
-/// the mapping, the mirrored cap below no longer matches the literal, so the
-/// field-by-field assertion catches the gap even without a server boot.
+/// first test's `reaped == 1`) would fail. If the shared `From` mapping drops
+/// a field, the assertions below against the expected literals catch the gap.
 #[tokio::test]
 async fn parsed_ktav_max_lifetime_reaches_handler_and_expires_cursor() {
     // Chain link 1 — parse: the example omits the key, so it must resolve to
@@ -146,16 +145,11 @@ async fn parsed_ktav_max_lifetime_reaches_handler_and_expires_cursor() {
     assert_eq!(config.security.cursors.max_lifetime_secs, 1);
     config.validate().unwrap();
 
-    // Chain link 2 — mapping: exactly the field-by-field mirror of
-    // `server_launcher/launch.rs`'s `.with_cursor_limits(...)`, built from
-    // the PARSED config (not hand-written literals) and checked against the
-    // expected literal.
-    let cap = CursorLimitsCap {
-        max_cursors_per_session: config.security.cursors.max_cursors_per_session,
-        idle_timeout_secs: config.security.cursors.idle_timeout_secs,
-        max_lifetime_secs: config.security.cursors.max_lifetime_secs,
-        max_cursor_page_size: config.security.cursors.max_cursor_page_size,
-    };
+    // Chain link 2 — mapping: the same production `From<&CursorLimitsConfig>`
+    // impl that `server_launcher/launch.rs` uses, built from the PARSED
+    // config (not hand-written literals) and checked against the expected
+    // literal.
+    let cap = CursorLimitsCap::from(&config.security.cursors);
     assert_eq!(cap.max_lifetime_secs, 1);
     assert_eq!(cap.max_cursors_per_session, 16);
     assert_eq!(cap.idle_timeout_secs, 60);
