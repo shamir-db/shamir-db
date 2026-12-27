@@ -539,8 +539,7 @@ fn verify_batch_op_sources(
     classify: &[String],
     activity: &[String],
     wire_ids: &[(String, usize)],
-    ledger: &[(String, usize)],
-    ledger_count: usize,
+    (ledger, ledger_count): (&[(String, usize)], usize),
     pins: &[(String, u64)],
 ) -> Result<(), String> {
     let enum_names: Vec<String> = scan_ops
@@ -586,8 +585,7 @@ fn batchop_ops_array_matches_every_variant_source() {
         &classify,
         &activity,
         &wire_ids,
-        &ledger,
-        ledger_count,
+        (&ledger, ledger_count),
         &pins,
     )
     .unwrap_or_else(|error| panic!("{error}"));
@@ -685,8 +683,7 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &classify,
         &activity,
         &wire_ids,
-        &ledger,
-        ledger.len(),
+        (&ledger, ledger.len()),
         &pins,
     )
     .expect("synthetic BatchOp sources agree");
@@ -699,8 +696,7 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &drifted_classify,
         &activity,
         &wire_ids,
-        &ledger,
-        ledger.len(),
+        (&ledger, ledger.len()),
         &pins,
     )
     .expect_err("a variant added to the classification match alone must fail");
@@ -717,8 +713,7 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &classify,
         &drifted_activity,
         &wire_ids,
-        &ledger,
-        ledger.len(),
+        (&ledger, ledger.len()),
         &pins,
     )
     .expect_err("a variant added to the activity match alone must fail");
@@ -735,8 +730,7 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &classify,
         &activity,
         &wire_ids,
-        &drifted_ledger,
-        drifted_ledger.len(),
+        (&drifted_ledger, drifted_ledger.len()),
         &pins,
     )
     .expect_err("a variant added to the ledger index table alone must fail");
@@ -753,8 +747,7 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &classify,
         &activity,
         &wire_ids,
-        &reindexed_ledger,
-        ledger.len(),
+        (&reindexed_ledger, ledger.len()),
         &pins,
     )
     .expect_err("a moved ledger index alone must fail");
@@ -769,8 +762,7 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &classify,
         &activity,
         &wire_ids,
-        &ledger,
-        ledger.len() + 1,
+        (&ledger, ledger.len() + 1),
         &pins,
     )
     .expect_err("a moved VARIANT_COUNT alone must fail");
@@ -791,8 +783,7 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &classify,
         &activity,
         &wire_ids,
-        &ledger,
-        ledger.len(),
+        (&ledger, ledger.len()),
         &pins,
     )
     .expect_err("a variant added to the snapshot alone must fail");
@@ -809,8 +800,7 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &classify,
         &activity,
         &wire_ids,
-        &ledger,
-        ledger.len(),
+        (&ledger, ledger.len()),
         &pins,
     )
     .expect_err("a moved snapshot key alone must fail");
@@ -827,8 +817,7 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &classify,
         &activity,
         &wire_ids,
-        &ledger,
-        ledger.len(),
+        (&ledger, ledger.len()),
         &drifted_pins,
     )
     .expect_err("a moved preflight wire-id pin alone must fail");
@@ -845,8 +834,7 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &classify,
         &activity,
         &wire_ids,
-        &ledger,
-        ledger.len(),
+        (&ledger, ledger.len()),
         &pins,
     )
     .expect_err("a variant declared by the enum alone must fail");

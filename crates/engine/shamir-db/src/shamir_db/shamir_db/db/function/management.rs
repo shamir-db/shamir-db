@@ -347,7 +347,7 @@ impl ShamirDb {
             // below, not released before the catalogue row is written.
             let ownership_guard = if stamps_new_owner {
                 let guard = db.ownership_gate().read().await;
-                db.ensure_owner_alive(&actor).await?;
+                db.ensure_owner_alive(actor).await?;
                 Some(guard)
             } else {
                 None

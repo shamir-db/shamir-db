@@ -180,6 +180,7 @@ export const NESTED_BASE_ACCEPT_VECTORS: ReadonlyArray<NestedAcceptRow> = [
       wasm: null,
       replace: false,
       hmac: null,
+      lang: null,
     } },
   { name: 'create-validator-op-source', type: 'CreateValidatorOp', expected: {
       create_validator: 'v',
@@ -187,6 +188,7 @@ export const NESTED_BASE_ACCEPT_VECTORS: ReadonlyArray<NestedAcceptRow> = [
       wasm: null,
       replace: false,
       hmac: null,
+      lang: null,
     } },
   { name: 'create-validator-op-wasm', type: 'CreateValidatorOp', expected: {
       create_validator: 'v',
@@ -194,6 +196,7 @@ export const NESTED_BASE_ACCEPT_VECTORS: ReadonlyArray<NestedAcceptRow> = [
       wasm: 'x',
       replace: false,
       hmac: null,
+      lang: null,
     } },
   { name: 'drop-function-op-canonical', type: 'DropFunctionOp', expected: {
       drop_function: 'db0',
