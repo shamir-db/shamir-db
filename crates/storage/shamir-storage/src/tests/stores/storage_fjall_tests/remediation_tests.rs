@@ -4,7 +4,7 @@
 #![allow(deprecated)]
 
 use crate::storage_fjall::FjallRepo;
-use crate::types::{RecordKey, Repo, Store};
+use crate::types::{RecordKey, Repo};
 use bytes::Bytes;
 use futures::StreamExt;
 use std::fs;
