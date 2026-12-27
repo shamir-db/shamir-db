@@ -47,6 +47,7 @@ const SEED_TESTS_URL = new URL(
 
 interface VectorRecord {
   readonly name: string;
+  readonly type: string;
   readonly kind: 'accept' | 'reject';
   readonly error?: string;
   readonly hex: string;
@@ -347,7 +348,10 @@ describe('replies as the Rust serializer writes them', () => {
     const failures = roots.flatMap((row) => {
       try {
         const actual = hexOf(encodeDbResponse(decodeDbResponse(bytesOf(row.hex))));
-        return actual === row.hex ? [] : [`${row.name}: ${actual}`];
+        // A lane #2618 row carries an unknown member the reply codec SKIPS,
+        // so the canonical re-encode drops it — the same rule the root
+        // slice test pins with `canonicalHex`.
+        return actual === (row.canonicalHex ?? row.hex) ? [] : [`${row.name}: ${actual}`];
       } catch (error) {
         return [`${row.name}: ${String(error)}`];
       }
@@ -640,5 +644,26 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
       typedFrame(25, [...known, [12, nestedArrays(SKIP_BUDGET + 1)]]),
       expected,
     );
+  });
+});
+
+// ── lane #2618: the shared NESTED duplicate rows ride these readers ────────
+//
+// The plain accept rows are already consumed by the existing families tests
+// above; this sweep pins the `-nested-duplicate-member` REJECT twins: a
+// repeated member id INSIDE a nested reply struct (`FieldRuleDto`,
+// `ResourceRef`, `Retention`, ... ) is the `decode` class.
+
+const NESTED_DUPLICATE_REJECTS = vectors.filter(
+  (row) => row.type === 'TypedReplyDto' && row.kind === 'reject' &&
+    row.name.startsWith('typed-reply-') && row.name.endsWith('-nested-duplicate-member'),
+);
+
+describe('the shared nested duplicate-member vector rows (lane #2618)', () => {
+  it('every nested duplicate-member reject row throws the decode class', () => {
+    expect(NESTED_DUPLICATE_REJECTS.length).toBeGreaterThanOrEqual(10);
+    for (const row of NESTED_DUPLICATE_REJECTS) {
+      expectKind(row.hex, 'decode');
+    }
   });
 });

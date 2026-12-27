@@ -64,6 +64,49 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   `serial_test`, `tempfile`, `smallvec`, `indexmap`, `futures-util`,
   `unicode-normalization`, `metrics-process`, `wasmprinter`, and unused
   in-workspace path edges). No public API changes (#2661).
+
+- Rust and TypeScript clients now skip an optional unknown member nested
+  inside a typed success reply (schema and access receipts included).
+- A duplicated member id and a body over the depth cap are still refused, and
+  requests are unchanged.
+  Wire-format only; no API changed.
+- The same tolerance now covers every success reply root: inside a batch
+  reply a member added inside `BatchResponse` (its tombstoned member 6 and
+  duplicate ids stay refused), inside a visibility or transaction reply a
+  member added inside `VisibilityState::Pending`, and inside the operator
+  status reply a member added inside the per-repo `DurabilityOverride`. A
+  schema receipt's `default` expression (`FilterValue` and its
+  query-reference navigation) skips the added member the same way. Requests
+  are unchanged.
+  Wire-format only; no API changed.
+- TypeScript follow-up: the same tolerance now really reaches every nested
+  hand-written value — a member added inside `vector_similarity`, inside a
+  nested `Filter`/`FilterValue` of a schema `default`, and inside the per-repo
+  `DurabilityOverride` of the status reply is skipped instead of failing the
+  whole reply; a repeated unknown member id still fails the decode
+  (duplicate-field rule), and requests are unchanged.
+  Wire-format only; no API changed.
+- TypeScript follow-up: an unknown member whose wire id is a plain u64
+  beyond the JavaScript safe-integer range is now skipped inside a success
+  reply like any other unknown member of a `FilterValue` payload or a
+  query-reference map — previously such a reply failed even though the same
+  id below 2^53 skipped; the strict request read and the duplicate refusal
+  are unchanged. A registered `FieldRuleDto` nested inside a reply now
+  inherits the reply tolerance instead of always decoding strictly, and a
+  `Filter` honors an explicit tolerance: strict inside a reply still
+  refuses, tolerant outside a reply still skips.
+  Wire-format only; no API changed.
+- The shared numeric wire vector for a schema receipt's `default` expression
+  recorded a malformed extra `{0: …}` wrapper around the `FilterValue` — a
+  form no encoder produces and the decoder refuses. The vector now pins the
+  bare canonical encoding (the Rust encoder's exact output), and its tolerant
+  sample differs from it by exactly one skipped unknown member inside the
+  query-reference map. The wire register no longer documents the fictional
+  `$query`/`path` members of `FilterValue::QueryRef`: its retired member
+  numbers are recorded in the register, and the variant now carries the
+  typed newtype edge to the `RefStep` register row, so the reply-numbering
+  gate covers the query-reference navigation too.
+  Wire-format only; no API changed.
 - Breaking: the native Node.js package is now `@shamir/client-node` instead of `shamir-client`. Update imports; release tarballs remain private artifacts (#2658). The compatibility promise made in 0.1.0 covers `@shamir/client` only, not the experimental `@shamir/client-node`.
 - CI: dropped `shamir-connect` from the semver gate's public-API crate list.
   The crate is `publish = false`, the native Rust client consumes

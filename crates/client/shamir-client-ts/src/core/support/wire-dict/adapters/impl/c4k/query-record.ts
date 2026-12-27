@@ -145,7 +145,7 @@ function readDictionaryReceipt(reader: StrictReader, depth: number): DictionaryR
       }
       if (unknownSeen.has(id)) throw decodeError(`duplicate dictionary receipt member id ${id}`);
       unknownSeen.add(id);
-      reader.skipValue(depth - 1, 'dictionary receipt');
+      reader.skipUnknownValue('dictionary receipt');
       continue;
     }
     const key = String(id);
@@ -505,7 +505,7 @@ function readNumericRow(reader: StrictReader, tag: number, envelopeCount: number
       // own, like the DVal root below); a duplicated id, known or unknown,
       // stays the `decode` refusal.
       unknownSeen.add(member);
-      reader.skipValue(MAX_SKIP_DEPTH, 'numeric row unknown member');
+      reader.skipUnknownValue('numeric row unknown member');
     }
   }
   if (!seenValue) throw decodeError('missing numeric row value');

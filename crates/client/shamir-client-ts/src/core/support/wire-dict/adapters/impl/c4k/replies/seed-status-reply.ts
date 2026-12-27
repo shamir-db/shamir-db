@@ -375,7 +375,7 @@ export function readSeedStatusReply(reader: StrictReader, depth: number): Record
       }
       if (unknownSeen.has(key)) throw decodeError(`typed reply 8 duplicate member index ${key}`);
       unknownSeen.add(key);
-      reader.skipValue(depth - 1, 'typed reply 8');
+      reader.skipUnknownValue('typed reply 8');
       continue;
     }
     if (seen) throw decodeError('typed reply 8 duplicate member index 0');
