@@ -6,6 +6,13 @@ edition = "2021"
 description = "ShamirDB engine — DbInstance / RepoInstance / TableManager / IndexManager."
 license = "MIT OR Apache-2.0"
 
+# Audit 5 §37.6: these two dev-dependencies are used only by the tx suites
+# that this crate compiles from `shamir-engine-tx` via `#[path = ...]`
+# (src/tx/mod.rs); cargo-machete greps the declaring crate's own tree only,
+# so it cannot see that usage and would flag them on every CI run.
+[package.metadata.cargo-machete]
+ignored = ["serial_test", "shamir-tunables"]
+
 [dependencies]
 shamir-engine-validator = { path = "../shamir-engine-validator" }
 shamir-types = { path = "../../foundation/shamir-types" }

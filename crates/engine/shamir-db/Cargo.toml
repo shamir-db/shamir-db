@@ -77,7 +77,6 @@ bytes       = "1"
 # Paused time in tests.
 tokio       = { version = "1.49.0", features = ["full", "test-util"] }
 tempfile    = "3.10.1"
-serial_test = "3.3.1"
 shamir-wasm-test-compiler = { path = "../../devtools/shamir-wasm-test-compiler" }
 # F-68 (#895) cluster D / task #124: test-only diagnostic-instrumentation
 # visibility. `log = "0.4"` (already a direct dependency above) is the

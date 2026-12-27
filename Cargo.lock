@@ -3672,7 +3672,6 @@ dependencies = [
  "scc",
  "sefer-alloc",
  "serde",
- "serial_test",
  "shamir-collections",
  "shamir-engine",
  "shamir-funclib",
@@ -3783,7 +3782,6 @@ dependencies = [
  "shamir-collections",
  "shamir-funclib",
  "shamir-index",
- "shamir-query-builder",
  "shamir-query-types",
  "shamir-storage",
  "shamir-tx",
@@ -3816,7 +3814,6 @@ dependencies = [
  "shamir-tx",
  "shamir-types",
  "shamir-wal",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -3983,7 +3980,6 @@ dependencies = [
  "shamir-collections",
  "shamir-funclib",
  "shamir-index-core",
- "shamir-numa",
  "shamir-query-types",
  "shamir-storage",
  "shamir-tunables",
@@ -4031,7 +4027,6 @@ dependencies = [
  "thiserror 2.0.21",
  "wasm-encoder",
  "wasmparser",
- "wasmprinter",
  "wat",
 ]
 
@@ -4041,16 +4036,6 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "bench-scale-tool",
  "loom",
-]
-
-[[package]]
-name = "shamir-numa"
-version = "0.1.0-alpha.1"
-dependencies = [
- "arc-swap",
- "libc",
- "shamir-collections",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4102,7 +4087,6 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "bench-scale-tool",
  "hmac",
- "indexmap",
  "num-bigint",
  "rmp",
  "rmp-serde",
@@ -4173,7 +4157,6 @@ dependencies = [
  "libc",
  "metrics",
  "metrics-exporter-prometheus",
- "metrics-process",
  "num-bigint",
  "parking_lot 0.13.0",
  "rmp-serde",
@@ -4285,7 +4268,6 @@ dependencies = [
  "scc",
  "serde",
  "serde_bytes",
- "serial_test",
  "shamir-collections",
  "shamir-tunables",
  "shamir-types",
@@ -4396,7 +4378,6 @@ name = "shamir-transport-tcp"
 version = "0.1.0-alpha.1"
 dependencies = [
  "bench-scale-tool",
- "futures-util",
  "hex",
  "rcgen",
  "rmp-serde",
@@ -4418,7 +4399,6 @@ dependencies = [
  "futures-util",
  "http",
  "rustls",
- "shamir-connect",
  "shamir-transport-tcp",
  "thiserror 2.0.21",
  "tokio",
@@ -4477,12 +4457,8 @@ dependencies = [
  "rust_decimal",
  "rustc-hash 2.1.2",
  "serde",
- "serial_test",
  "shamir-collections",
- "smallvec",
- "tempfile",
  "thiserror 2.0.21",
- "unicode-normalization",
  "zeroize",
 ]
 

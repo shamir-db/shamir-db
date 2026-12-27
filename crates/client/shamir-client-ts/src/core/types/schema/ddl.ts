@@ -456,6 +456,10 @@ export type FunctionState =
 export interface DescribeFunctionRecord {
   name: string;
   lang: FunctionLang;
+  /** Version of the `shamir` language the stored source was compiled with;
+   * the field is absent (undefined) for rows written before the version was
+   * recorded and for non-shamir artifacts; null is explicit nil. */
+  lang_version?: number | null;
   origin: string | null;
   abi: number | null;
   hash: string | null;

@@ -823,6 +823,7 @@ fn description(receipt: DescribeFunctionReceipt) -> Value {
     json!({
         "name": output::sanitize(&receipt.name),
         "lang": output::sanitize(&receipt.lang),
+        "lang_version": receipt.lang_version.flatten().map(|v| v.to_string()),
         "origin": receipt.origin.flatten().map(|text| output::sanitize(&text)),
         "abi": receipt.abi.flatten().map(|abi| abi.to_string()),
         "hash": receipt.hash.flatten().map(|text| output::sanitize(&text)),

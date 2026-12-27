@@ -12,7 +12,7 @@ use crate::shamir_db::system_store::DatabaseIdentity;
 use crate::{DbError, DbResult};
 use shamir_engine::function::{
     create_shamir_source, AdmissionPolicy, CompileOptions, ModuleReport, TierMode, WasmFunction,
-    WasmLimits,
+    WasmLimits, LANGUAGE_VERSION,
 };
 use shamir_engine::validator::{
     NativeRecordValidator, RecordFields, RecordValidator, Validation, ValidatorBinding,
@@ -103,6 +103,7 @@ impl ValidatorRegistrationError {
 struct PreparedValidatorRegistration {
     name: String,
     lang: &'static str,
+    lang_version: Option<u32>,
     source: Option<String>,
     wasm_b64: Option<String>,
     module_hash: Option<String>,
@@ -182,6 +183,7 @@ impl ShamirDb {
         let prepared = PreparedValidatorRegistration {
             name: name.to_string(),
             lang: "rust",
+            lang_version: None,
             source: None,
             wasm_b64: None,
             module_hash: None,
@@ -322,6 +324,7 @@ impl ShamirDb {
         // built and gate-checked the validator function, so rebuilding from
         // bytes would compile twice under two gate acquisitions.
         let mut validator_ready: Option<(WasmFunction, ModuleReport)> = None;
+        let mut lang_version: Option<u32> = None;
         let (wasm, lang_tag, source_str) = match source {
             FunctionSource::Wasm(bytes) => (bytes.to_vec(), "wasm", None),
             FunctionSource::Source(_) => {
@@ -355,6 +358,7 @@ impl ShamirDb {
                 .await
                 .map_err(|e| DbError::Validation(e.to_string()))?;
                 validator_ready = Some((wf, report));
+                lang_version = Some(LANGUAGE_VERSION);
                 (wasm, "shamir", Some(src.to_string()))
             }
         };
@@ -381,6 +385,7 @@ impl ShamirDb {
         Ok(PreparedValidatorRegistration {
             name: name.to_string(),
             lang: lang_tag,
+            lang_version,
             source: source_str,
             wasm_b64: Some(wasm_b64),
             module_hash: Some(report.hash.to_hex()),
@@ -477,6 +482,7 @@ impl ShamirDb {
         let PreparedValidatorRegistration {
             name,
             lang,
+            lang_version,
             source,
             wasm_b64,
             module_hash,
@@ -510,6 +516,12 @@ impl ShamirDb {
             "lang".to_string(),
             shamir_types::types::value::QueryValue::Str(lang.to_string()),
         );
+        if let Some(lang_version) = lang_version {
+            m.insert(
+                "lang_version".to_string(),
+                shamir_types::types::value::QueryValue::Int(lang_version as i64),
+            );
+        }
         m.insert(
             "source".to_string(),
             match source {

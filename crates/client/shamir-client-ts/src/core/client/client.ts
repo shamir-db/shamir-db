@@ -331,6 +331,8 @@ export class ShamirClient {
   }
 
   /**
+   * @internal Used by the Node binding; not part of the public API.
+   *
    * Hex HMAC-SHA256 tag over `canonical`, keyed by the internal identity
    * (`SHA256("shamir-db hmac key v1\0" || internal_identity)`) — NEVER the
    * opaque session handle. The
@@ -425,7 +427,10 @@ export class ShamirClient {
   }
 
   /**
-   * The entry of the builders' `.execute()`. {@link ShamirClient.execute}
+   * @internal The entry of the builders' `.execute()`; used by the Node
+   * binding, not part of the public API.
+   *
+   * {@link ShamirClient.execute}
    * learns dictionaries and names the reply itself, so this is the same call.
    */
   async executeWithTouch(db: string, batch: object, options?: CallOptions): Promise<BatchResponse> {
@@ -747,6 +752,8 @@ export class ShamirClient {
   }
 
   /**
+   * @internal Used by the Node binding and tests; not part of the public API.
+   *
    * Send a raw cursor-lifecycle request (`create_cursor` / `fetch_next` /
    * `cancel_cursor`, as built by `builders/cursor.ts`) and return the decoded
    * `DbResponse`, so a test can drive a follow-up request against the id of a
@@ -790,7 +797,7 @@ export class ShamirClient {
     return new Db(this, name);
   }
 
-  /** Names the pushes of a granted `subscribe(...)` op of this client. */
+  /** @internal Used by the Node binding; not part of the public API. */
   pushNamer(db: string, op: object): (data: Uint8Array) => Promise<Record<string, unknown>> {
     return this.channel.pushNamer(db, op);
   }

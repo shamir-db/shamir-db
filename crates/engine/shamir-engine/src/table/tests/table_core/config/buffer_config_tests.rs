@@ -182,13 +182,13 @@ async fn set_buffer_config_overwrites() {
 }
 
 #[tokio::test]
-async fn set_buffer_config_hot_reloads_into_membuffer() {
-    // End-to-end: DDL changes max_entries on a MemBuffer-wrapped
+async fn set_buffer_config_hot_reloads_into_read_cache() {
+    // End-to-end: DDL changes max_entries on a read-cache-wrapped
     // factory, and a subsequent burst of inserts triggers eviction
     // bounded by the new cap. Without hot-reload reaching the
     // wrapper, this test would see the much-larger default cap
     // and the resident set would grow unbounded.
-    let factory = BoxRepoFactory::membuffer(
+    let factory = BoxRepoFactory::read_cached(
         BoxRepoFactory::in_memory(),
         MemBufferConfig {
             max_bytes: 64 * 1024 * 1024,
@@ -218,7 +218,7 @@ async fn set_buffer_config_hot_reloads_into_membuffer() {
     .unwrap();
 
     // Insert plenty more than the cap. With hot-reload working,
-    // the membuffer's bounded LRU will evict early entries (they
+    // the cache's bounded LRU will evict early entries (they
     // flush inline into the inner in_memory store, so reads still
     // succeed — we're not testing visibility, we're testing that
     // apply_buffer_config actually propagated the new cap).

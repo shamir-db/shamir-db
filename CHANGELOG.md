@@ -17,6 +17,17 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 ## [Unreleased]
 
 ### Breaking
+- The delayed-write repository wrappers `BoxRepoFactory::membuffer` and
+  `BoxRepoFactory::cached` (and the matching `BoxRepo::MemBuffer` /
+  `BoxRepo::Cached` variants) are removed: no product code path constructed
+  them — only tests and benchmarks. A repository created with them lost any
+  write other than `transact` if the process died before the background
+  flush. Every write now reaches the backing store when the call returns.
+  The store-level full-mirror cache `CachedStore` (`storage_cached`,
+  with its `Sync`/`Async` `WriteMode` write-behind worker) is removed
+  with them. The read cache (`BoxRepoFactory::read_cached` over
+  `ReadCacheStore`, the default of every disk repository) is unchanged:
+  it never delayed a write
 - The server no longer builds Rust source into WASM functions or validators: a
   production server no longer starts a `cargo` process, so it works unchanged
   in release archives and images where that build never worked. A request
@@ -31,6 +42,28 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   and restore, and logical dump are unaffected (#2657).
 
 ### Changed
+- Stored functions and validators compiled from `shamir` language source now
+  record the language version they were compiled with in their catalogue row,
+  and `describe_function` returns it as `lang_version` (an optional reply
+  member: it is ABSENT for rows written before the field existed and for
+  non-shamir artifacts — `None` in the Rust receipt, an omitted `undefined`
+  field in the TypeScript/Node clients; an explicit null only means a row
+  that recorded a nil version). Previously a stored source did not say which
+  compiler version produced it, so a future language change could not tell
+  old stored programs from new ones. Every row written before this change
+  stays readable and describes without `lang_version` (#2661).
+- Removed the internal `shamir-numa` crate and its CI workflow. The index
+  registries (`IndexInfo` and the sorted-index manager) now use a plain
+  `ArcSwap` snapshot cell instead of its per-node snapshots, dropping the
+  per-read topology routing. Behaviour, persistence format and APIs are
+  unchanged. The crate was private (`publish = false`), not part of the
+  public API (#2661).
+- CI: the fmt and fast-tier lint jobs now run a pinned `cargo-machete`
+  unused-dependency gate, and thirteen declared-but-never-used dependencies
+  were removed from workspace crates (development-only in almost every case:
+  `serial_test`, `tempfile`, `smallvec`, `indexmap`, `futures-util`,
+  `unicode-normalization`, `metrics-process`, `wasmprinter`, and unused
+  in-workspace path edges). No public API changes (#2661).
 - Breaking: the native Node.js package is now `@shamir/client-node` instead of `shamir-client`. Update imports; release tarballs remain private artifacts (#2658). The compatibility promise made in 0.1.0 covers `@shamir/client` only, not the experimental `@shamir/client-node`.
 - CI: dropped `shamir-connect` from the semver gate's public-API crate list.
   The crate is `publish = false`, the native Rust client consumes

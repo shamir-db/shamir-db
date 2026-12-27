@@ -148,7 +148,7 @@ export class RequestChannel {
     return this.closed || this.terminalError !== undefined;
   }
 
-  /** See `NumericSession.pushNamer`. */
+  /** @internal See `NumericSession.pushNamer`; not part of the public API. */
   pushNamer(db: string, op: object): (data: Uint8Array) => Promise<Record<string, unknown>> {
     return this.numeric.pushNamer(db, op);
   }
