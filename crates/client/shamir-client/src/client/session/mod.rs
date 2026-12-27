@@ -5,6 +5,9 @@ mod client;
 pub(in crate::client) mod entry;
 pub(crate) mod mux;
 mod options;
+
+#[cfg(test)]
+pub(crate) use options::{long_batch_walks, reset_long_batch_walks};
 mod resume;
 
 #[cfg(test)]
