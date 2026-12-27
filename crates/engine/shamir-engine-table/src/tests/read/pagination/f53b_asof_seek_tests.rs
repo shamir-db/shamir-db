@@ -915,8 +915,8 @@ async fn pinned_extremes(tbl: &TableManager, pinned: u64) -> DbResult<QueryResul
 /// version replaced before the pin and keeps the one the pin still reads, so
 /// the floor rises to the first replacement and `AS OF` version 1 refuses
 /// `AsOfBelowHistoryFloor`. Temporal aggregates always take the
-/// `AggregateScan` full scan, never the seek arm — the test also exercises
-/// the sorted-index seek path for the same pin.
+/// `AggregateScan` full scan, never the seek arm; the ordered read of the same
+/// pin is checked for its rows.
 #[tokio::test]
 async fn asof_read_overlapped_with_explicit_vacuum() {
     let (tbl, mvcc, gate) = make_mvcc_score_table().await;
@@ -979,13 +979,13 @@ async fn asof_read_overlapped_with_explicit_vacuum() {
     let interner = tbl.interner().get().await.unwrap();
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
-    // The EXISTING sorted-index path for the same pin (aggregates stay scan-only).
-    let seek = tbl
+    // The ordered read of the same pin. The write after the pin changed the
+    // sorted index, so it is answered without the seek shortcut.
+    let ordered = tbl
         .read(&seek_query_asc(interner, i64::MIN, 1, pinned, None), &ctx)
         .await
         .unwrap();
-    assert_seek_path(&seek);
-    assert_eq!(baseline_scores(&seek), [10]);
+    assert_eq!(baseline_scores(&ordered), [10]);
     assert_eq!(
         mvcc.history_floor().await.unwrap(),
         replaced_by,

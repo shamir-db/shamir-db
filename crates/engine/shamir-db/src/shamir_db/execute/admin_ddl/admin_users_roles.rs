@@ -151,10 +151,10 @@ impl ShamirAdminExecutor {
         };
         let Some(user) = resolver.resolve_by_name(&op.drop_user) else {
             if op.if_exists {
-                return Ok(admin_result(mpack!({
+                return admin_result(mpack!({
                     "dropped_user": @(QueryValue::Str(op.drop_user.clone())),
                     "existed": @(QueryValue::Bool(false)),
-                }))?);
+                }));
             }
             return Err(err_code(
                 "not_found",
