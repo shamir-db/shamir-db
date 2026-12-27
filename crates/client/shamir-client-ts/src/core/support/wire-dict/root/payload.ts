@@ -548,9 +548,9 @@ export function payloadEnumReadersFromTables(
   const readers: Record<string, RootPayloadReader> = {};
   for (const [wire, type] of Object.entries(tables)) {
     readers[wire] = (reader: StrictReader) =>
-      replyScope
+      (replyScope
         ? reader.inReplyScope((r) => codec.read(r, type, depth))
-        : codec.read(reader, type, depth);
+        : codec.read(reader, type, depth)) as Record<string, unknown>;
   }
   return readers;
 }

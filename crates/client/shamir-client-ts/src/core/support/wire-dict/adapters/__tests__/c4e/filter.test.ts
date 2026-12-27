@@ -347,6 +347,7 @@ describe('Filter reply tolerance (lane #2618)', () => {
   });
 
   it('the reply skip bound is the 256-container budget: 256 decode, 257 refuse', () => {
+    const budget = sliceDepthBudget();
     // The unknown member of the vector_similarity payload carries k nested
     // containers over a nil leaf; the skip runs under the TOTAL physical
     // ledger INDEPENDENT of the adapter graph budget, so the budget below
