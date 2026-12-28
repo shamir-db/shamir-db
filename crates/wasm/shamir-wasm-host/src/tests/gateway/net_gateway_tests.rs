@@ -310,3 +310,20 @@ fn octal_and_short_forms_rejected_by_ssrf_guard() {
     // And via check_url_allowed (URL wrapper), too.
     assert!(check_url_allowed("http://127.1/", &list).is_err());
 }
+
+#[test]
+fn url_errors_never_quote_the_url() {
+    for url in [
+        "https://user:SECRET@api.example.com:99999/?token=SECRET",
+        "https://user:pa/SECRET@api.example.com/",
+        "api.example.com/v1?token=SECRET&next=https://cb.example/",
+        "api.example.com/SECRET",
+        "https://user:SECRET@[::1/",
+        "https://user:SECRET@/",
+    ] {
+        let Err(error) = parse_url(url) else {
+            panic!("{url} must be refused");
+        };
+        assert!(!error.to_string().contains("SECRET"), "{error}");
+    }
+}

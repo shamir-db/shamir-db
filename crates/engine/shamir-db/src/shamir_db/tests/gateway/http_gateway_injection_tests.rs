@@ -5,7 +5,7 @@
 //! before any network/DNS work when it contains CR, LF, other C0 controls or DEL.
 
 use crate::shamir_db::http_gateway::{prepare_request, HttpNetGateway};
-use shamir_engine::function::{HttpRequest, NetGateway};
+use shamir_engine::function::{HttpRequest, NetGateway, NetGatewayError};
 
 const REVIEW_TEST_URL: &str = "https://non-routable-invalid-host-for-review-test.invalid/";
 
@@ -83,6 +83,21 @@ fn rv_db_c9444758_tab_in_header_value_allowed() {
     );
 }
 
+#[test]
+fn the_number_of_request_headers_is_bounded() {
+    let with = |count: usize| {
+        let mut req = req_with_method("GET");
+        req.headers = (0..count).map(|i| (format!("a{i}"), "v".into())).collect();
+        prepare_request(req)
+    };
+    assert!(with(1024).is_ok());
+    // Beyond 24576 distinct names `HeaderMap` itself would panic.
+    for count in [1025, 30_000] {
+        let err = with(count).expect_err("too many headers must be refused");
+        assert!(err.contains("more than 1024 request headers"), "got: {err}");
+    }
+}
+
 // ── Fetch-level tests through the production entry point ────────────────
 //
 // These exercise `HttpNetGateway::new(vec![]).fetch(req)` (empty allowlist =
@@ -143,11 +158,9 @@ async fn rv_db_c9444758_fetch_tab_header_passes_validation() {
     let err = HttpNetGateway::new(vec![])
         .fetch(req)
         .await
-        .expect_err("empty allowlist must deny before any network I/O")
-        .to_string();
+        .expect_err("empty allowlist must deny before any network I/O");
     assert!(
-        !err.contains("invalid control character"),
-        "tab must pass step-0 validation; fetch should have proceeded to the \
-         allowlist guard, got: {err}"
+        matches!(err, NetGatewayError::NotAllowed(_)),
+        "tab must pass validation and reach the allowlist guard, got: {err}"
     );
 }

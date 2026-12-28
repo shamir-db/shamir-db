@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -7,7 +8,7 @@ use shamir_engine::function::{
     HttpRequest, HttpResponse, NetGateway, NetGatewayError, ResolvedPin,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 use crate::shamir_db::http_gateway::{prepare_request, HttpNetGateway};
 
@@ -67,6 +68,13 @@ fn assert_transport_contains(result: Result<HttpResponse, NetGatewayError>, expe
 
 /// Serves `response` once, then closes the connection.
 async fn serve_response(response: Vec<u8>, limit: usize) -> Result<HttpResponse, NetGatewayError> {
+    serve_response_to(gateway(limit), response).await
+}
+
+async fn serve_response_to(
+    gateway: HttpNetGateway,
+    response: Vec<u8>,
+) -> Result<HttpResponse, NetGatewayError> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = async {
@@ -76,7 +84,6 @@ async fn serve_response(response: Vec<u8>, limit: usize) -> Result<HttpResponse,
         let _ = stream.write_all(&response).await;
         let _ = stream.shutdown().await;
     };
-    let gateway = gateway(limit);
     let (result, ()) = within("exchange", async {
         tokio::join!(gateway.fetch(request(addr)), server)
     })
@@ -124,16 +131,18 @@ async fn cancellation_closes_the_connection() {
     assert!(matches!(read, Ok(0) | Err(_)), "connection still open");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_silent_server_ends_with_a_timeout() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    // Paused time: the 30 s budget elapses at once when nothing else can run.
-    assert_transport_contains(
-        gateway(16).fetch(request(addr)).await,
-        "request timed out after 30 s",
-    );
-    drop(listener);
+    let fetch = tokio::spawn(async move { gateway(16).fetch(request(addr)).await });
+    let (mut stream, _) = within("accept", listener.accept()).await.unwrap();
+    within("request", read_request(&mut stream)).await;
+    assert!(!fetch.is_finished());
+    // The request is sent and no answer comes: only the budget is left to elapse.
+    tokio::time::pause();
+    assert_transport_contains(fetch.await.unwrap(), "request timed out after 30 s");
+    drop(stream);
 }
 
 #[test]
@@ -162,15 +171,77 @@ async fn response_headers_are_bounded() {
 }
 
 #[tokio::test]
-async fn more_than_a_hundred_response_headers_are_accepted() {
-    let mut bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n".to_vec();
-    for i in 0..300 {
-        bytes.extend_from_slice(format!("X-H: {i}\r\n").as_bytes());
+async fn response_header_fields_are_counted() {
+    let head = |fields: usize| {
+        let mut bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n".to_vec();
+        for i in 1..fields {
+            bytes.extend_from_slice(format!("X-H: {i}\r\n").as_bytes());
+        }
+        bytes.extend_from_slice(b"\r\n");
+        bytes
+    };
+    let response = serve_response(head(1024), 16).await.unwrap();
+    assert_eq!(response.headers.len(), 1024);
+    assert_transport_contains(serve_response(head(1025), 16).await, "request failed");
+}
+
+/// The server answers and keeps the connection open: the message must end by itself.
+#[tokio::test]
+async fn messages_without_a_body_end_on_an_open_connection() {
+    for (method, response, status) in [
+        (
+            "HEAD",
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"[..],
+            200,
+        ),
+        ("GET", b"HTTP/1.1 204 No Content\r\n\r\n", 204),
+        (
+            "GET",
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 304 Not Modified\r\n\r\n",
+            304,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fetch = tokio::spawn(async move {
+            let request = HttpRequest {
+                method: method.into(),
+                ..request(addr)
+            };
+            gateway(16).fetch(request).await
+        });
+        let (mut stream, _) = within("accept", listener.accept()).await.unwrap();
+        within("request", read_request(&mut stream)).await;
+        stream.write_all(response).await.unwrap();
+        let answer = within(method, fetch).await.unwrap().unwrap();
+        assert_eq!(answer.status, status);
+        assert!(answer.body.is_empty());
+        drop(stream);
     }
-    bytes.extend_from_slice(b"\r\n");
-    let response = serve_response(bytes, 16).await.unwrap();
-    let repeated = response.headers.iter().filter(|(name, _)| name == "x-h");
-    assert_eq!(repeated.count(), 300);
+}
+
+#[tokio::test]
+async fn an_early_answer_ends_a_large_upload() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fetch = tokio::spawn(async move {
+        let request = HttpRequest {
+            method: "POST".into(),
+            body: vec![b'x'; 32 * 1024 * 1024],
+            ..request(addr)
+        };
+        gateway(16).fetch(request).await
+    });
+    let (mut stream, _) = within("accept", listener.accept()).await.unwrap();
+    // One byte is read, the rest of the upload stays unread.
+    within("first byte", stream.read_u8()).await.unwrap();
+    stream
+        .write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 3\r\n\r\nbig")
+        .await
+        .unwrap();
+    let answer = within("early answer", fetch).await.unwrap().unwrap();
+    assert_eq!((answer.status, answer.body), (413, b"big".to_vec()));
+    drop(stream);
 }
 
 #[tokio::test]
@@ -207,11 +278,13 @@ async fn default_limit_rejects_16_mib_plus_one_across_chunks() {
     const LIMIT: usize = 16 * 1024 * 1024;
     let mut bytes = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
     bytes.resize(bytes.len() + LIMIT, b'x');
-    let response = serve_response(bytes.clone(), LIMIT).await.unwrap();
+    let response = serve_response_to(HttpNetGateway::new(vec!["127.0.0.1".into()]), bytes.clone())
+        .await
+        .unwrap();
     assert_eq!(response.body.len(), LIMIT);
     bytes.push(b'x');
     assert_transport_contains(
-        serve_response(bytes, LIMIT).await,
+        serve_response_to(HttpNetGateway::new(vec!["127.0.0.1".into()]), bytes).await,
         "response body exceeds 16777216 bytes",
     );
 }
@@ -331,6 +404,40 @@ async fn guest_headers_cannot_change_message_framing() {
 }
 
 #[tokio::test]
+async fn a_host_header_other_than_the_url_is_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    for hosts in [
+        vec!["admin.test".to_string()],
+        vec![addr.to_string(), "admin.test".to_string()],
+    ] {
+        let headers = hosts.into_iter().map(|host| ("Host".into(), host));
+        let result = gateway(16)
+            .fetch(HttpRequest {
+                headers: headers.collect(),
+                ..request(addr)
+            })
+            .await;
+        assert!(
+            matches!(result, Err(NetGatewayError::NotAllowed(_))),
+            "{result:?}"
+        );
+    }
+    drop(listener);
+
+    // The same host is accepted and sent once.
+    let (head, _) = received(|addr| HttpRequest {
+        headers: vec![
+            ("Host".into(), addr.to_string()),
+            ("host".into(), addr.to_string()),
+        ],
+        ..request(addr)
+    })
+    .await;
+    assert_eq!(lines_with(&head, "host:").len(), 1, "{head}");
+}
+
+#[tokio::test]
 async fn an_empty_post_announces_its_length() {
     let (head, _) = received(|addr| HttpRequest {
         method: "POST".into(),
@@ -365,11 +472,28 @@ async fn url_credentials_become_basic_authorization() {
     );
 }
 
+/// A listener on IPv4 loopback whose port refuses on IPv6 loopback: the second
+/// socket holds the port without listening (absent when the host has no IPv6).
+async fn listener_with_refusing_v6() -> (TcpListener, Option<TcpSocket>) {
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let Ok(holder) = TcpSocket::new_v6() else {
+            return (listener, None);
+        };
+        match holder.bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))) {
+            Ok(()) => return (listener, Some(holder)),
+            Err(error) if error.kind() == ErrorKind::AddrInUse => {}
+            Err(_) => return (listener, None),
+        }
+    }
+}
+
 #[tokio::test]
 async fn only_the_validated_address_is_contacted() {
     // Finding 2c (DNS rebinding): the name does not resolve at all, so the
     // request can only reach the listener through the pin.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (listener, _refusing) = listener_with_refusing_v6().await;
     let port = listener.local_addr().unwrap().port();
     let pin = ResolvedPin {
         host: "pinned.invalid".to_string(),

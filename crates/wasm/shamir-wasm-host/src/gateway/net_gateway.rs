@@ -267,17 +267,18 @@ pub(crate) struct ParsedUrl {
 }
 
 /// Minimal URL parser — extract scheme and host. Does not depend on the
-/// `url` crate (keeps the binary lean).
+/// `url` crate (keeps the binary lean). Errors never quote the URL: it may
+/// carry credentials or a token.
 pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, NetGatewayError> {
     // Find "://"
     let scheme_end = url.find("://").ok_or_else(|| {
-        NetGatewayError::NotAllowed(format!("egress: invalid URL (no scheme): {url}"))
+        NetGatewayError::NotAllowed("egress: invalid URL (no scheme)".to_string())
     })?;
     let scheme = &url[..scheme_end];
     if scheme != "http" && scheme != "https" {
-        return Err(NetGatewayError::NotAllowed(format!(
-            "egress: scheme '{scheme}' not allowed (only http/https)"
-        )));
+        return Err(NetGatewayError::NotAllowed(
+            "egress: scheme not allowed (only http/https)".to_string(),
+        ));
     }
     let default_port: u16 = if scheme == "https" { 443 } else { 80 };
 
@@ -296,7 +297,7 @@ pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, NetGatewayError> {
     let (host, port_str) = if host_port.starts_with('[') {
         // IPv6: [::1]:port
         let close = host_port.find(']').ok_or_else(|| {
-            NetGatewayError::NotAllowed(format!("egress: invalid IPv6 host in URL: {url}"))
+            NetGatewayError::NotAllowed("egress: invalid IPv6 host in URL".to_string())
         })?;
         let after = &host_port[close + 1..];
         let port = after.strip_prefix(':');
@@ -313,15 +314,15 @@ pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, NetGatewayError> {
     };
 
     if host.is_empty() {
-        return Err(NetGatewayError::NotAllowed(format!(
-            "egress: empty host in URL: {url}"
-        )));
+        return Err(NetGatewayError::NotAllowed(
+            "egress: empty host in URL".to_string(),
+        ));
     }
 
     let port = match port_str {
-        Some(p) if !p.is_empty() => p.parse::<u16>().map_err(|_| {
-            NetGatewayError::NotAllowed(format!("egress: invalid port in URL: {url}"))
-        })?,
+        Some(p) if !p.is_empty() => p
+            .parse::<u16>()
+            .map_err(|_| NetGatewayError::NotAllowed("egress: invalid port in URL".to_string()))?,
         _ => default_port,
     };
 

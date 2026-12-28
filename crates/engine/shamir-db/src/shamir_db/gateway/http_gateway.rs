@@ -27,6 +27,9 @@ use super::http_exchange;
 /// Budget of a whole request: DNS, connection, TLS and the response body.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Far below the size at which `HeaderMap` panics.
+const REQUEST_HEADER_LIMIT: usize = 1024;
+
 /// Connection-level headers: the transport owns message framing, so a guest
 /// value could only contradict it.
 const TRANSPORT_HEADERS: [HeaderName; 7] = [
@@ -73,6 +76,11 @@ pub(crate) fn prepare_request(req: HttpRequest) -> Result<PreparedRequest, Strin
         return Err("egress: request method CONNECT is not supported".to_string());
     }
 
+    if req.headers.len() > REQUEST_HEADER_LIMIT {
+        return Err(format!(
+            "egress: more than {REQUEST_HEADER_LIMIT} request headers"
+        ));
+    }
     let mut headers = HeaderMap::new();
     for (name, value) in &req.headers {
         reject_control_chars(name, "header name")?;
@@ -208,9 +216,15 @@ impl HttpNetGateway {
             mut headers,
             body,
         } = prepared;
-        if !headers.contains_key(header::HOST) {
-            headers.insert(header::HOST, host_header(pin, https)?);
+        // Another host behind the same address would bypass the allowlist.
+        let host = host_header(pin, https)?;
+        let same = |value: &HeaderValue| value.as_bytes().eq_ignore_ascii_case(host.as_bytes());
+        if !headers.get_all(header::HOST).iter().all(same) {
+            return Err(NetGatewayError::NotAllowed(
+                "egress: the Host header differs from the host of the url".to_string(),
+            ));
         }
+        headers.insert(header::HOST, host);
         let mut request = Request::new(Full::new(body));
         *request.method_mut() = method;
         *request.uri_mut() = target;
@@ -240,7 +254,7 @@ impl NetGateway for HttpNetGateway {
             let pin = check_url_allowed_resolved(&url, &self.allowlist).await?;
             self.send_pinned(prepared, &pin).await
         };
-        // Dropping `work` closes the connection: nothing is detached.
+        // Dropping `work` closes the connection.
         tokio::time::timeout(REQUEST_TIMEOUT, work)
             .await
             .unwrap_or_else(|_| {

@@ -24,12 +24,13 @@ use tokio_rustls::TlsConnector;
 
 /// Head start of each address over the next one.
 const CONNECT_STAGGER: Duration = Duration::from_millis(250);
-/// Bound of the response status line and headers.
+/// Bounds of the response status line and headers: bytes and fields.
 const HEADER_LIMIT: usize = 1024 * 1024;
 const HEADER_COUNT_LIMIT: usize = 1024;
 
 /// Trusted certificates of the operating system, read once per process.
-/// A failed read is not kept: the next request tries again.
+/// Finding none is not kept: the next request tries again. Certificates that
+/// could not be read next to usable ones are logged and stay out until a restart.
 static SYSTEM_TLS: OnceCell<Arc<ClientConfig>> = OnceCell::const_new();
 
 /// hyper and rustls keep the reason in the source chain.
@@ -66,14 +67,23 @@ pub(super) async fn connect(pin: &ResolvedPin) -> Result<TcpStream, NetGatewayEr
 
 /// Client configuration that trusts what the operating system trusts.
 pub(crate) async fn system_tls() -> Result<Arc<ClientConfig>, NetGatewayError> {
-    SYSTEM_TLS
-        .get_or_try_init(|| async {
-            tokio::task::spawn_blocking(load_system_tls)
-                .await
-                .map_err(|error| transport_error("loading trusted certificates failed", &error))?
-        })
-        .await
-        .cloned()
+    if let Some(config) = SYSTEM_TLS.get() {
+        return Ok(Arc::clone(config));
+    }
+    let failed = |error| transport_error("loading trusted certificates failed", &error);
+    // A task of its own: a cancelled request does not throw the read away.
+    tokio::spawn(async move {
+        SYSTEM_TLS
+            .get_or_try_init(|| async {
+                tokio::task::spawn_blocking(load_system_tls)
+                    .await
+                    .map_err(failed)?
+            })
+            .await
+            .cloned()
+    })
+    .await
+    .map_err(failed)?
 }
 
 fn load_system_tls() -> Result<Arc<ClientConfig>, NetGatewayError> {

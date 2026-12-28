@@ -21,7 +21,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   needed. A function sees response header names in lower case. A request body gets no
   implicit `Content-Type: application/x-www-form-urlencoded`; connection-level headers
   of the function (`Content-Length`, `Transfer-Encoding`, `Connection` and the like) are
-  set by the client. `CurlNetGateway` is now `HttpNetGateway`.
+  set by the client. The default `User-Agent` is `shamir-db`, trailers after a chunked
+  body are dropped, and the texts of transport errors changed. A `Host` header that
+  differs from the url is refused, as are more than 1024 request headers. On Windows
+  revoked certificates are no longer detected. `CurlNetGateway` is now `HttpNetGateway`.
 - Administrative shell: a write whose connection was lost after it was sent ends
   with `outcome_unknown` and exit code 7, no longer with `connection_lost` and
   code 2, which a script could take for a connection that never opened.
