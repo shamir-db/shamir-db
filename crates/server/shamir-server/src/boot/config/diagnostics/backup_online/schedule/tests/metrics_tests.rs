@@ -358,6 +358,21 @@ fn older_scheduler_exit_does_not_clear_newer_process_schedule() {
     assert!(!backup_metrics_snapshot().schedule_enabled);
 }
 
+/// Two servers in one process: the one that stops takes only its own schedule
+/// with it, so the alerts still cover the other.
+#[serial]
+#[test]
+fn newer_scheduler_exit_leaves_the_older_one_in_the_gauge() {
+    let older = enable_schedule();
+    let newer = enable_schedule();
+    disable_schedule_if(&newer);
+    let snapshot = backup_metrics_snapshot();
+    assert!(snapshot.schedule_enabled);
+    assert_eq!(snapshot.schedule_started_timestamp_seconds, *older);
+    disable_schedule_if(&older);
+    assert!(!backup_metrics_snapshot().schedule_enabled);
+}
+
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runner_exit_clears_global_and_registry_schedule_state() {
@@ -401,15 +416,15 @@ async fn runner_exit_clears_global_and_registry_schedule_state() {
 fn conditional_schedule_clear_rechecks_identity_after_rcu_conflict() {
     let started = Arc::new(1);
     let newer_started = Arc::new(1);
-    let state = arc_swap::ArcSwapOption::from(Some(Arc::clone(&started)));
+    let state = arc_swap::ArcSwap::from_pointee(vec![Arc::clone(&started)]);
     super::super::super::metrics::clear_schedule_if(&state, &started, || {
-        state.store(Some(Arc::clone(&newer_started)));
+        state.store(Arc::new(vec![Arc::clone(&newer_started)]));
     });
     assert!(
-        Arc::ptr_eq(
-            &state.load_full().expect("new schedule remains"),
-            &newer_started
-        ),
+        state
+            .load()
+            .first()
+            .is_some_and(|remaining| Arc::ptr_eq(remaining, &newer_started)),
         "a replacement installed after the stale observation must survive RCU retry"
     );
 }

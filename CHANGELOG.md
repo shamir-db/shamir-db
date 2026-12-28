@@ -58,9 +58,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Rust, Node, and TypeScript migration clients classify unsupported operations and deferred migrations from typed wire fault codes, not locally rendered message text; uncertain post-send failures remain conservative. TypeScript repository durability builders now preserve all three u64 limits as `bigint` through wire encoding and decoding.
 - Backup: a file that does not settle in the sealed pass is refused there, by name in a
   manual run and as `copy-source-changed` in a scheduled one, not later by the
-  self-check. `shamir_backup_schedule_enabled` returns to 0 when the scheduler ends. A
+  self-check; a growing audit log is captured again. `shamir_backup_schedule_enabled` returns to 0 when the scheduler ends. A
   failed last read of the catalogue is logged (`catalogue-read-failed`), and a manual
-  failure also names the partial snapshot it could not remove.
+  failure also says that the partial snapshot could not be removed.
 - Backup on Windows: the snapshot and the destination directories the server creates
   admit only their owner, as on Unix; directories that already exist keep their rights.
 - Rust and TypeScript schema-migration clients retry the verified applied head once per explicit apply call while durable fence release is pending. Planning and matching unknown-outcome resolution remain read-only and report the pending release.

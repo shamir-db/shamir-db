@@ -22,7 +22,7 @@ use shamir_sync::format_stamp::{decode, FormatStamp, STAMP_FILE_NAME};
 use shamir_test_diag::FlakeGuard;
 
 use crate::backup::backup;
-use crate::restore::{restore, RestoreError};
+use crate::restore::{audit_details, restore, RestoreError, RestoreReport};
 use crate::server_meta::ServerMetaStore;
 use crate::sync::durability::backup::restore::restore_with_probe;
 
@@ -910,4 +910,22 @@ fn restore_pre_stamp_snapshot_leaves_dir_stampless() {
             .exists(),
         "no stamp written by restore"
     );
+}
+
+/// The entry counts the accounts put into quarantine, which can be more than
+/// the accounts whose sessions the restore ended.
+#[test]
+fn restore_audit_details_count_the_quarantined_accounts() {
+    let report = RestoreReport {
+        files_restored: 7,
+        bytes_restored: 70,
+        users_invalidated: 1,
+        users_quarantined: 2,
+        pre_restore_backup: None,
+        excluded_repositories: Vec::new(),
+    };
+    let details = audit_details(Path::new("snapshots/20260101_000000"), &report);
+    assert_eq!(details.snapshot, "20260101_000000");
+    assert_eq!(details.files_restored, 7);
+    assert_eq!(details.users_quarantined, 2);
 }

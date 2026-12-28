@@ -39,6 +39,8 @@ pub struct CopyPassResult {
     pub files: Vec<CopiedFile>,
     pub changed_files: u64,
     pub missing_files: u64,
+    /// Files whose copy never agreed with the source in this pass.
+    pub unsettled_files: u64,
 }
 
 /// Copy failures. Sharing violations exhausted after the bounded retry

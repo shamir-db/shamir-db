@@ -44,7 +44,9 @@ use super::super::failure_injection_tests::{
     assert_source_untouched, run, snapshot_dir, write_file, Fixture, InjectPort,
 };
 use crate::sync::durability::backup::online::copy_engine::test_seams::{self, SeamGuard};
-use crate::sync::durability::backup::online::copy_engine::{run_copy_pass, CopyError, CopyOptions};
+use crate::sync::durability::backup::online::copy_engine::{
+    hash_file, run_copy_pass, run_data_dir_copy_pass, CopyError, CopyOptions,
+};
 use crate::sync::durability::backup::online::progress::{BackupProgress, BackupStage, CancelFlag};
 use crate::sync::durability::backup::online::protocol::{OnlineBackupError, OnlineBackupFailure};
 use crate::sync::durability::backup::verify_manifest;
@@ -371,6 +373,51 @@ fn a_file_unsettled_in_the_live_pass_is_settled_by_the_sealed_one() {
         fs::read(report.dest_dir.join("repos/alpha/store.bin")).expect("copied store"),
         fs::read(&busy).expect("source store")
     );
+}
+
+/// An audit log that grows during its capture is captured again; the pass that
+/// defines the snapshot never describes bytes it did not copy.
+#[test]
+fn an_unsettled_audit_log_is_captured_again_or_refused() {
+    // (hashes forced to disagree, pass defines the snapshot, pass succeeds)
+    for (forced, defines_snapshot, succeeds) in [
+        (3, true, true),
+        (usize::MAX, true, false),
+        (usize::MAX, false, true),
+    ] {
+        let source = TempDir::new().expect("source temp dir");
+        let to = TempDir::new().expect("destination temp dir");
+        let log = source.path().join("audit.log");
+        write_file(&log, b"one audit record\n");
+        let hashes = AtomicUsize::new(0);
+        let busy = log.clone();
+        let seam: SeamGuard = test_seams::set_hash_file(Box::new(move |path| {
+            (path == busy && hashes.fetch_add(1, Ordering::SeqCst) < forced)
+                .then(|| Ok(("ff".repeat(32), 1)))
+        }));
+        let result = run_data_dir_copy_pass(
+            source.path(),
+            to.path(),
+            &[],
+            defines_snapshot,
+            &CancelFlag::default(),
+            &CopyOptions::default(),
+        );
+        drop(seam);
+        if !succeeds {
+            assert!(
+                matches!(result, Err(CopyError::AuditFilesUnstable { .. })),
+                "{result:?}"
+            );
+            continue;
+        }
+        let result = result.expect("the pass goes on");
+        if defines_snapshot {
+            let copied = hash_file(&to.path().join("audit.log")).expect("copied log");
+            assert_eq!(result.files.len(), 1);
+            assert_eq!(result.files[0].sha256, copied.0);
+        }
+    }
 }
 
 /// Persistent source-side re-pass mismatch is refused at Sealing with a

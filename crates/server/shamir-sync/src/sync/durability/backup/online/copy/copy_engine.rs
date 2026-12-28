@@ -509,7 +509,7 @@ pub(super) fn run_data_dir_copy_pass(
             dest_root,
             &PassRules {
                 audit_files: AuditFiles::Only,
-                // An unsettled log is captured again by the next round.
+                // The next round captures an unsettled log again.
                 defines_snapshot: false,
                 ..rules
             },
@@ -527,7 +527,8 @@ pub(super) fn run_data_dir_copy_pass(
             .collect();
         result.changed_files += audit.changed_files;
         result.missing_files += audit.missing_files;
-        if audit_capture_is_stable(source_root, &audit, cancel)? {
+        let settled = audit.unsettled_files == 0 || !defines_snapshot;
+        if settled && audit_capture_is_stable(source_root, &audit, cancel)? {
             let current_active_present =
                 audit.files.iter().any(|file| file.rel_path == "audit.log");
             let saw_new_archive = previous_stable_archives.as_ref().is_some_and(|previous| {
@@ -873,6 +874,7 @@ fn run_copy_pass_inner(
     // no copy race on that branch, and step-F self-verification still
     // re-hashes the actual destination.
     let mut files = Vec::with_capacity(copied.len());
+    let mut unsettled_files = 0u64;
     for (rel_slash, source_path, dest_path, copy_hash, copy_size, preverified) in copied {
         if let Some(gate) = gate {
             gate.check(cancel)?;
@@ -908,17 +910,15 @@ fn run_copy_pass_inner(
                     rules.audit_files == AuditFiles::Only,
                     rules.defines_snapshot,
                 )?;
-                let Some(settled) = recopied else {
-                    // The source vanished between its copy and this
-                    // corrective copy: in the audit chain phase that
-                    // rotation renamed the active log into a NEW archive,
-                    // which the pass's stability check re-lists and the
-                    // next round captures, so the file is MISSING from
-                    // this round, not a failure.
+                let Some((hash, size, settled)) = recopied else {
+                    // The audit log vanished before its corrective copy: a
+                    // rotation renamed it into a NEW archive, which the next
+                    // round captures. MISSING from this round, not a failure.
                     missing_files += 1;
                     continue;
                 };
-                settled
+                unsettled_files += u64::from(!settled);
+                (hash, size)
             }
         };
         #[cfg(test)]
@@ -933,6 +933,7 @@ fn run_copy_pass_inner(
         files,
         changed_files,
         missing_files,
+        unsettled_files,
     })
 }
 
@@ -940,7 +941,7 @@ fn run_copy_pass_inner(
 /// the hash of its copy: copy it again and hash the source again, at most
 /// twice, accepting the copy once the two agree. Persistent disagreement in
 /// the pass that defines the snapshot is a typed refusal naming the file;
-/// elsewhere the last source digest is returned and a later pass copies again.
+/// elsewhere the last source digest is returned as not settled (`false`).
 ///
 /// `tolerate_vanished` is set ONLY for the audit chain phase
 /// (`AuditFiles::Only`): there a source that vanished before the corrective
@@ -956,7 +957,7 @@ fn recopy_until_stable(
     gate: Option<&SealGate>,
     tolerate_vanished: bool,
     defines_snapshot: bool,
-) -> Result<Option<(String, u64)>, CopyError> {
+) -> Result<Option<(String, u64, bool)>, CopyError> {
     let mut last = None;
     for _ in 0..2 {
         let recopy = match copy_with_retry(source_path, dest_path, cancel, options, gate) {
@@ -986,9 +987,9 @@ fn recopy_until_stable(
         };
         let matches_copy = rehash.0 == recopy.0 && rehash.1 == recopy.1;
         if matches_copy {
-            return Ok(Some(rehash));
+            return Ok(Some((rehash.0, rehash.1, true)));
         }
-        last = Some(rehash);
+        last = Some((rehash.0, rehash.1, false));
     }
     if defines_snapshot {
         return Err(CopyError::SourceChanged {
