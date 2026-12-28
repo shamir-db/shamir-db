@@ -686,7 +686,8 @@ W и R, где W — завершённый префикс, а R — непре�
 
 `durability.replication_serve` задаётся как серверный default (блок
 `durability`, `deny_unknown_fields`) и как per-repository override
-(`CREATE`/`ALTER REPO` `durability`). Режимы:
+(`CREATE`/`ALTER REPO` `durability`). `ALTER` меняет только переданные
+поля; если репозиторий требует переоткрытия, операция отклоняется. Режимы:
 
 - `durable` (DEFAULT): отдача ограничена `min(confirmed, W, R)`, где
   R — непрерывный префикс recoverability (WAL fsync coverage).
@@ -699,39 +700,33 @@ W и R, где W — завершённый префикс, а R — непре�
 
 Модель lifecycle/epoch под `completed_reseed`:
 
-1. До первой speculative страницы пишется и сбрасывается durable lifecycle
-   record `Armed` (per-repo, в `__tx__` info store; атомарный fast path
-   избавляет от его повторного чтения в каждом pull).
+1. До первого fast pull (даже пустого) пишется и сбрасывается durable lifecycle
+   record `Armed`, если он ещё не `Armed` (per-repo, в `__tx__` info store).
 2. Чистая остановка (admission stopped, writes settled, durable data/WAL,
    journal horizon через `record_clean_horizon`, allocation evidence)
-   пишет сертификат `Clean` ПОСЛЕ того, как всё это зафиксировано. Под
-   `durable` shutdown ничего не пишет.
-3. При открытии под `completed_reseed` запись `Armed` без более позднего
-   `Clean` = unclean restart: recovery завершается приватно, затем
-   `history_epoch` инкрементируется durably (checked add; неудачный
-   bump/flush БЛОКИРУЕТ admission, overflow тоже), старая replication
-   continuity инвалидируется (lineage остаётся STABLE — двигается только
-   epoch), после чего service допускается. Это стоит reseed, даже если
-   WAL-байты пережили сбой — консервативно by design.
-4. Fencing (PR7): каждая subscription/bookmark привязана к lineage+epoch
-   (fence выполняется на Hello и перед каждым Pull, до любого
-   decode/apply). Follower со старым epoch в bookmark получает отказ;
-   supervisor помечает подписку `resync_required` (counter
-   `shamir_repl_resync_required_total`) и она остаётся в карантине: установка
-   replacement seed в ОТДЕЛЬНЫЙ каталог старый карантин НЕ снимает — старые
-   назначения освобождает только явный подтверждённый отказ от подписки
-   (`DROP` с `confirm_quarantine`), если их не держит другая подписка.
-   Legacy peers без
-   lineage/epoch identity
-   отвергаются (`MissingIdentity`), fail-closed.
-5. Переключение `durable` → `completed_reseed` при существующей записи
-   `Armed` безопасно: следующий fast-mode open видит Armed-without-Clean
-   и делает bump один раз. Обратное переключение не стирает `Armed`; под
-   `durable` он инертен.
-6. In-memory и hybrid: ничего не переживает рестарт (identity store
-   RAM-backed — каждый reopen, чистый или нет, выпускает новую
-   incarnation/new lineage); для репликации такие репозитории
-   обслуживаются только с явным `completed_reseed`.
+   пишет сертификат `Clean` ПОСЛЕ того, как всё это зафиксировано. Durable
+   shutdown записывает horizon, но не пишет `Clean`.
+3. При каждом recovery с записью `Armed` (включая `durable`) recovery
+   завершается приватно, затем `history_epoch` инкрементируется durably
+   (checked add; неудачный bump/flush БЛОКИРУЕТ admission, overflow тоже),
+   старая replication continuity инвалидируется (lineage остаётся STABLE —
+   двигается только epoch), после чего service допускается. Сам bump не
+   очищает `Armed`: повторные durable restarts повторяют bump, пока clean
+   `completed_reseed` shutdown не завершит lifecycle.
+4. Fencing (PR7): каждая subscription/bookmark привязана к lineage+epoch;
+   fence выполняется на Hello и на Pull RESPONSE до apply (не до decode).
+   Follower со старым epoch в bookmark получает отказ; supervisor помечает
+   подписку `resync_required` (counter `shamir_repl_resync_required_total`) и
+   она остаётся в карантине: установка replacement seed в ОТДЕЛЬНЫЙ каталог
+   старый карантин НЕ снимает — старые назначения освобождает только явный
+   подтверждённый отказ от подписки (`DROP` с `confirm_quarantine`), если их
+   не держит другая подписка. Первый unseeded peer без записанной identity
+   доверяет первой наблюдаемой identity. Legacy peers без lineage/epoch
+   identity отвергаются; supervisor переводит подписку в `resync_required`.
+5. Смена режима сама по себе не стирает `Armed` и не меняет epoch.
+6. In-memory и hybrid теряют записи и `__tx__` при рестарте, поэтому при
+   открытии получают новую lineage. Hybrid сохраняет конфигурацию таблиц и
+   interner.
 7. Карантин исключает обычные чтения (ordinary reads, PR8b): пока подписка
    в `resync_required`, чтения (get/query/scan, включая temporal
    AsOf/History) и локальные changefeed/journal pull покрытых репозиториев
@@ -745,45 +740,39 @@ W и R, где W — завершённый префикс, а R — непре�
    читаемыми. Порядок действий оператора: 1) увидеть карантин через
    status/list; 2) по желанию — `DROP` карантинной подписки только с явным
    подтверждением (`confirm_quarantine`; shell `--confirm-quarantine`):
-   ожидающий receipt безопасно завершается (его часть могла уже
-   сохраниться; если завершить не удалось, подписка НЕ удаляется —
-   устраните причину и повторите), затем репозиторий становится обычным и
-   доступным для записи,
-   устаревшие данные НЕ чинятся и provenance сеяного follower'а (receipt,
-   bookmark) не сохраняется; 3) восстановление заменой независимо от
-   этого шага: установить replacement
-   seed настоящим установщиком по runbook (`09-seed-recovery.md`) — в НОВЫЙ
-   каталог данных follower'а (установщик отклоняет существующую обычную
-   репозиторий/БД назначения — `check_seed_target` в `seed/catalogue.rs`) —
-   он создаёт СВЕЖУЮ paused-подписку с новым `seed_receipt` (без маркера);
-   4) `Resume` новой подписки; 5) первое чтение после этого успешно
-   (автоматического reseed нет). На healthy path стоимость — один
-   атомарный load на batch.
+   сначала `DROP` завершает ожидающий receipt. Если это не удалось,
+   подписка НЕ удаляется — устраните причину и повторите `DROP`. После
+   удаления, если нет других привязок,
+   репозиторий становится обычным и доступным для записи; устаревшие данные
+   НЕ чинятся и provenance сеяного follower'а (receipt, bookmark) не
+   сохраняется; 3) восстановление заменой независимо от этого шага:
+   установить replacement seed настоящим установщиком по runbook
+   (`09-seed-recovery.md`) — в НОВЫЙ каталог данных follower'а (установщик
+   отклоняет существующий обычный репозиторий/БД назначения —
+   `check_seed_target` в `seed/catalogue.rs`); имена БД и репозитория должны
+   совпадать с receipt. Для нового имени создаётся paused-подписка с
+   `seed_receipt`; 4) `Resume` проверяет seed и поддержку атомарных батчей
+   на уровне всего репозитория назначения (`unsupported_operation` у
+   hybrid). Автоматического reseed нет; успех первого чтения не гарантирован.
 
 `wal_commit` (`buffered|synced`) независим от `replication_serve`:
 запросная `durability` может УСИЛИТЬ подтверждение, но никогда не может
 ослабить serve-политику репозитория. WAL-less follower apply path
 сохраняет durable-floor-before-history ordering независимо от режима.
 
-Явная админ-установка `set_durability` с `wal_commit: synced` на
-in-memory/hybrid репозитории (нет persistent WAL) НЕ отвергается:
-`synced` игнорируется — тихое понижение до `buffered` через
-`for_wal_backend` с одним warn в лог на каждый open; `completed_reseed`
-на них разрешён (и обязателен явно при publication), `durable`
-разрешён на engine-уровне и проверяется при publication time.
+Для публикации resolved ephemeral repo effective `completed_reseed`
+обязателен (достаточно серверного default); иначе клиент получает
+`resync_required`. `set_durability` с
+`wal_commit: synced` на in-memory/hybrid (нет persistent WAL) не отвергается:
+`synced` игнорируется: effective tier — `buffered`; `durable` допустим на
+engine-уровне, но проверяется при publication.
 
-Стоимость (hot path): commit path не изменён; serve path добавляет один
-атомарный load policy/mode на каждую replication page read и, при первом
-speculative pull после открытия, одну запись Armed в store с flush;
-unclean-open epoch bump — это одна запись metadata-ключа + flush на
-recovery path, никогда на commit path.
-
-Наблюдаемость: `DESCRIBE REPO` теперь несёт `durability` (effective,
-включая `replication_serve`), `durability_override`, `lineage_id` (hex) и
+Наблюдаемость: `DESCRIBE REPO` несёт `durability` (effective, включая
+`replication_serve`), `durability_override`, `lineage_id` (hex) и
 `history_epoch`; gauges `shamir_replication_serve` (effective mode),
-`shamir_replication_served_bound`, `shamir_wal_watermark_w` и новый
-counter `shamir_repo_history_epoch_bumps_total` (плюс существующие
-counters identity-mismatch и новый resync-required).
+`shamir_replication_served_bound`, `shamir_wal_watermark_w` и counter
+`shamir_repo_history_epoch_bumps_total` (плюс identity-mismatch и
+resync-required counters).
 
 В текущем exporter все durability series имеют **только labels `db` и `repo`**.
 Источники принадлежат конкретному repo и его WAL; clones разделяют одно
@@ -798,13 +787,13 @@ file/uninitialized) семплируются при scrape, без открыт�
 **span W − R**, не количество sparse coverage entries.
 `shamir_wal_first_pending_version` — R + 1 при ненулевом span, иначе 0;
 `shamir_wal_first_pending_age_ns` — нижняя оценка возраста с первого
-наблюдения этой позиции scrape, **не** время allocation/commit. Смена
-первой uncovered позиции сбрасывает её observed age.
+наблюдения этой позиции; отсчёт начинается при первом snapshot, не
+обязательно при scrape. Смена первой uncovered позиции сбрасывает age.
 
 `shamir_wal_sync_now_calls` считает demands сразу при регистрации, включая
-already-covered и cancelled calls. `shamir_wal_sync_rounds` считает
-завершённые rounds; `shamir_wal_sync_coalesced` — demands, наблюдавшие
-активного worker до своего start (не calls − rounds и не размер очереди).
+already-covered и cancelled calls. `shamir_wal_sync_rounds` считает завершённые rounds, включая прямые Mem
+sync; `shamir_wal_sync_coalesced` — demands, наблюдавшие активного worker
+до своего start (не calls − rounds и не размер очереди).
 `shamir_wal_sync_errors` включает failed rounds и unwind/cancellation worker;
 `shamir_wal_sync_duration_ns` — cumulative время snapshot replay и sink sync,
 не только syscall fsync. Pending demands уже включены в calls.
@@ -813,9 +802,13 @@ already-covered и cancelled calls. `shamir_wal_sync_rounds` считает
 включая cancelled waits, **не latency histogram**.
 
 `shamir_wal_watermark_w`, `shamir_wal_recoverable_through` — текущие
-наблюдения initialized WAL; `shamir_replication_confirmed_bound` и
-`shamir_replication_served_bound` — последний pre-clamp/served sample pull
-этого repo. Разные gauges/counters не являются единым атомарным снимком
+наблюдения initialized WAL; `shamir_replication_confirmed_bound` — sample
+pull этого repo; `shamir_replication_served_bound` — served sample. В durable
+режиме confirmed gauge отражает target = max(page event versions, gap или
+0), либо `first.bound`, если событий нет. `first.bound = min(confirmed, W)`;
+served bound = min(target, R), возможно вычисленный до wait, не обязательно
+финальная выданная граница. Для completed_reseed обе границы равны
+`first.bound`. Разные gauges/counters не являются единым атомарным снимком
 и не заменяют fencing/coverage certificate. Counters экспортируются через
 `absolute`, поэтому повторный scrape не удваивает totals. При reopen или
 замене repo с теми же labels source totals сбрасываются, но recorder хранит
@@ -824,65 +817,77 @@ recorder). Старые labelled series могут оставаться посл
 
 ### Валидация при старте
 
-`Config::validate()` проверяет: `kdf_defaults` (и per-listener override) не
-ниже floor'ов spec §3.7.2; `argon2_concurrent_max` ∈ 1..=1024;
-`auth_init_rate_per_second` ∈ 1..=100000; `listeners` не пуст и каждый
-валиден (адрес, `path` для ws, `browser_origin_allowlist` для
-browser-профиля, `plain` — только loopback); лимиты курсоров ≥ 1;
-`max_inflight_response_bytes` ≥ 2 × `max_result_size_bytes`; query limits
-не превышают CEILING (нулевые значения — только где имеют смысл). `data_dir`
-создаётся, а отсутствующие cert/key генерируются (self-signed) при старте.
-Ошибка → процесс не стартует.
+`Config::validate()` проверяет: `kdf_defaults` и per-listener override
+(memory_kb 19456..262144, time 2..8, parallelism 1..8, argon2_version
+`0x13`); `argon2_concurrent_max` ∈ 1..=1024; `auth_init_rate_per_second` ∈
+1..=100000; ненулевые `security.connection.auth_init_timeout_ms`,
+`security.tx.max_tx_bytes`, `logging.flush_interval_ms` и
+`security.query_limits.max_in_flight_requests_per_session`; query limits не
+выше CEILING (ноль допустим только для nesting/dependency depth и offset).
+Нужен хотя бы один listener. Для unix обязателен `plain` и корректный IPC
+endpoint; для TCP `plain` разрешён только на loopback. WS с `plain` на
+loopback и TCP с `tls_no_export` проходят валидацию, но при запуске сервер
+пропускает такой listener с предупреждением и не открывает порт. Путь WS начинается
+с `/`. QUIC не допускает `plain`; для QUIC с `tls_no_export` не указывайте
+`path` (путь фиксирован). Для WS/QUIC с `tls_no_export` обязателен непустой
+`browser_origin_allowlist`. При старте создаётся `data_dir`. Если оба файла
+cert/key отсутствуют, создаётся самоподписанная пара. Если отсутствует
+только один, запуск отклоняется.
 
-В `browser_origin_allowlist` отклоняются `http://` с не-loopback хостом и
-wildcard над доменом верхнего уровня (`https://*.com`). `http://` с loopback
-хостом и остальные wildcard принимаются с одним предупреждением при старте
-(TRANSPORT_WS §9.3).
+В `browser_origin_allowlist` указывайте origin HTTP(S) без пути. HTTP
+допустим только для loopback, с предупреждением. `*.` заменяет ровно одну
+метку; wildcard над однословным суффиксом (`https://*.com`) запрещён, кроме
+localhost/local/internal/test. Для HTTPS wildcard вне loopback выдаётся
+предупреждение на каждую запись.
 
-`security.query_limits.max_inflight_response_bytes` (RI-15). Если ключ опущен, бюджет равен 256 MiB.
-Конечный бюджет должен быть не меньше удвоенного `max_result_size_bytes`: ответ одной сессии
-может занять целый максимальный ответ (её половину бюджета), а вторая половина
-должна оставаться доступной для параллельного запроса. Если бюджет явно задан `null`, он не ограничивает суммарный размер одновременно висящих в памяти ответов;
-`max_result_size_bytes` остаётся оценкой резерва для батчей, при
-`enforce_result_size: true` также ограничивает накопленные материализованные
-байты до commit, и сохраняет жёсткий байтовый cap для страниц курсоров.
+`security.query_limits.max_inflight_response_bytes` (RI-15). Если ключ
+опущен, бюджет равен 256 MiB; конечный бюджет не меньше удвоенного
+`max_result_size_bytes`. `null` снимает общий лимит удерживаемых ответов;
+`max_result_size_bytes` остаётся оценкой резерва, при
+`enforce_result_size: true` ограничивает материализованные байты до commit
+и остаётся жёстким cap страниц курсоров.
 
-Резерв берётся до выполнения и зависит от батча. Батч только из чтений начинает
-с 64 KiB (или с меньшего `max_result_size`) и добирает по мере накопления
-результата. Батч с любой записью — в том числе вложенной в `for_each` — а также
-любой батч при `enforce_result_size: false` резервирует весь свой
-`max_result_size` сразу, поэтому для них действует прежняя оценка
-`max_inflight_response_bytes / max_result_size_bytes` одновременных батчей.
-Добор не ждёт: читающий батч, которому не хватило бюджета, получает
-`server_busy`, и его можно повторить (единственный держатель бюджета может выйти
-за cap). Пишущий батч за бюджет после начала выполнения не отклоняется: его
-добранные байты только учитываются, поэтому занятый объём может временно
-превысить cap.
+Для обычного batch с конечным бюджетом резерв —
+`min(server max_result_size, caller max_result_size + 512)`. Read batch
+начинает с min(резерва, 64 KiB); batch с записью или
+`enforce_result_size: false` резервирует весь лимит. На сессию приходится
+половина конечного бюджета. Добор для чтения не ждёт: если не хватает общего бюджета или доли сессии,
+возвращается `server_busy`. Запись даже внутри `for_each` требует полного
+резерва.
 
-Запрос ждёт места в бюджете не дольше 30 секунд. Если место не освободилось, он
-получает `server_busy`; ничего из него не выполнено, его можно повторить. Ответ
-держит свою долю бюджета, пока не записан клиенту. На запись одного ответа
-отводится 30 секунд и ещё время из расчёта 128 KiB/s; клиента, который за этот
-срок не прочитал ответ, сервер отключает, и доля возвращается.
+Обычный encoded reply больше `min(caller, server)` `max_result_size`
+возвращает `result_too_large`, даже при `enforce_result_size: false`; это
+может произойти после выполнения. Не повторяйте запись вслепую.
+
+Запрос ждёт места в бюджете не дольше 30 секунд; если место не освободилось,
+получает `server_busy` до выполнения. Ответ держит долю бюджета до записи.
+Writer deadline относится к записи frame: 30 секунд плюс время из расчёта
+128 KiB/s; по тайм-ауту сервер отключает клиента и освобождает резерв.
 
 `security.cursors.*` (FG-5b — результирующие курсоры `CreateCursor`/
 `FetchNext`/`CancelCursor`):
 - `idle_timeout_secs` (default **60**) — сколько секунд курсор может
-  простоять без `FetchNext`, прежде чем фоновый reaper его закроет
-  (освобождая закреплённый MVCC snapshot). `0` отклоняется при старте —
-  нулевой idle-timeout закрыл бы почти любой курсор мгновенно.
-- `max_lifetime_secs` (default **600**) — общий срок жизни курсора, как бы
-  часто его ни читали; затем `cursor_expired`. `0` отклоняется при старте.
-  Запрос курсора и одна подписка — не больше 256 KiB (подписка — до 64
-  источников), в одном запросе — до 64 разных шаблонов `regex`/`like`
-  суммарно 128 KiB.
-- `max_cursors_per_session` (default **16**) — сколько курсоров может быть
-  одновременно открыто в рамках одной сессии; `CreateCursor` сверх лимита
-  возвращает `cursor_limit_exceeded`. `0` отклоняется при старте — это
-  сделало бы `CreateCursor` невозможным вообще.
+  простоять без `FetchNext`, прежде чем reaper закроет его и освободит
+  snapshot. Reaper пропускает in-flight курсоры. `0` отклоняется.
+- `max_lifetime_secs` (default **600**) — общий срок жизни курсора;
+  ноль отклоняется при старте. Истёкший cursor возвращает `cursor_expired`,
+  пока tombstone сохранён,
+  затем `cursor_not_found`. После кодирования запрос курсора и отдельно одна
+  подписка занимают не более 256 KiB каждый; в подписке до 64 источников.
+  На запрос до 64 разных шаблонов `regex`/`like` (вид + текст), до 64 KiB
+  каждый и 128 KiB суммарно.
+- `max_cursors_per_session` (default **16**) — число одновременно открытых
+  курсоров; сверх лимита `CreateCursor` возвращает `cursor_limit_exceeded`.
+  `0` отклоняется.
 - `max_cursor_page_size` (default **10000**) — верхняя граница `page_size`
-  для `CreateCursor`/`FetchNext`; запрос выше границы отклоняется целиком
-  (не обрезается молча). `0` отклоняется при старте по той же причине.
+  для `CreateCursor`/`FetchNext`; выше — ошибка, не обрезка. Ноль в
+  конфигурации отклоняется при старте. При явном `page_size` вне диапазона
+  `1..=max_cursor_page_size` возвращается `validation`; такой
+  `FetchNext` не закрывает курсор. Если размер закодированной страницы
+  превышает `max_result_size_bytes`, клиент получает `cursor_page_too_large`.
+  Позиция курсора не меняется: повторите `FetchNext` с меньшим `page_size`.
+
+`CreateCursor` поддерживает только `Latest`, без `with_version` и `explain`.
 
 ## 3. Observability: `/healthz`, `/readyz`, `/metrics`, `/info`
 
