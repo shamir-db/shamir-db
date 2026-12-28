@@ -2877,7 +2877,8 @@ CI копирует эту фикстуру, проверяет штамп, за
 он хранит логическую схему и выбранное состояние одной базы в каноническом
 named-MessagePack стриме с контрольными суммами. Это плоскость для переноса
 между машинами и для fallback «старый бинарник export → новый бинарник import»,
-когда in-place format migration невозможна. История, удалённые записи,
+когда in-place format migration невозможна и новый импортёр поддерживает
+формат и содержимое дампа. История, удалённые записи,
 replication-конфигурация (`profiles`/`publications`/`subscriptions`) и
 учётные данные сервера не переносятся. Сами записи могут содержать секреты.
 Импортированная база получает новую, независимую lineage.
@@ -2896,7 +2897,7 @@ replication-конфигурация (`profiles`/`publications`/`subscriptions`)
 конфигурации тоже нет. Содержимое буфера пересоздаётся при импорте. `ttl_ms` — настройка буфера, а не срок жизни
 записи: per-record expiry в системе нет, сроки не переводятся и записи как
 «истёкшие» не отбрасываются. Поле `buffer_settings` появляется в дампе, только
-когда одного `ttl_ms` недостаточно; дамп без него читают и прежние версии.
+когда одного `ttl_ms` недостаточно; без него сохраняется прежнее кодирование буфера.
 
 **Retention.** Политика хранения истории таблицы переносится в её конфигурации и
 задаётся на цели до загрузки записей; у таблицы без заданной политики поля в
@@ -2988,8 +2989,7 @@ grant. Уже существующие chown/chgrp работают с импо�
 
 ### Настройки доступа: что переносится
 
-Переносятся, восстанавливаются, проверяются после загрузки и перечисляются в
-итоговой строке `logical-import` (`access settings [...]`):
+Переносятся, восстанавливаются и проверяются после загрузки:
 
 * владелец и mode базы, каждого repository и каждой таблицы из области дампа;
 * записи `root://`, `fn://` и `compiler://`, изменённые через
@@ -2997,6 +2997,10 @@ grant. Уже существующие chown/chgrp работают с импо�
   только через встраиваемый API). Они серверные и входят в дамп любой базы, в том
   числе суженный `--repo`/`--table`; нетронутые записи не переносятся, действуют
   значения по умолчанию.
+
+В итоговой строке `logical-import` список `access settings [...]` показывает
+только перенесённые `root://`, `fn://` и `compiler://`. Пустой список не означает,
+что владельцы и mode базы, репозиториев и таблиц не восстановлены.
 
 Настройка, которую нельзя восстановить как есть (группа, `root://` с владельцем
 без бита execute, mode больше `7777`, повтор записи), — отказ импорта в preflight,
@@ -3010,10 +3014,12 @@ superuser-флаги (владельцы идут как disabled identity, ос
 время создания и identity базы, счётчик id групп. Журнал миграций схемы:
 live-экспорт отказывает, офлайн-экспорт не переносит его и пишет об этом в лог.
 
-Импортируйте той же или более новой версией: более ранняя не восстанавливает
-`root://` и mode (всё создаётся как `0700`) и отклоняет дамп с `fn://`,
-`compiler://`, политикой retention таблицы или `buffer_settings`. Повторный `logical-import` в каталог, опубликованный такой
-версией, отклоняется как не совпадающий с артефактом.
+Импортируйте той же или более новой совместимой версией. Старый импортёр
+до поддержки настроек доступа не восстанавливает `root://` и mode (создаёт
+объекты с `0700`) и отклоняет дамп с `fn://` или `compiler://`. Импортёры без
+поддержки retention или `buffer_settings` отклоняют дампы с этими полями.
+При повторе современный импортёр откажет, если настройки цели отличаются
+от артефакта.
 
 ### Шифрование дампа и онлайн-экспорта своими средствами
 
@@ -3070,24 +3076,25 @@ Fail-closed: неподдерживаемое содержимое вызыва�
 
 ### Ограничения и бюджеты
 
-Это бюджеты (format limits), а не измеренные результаты — больших датасетов
-acceptance не прогонялся. Фрейм ≤ 16 MiB, агрегированные метаданные ≤ 64 MiB,
+Это ограничения формата, не результаты измерений. Фрейм ≤ 16 MiB, агрегированные метаданные ≤ 64 MiB,
 артефакт ≤ 1 TiB (файловый preflight отвергает превышение до чтения), глубина
 вложенности 64, до 65 536 элементов на контейнер (один `List`/`Set`/`Map` или
 инвентарь секции). Дополнительные scope-лимиты: 8 MiB суммарно на кодирование выбранных
 определений базы, репозиториев и таблиц, до 4096 ACL и identity, до 1024 байт на логическое имя,
 2048 узлов / 512 KiB на запись (ключ/бинарные байты), 1 MiB на сортировочную
-запись. Целевые бюджеты CI (не measurements): 64 MiB датасет — export/import/verify
-≤ 60 s, index build/validation ≤ 180 s; 1 GiB — ≤ 600 s; incremental RSS
-≤ 256 MiB над baseline открытой базы.
+запись. Бюджеты проверок CI для 64 MiB: export и verify — по 60 с,
+import вместе с валидацией — 240 с. Для 1 GiB — по 600 с на операцию
+(при `SHAMIR_LOGICAL_DUMP_LARGE=1`). Это не гарантия времени или RSS.
 
 ### Lock, stage и восстановление после сбоя (import)
 
 Всё держится **рядом с целью**, не внутри неё — публикация это один same-volume
 rename на отсутствующее имя:
 
-* `<target>.import.lock` — эксклюзивный create-new lock, берётся **до** осмотра
-  цели и держится весь запуск. Существующий lock (конкурентный или от
+* `<target>.import.lock` — эксклюзивный create-new lock. Драйвер берёт его
+  до своих проверок цели и держит до возврата. На Unix CLI под root ещё
+  до этого осматривает путь и содержимое цели для выбора учётной записи.
+  Существующий lock (конкурентный или от
   сбойнувшей попытки) — типизированный отказ. Снимай его только убедившись,
   что процесс-владелец мёртв; не обходи проверку.
 * `<parent>/.logical-import-<target-digest>-<random>/` — этапный каталог
@@ -3121,7 +3128,8 @@ transient sharing-ошибки допускают ограниченный по�
 **только** при совпадении digest и всех effective options **и** при
 прохождении integrity check (читаемый format stamp, движок переоткрывается,
 проверяются определения, права, число и сводный digest записей по таблицам).
-Любое несовпадение — типизированный отказ; перезаписи нет. Непустая цель без receipt'а или с повреждённым receipt'ом —
+Любое несовпадение — типизированный отказ; перезаписи нет.
+Непустая цель без receipt'а или с повреждённым receipt'ом —
 отказ, а не «переимпорт». Обычная цель для повторной попытки — crash/power-loss
 после публикации, но до того, как успех был сообщён оператору.
 
@@ -3189,9 +3197,11 @@ owner-private каталогу артефактов:
 
 **Maintenance gate.** Runner заранее прогревает
 выбранную область, затем общий gate дожидается уже допущенных изменений и
-ставит в очередь новые записи, DDL, изменения идентичностей и ACL, применение
-репликации и обслуживание, меняющее состояние. Чтения продолжаются, но
-холодное открытие, требующее допуска на запись, ждёт освобождения gate.
+задерживает записи, DDL, изменения идентичностей и ACL и применение репликации.
+Очередь записей ограничена: при перегрузке возможен `server_busy`. Фоновое
+обслуживание может пропустить запуск, а запуск backup — получить отказ.
+Чтения продолжаются, но холодное открытие, требующее допуска на запись,
+ждёт освобождения gate.
 На drain и работу writer действует общий дедлайн **590 с** внутри потолка
 **600 с**. При исчерпании бюджета задание сворачивается с `timed_out`,
 если артефакт ещё не опубликован. Синхронный системный вызов нельзя прервать:
@@ -3281,7 +3291,6 @@ shamir-server shell --profile prod --secret-prompt -- export online start billin
 | `online_export_not_found` | У этой сессии на этой базе нет видимого задания (status/cancel). |
 | `online_export_unavailable` | Запуск отключён при настроенном корне либо транспорт не позволяет привязать отмену к соединению. |
 | `server_shutting_down` | Сервер выключается; задание не принимается. |
-| `internal_error` | Невозможная ошибка кодирования ответа; деталей не несёт. |
 
 Для запущенного задания терминальные причины в статусе — замкнутый набор:
 `timed_out` (исчерпан бюджет времени), `unsupported_content`, `io` (ошибка I/O),
@@ -3307,24 +3316,15 @@ shamir-server shell --profile prod --secret-prompt -- export online start billin
 
 ## 9. Capacity planning
 
-Оценки ниже выведены из структур в коде, а не измерены — сверяй с `/metrics` своей инсталляции (источник: `docs/dev-artifacts/ops/CAPACITY_PLANNING.md`, частично устарел). Кратко:
+Измеряйте память процесса, сессий и соединений и задержки на своей нагрузке.
+Фиксированной оценки на сессию или соединение нет (см.
+`docs/dev-artifacts/ops/CAPACITY_PLANNING.md`).
 
 | Подсистема | Память |
 |---|---|
-| Idle процесс | ~50 MB |
-| Активная сессия | ~2 KB |
-| Активное соединение | ~8 KB |
 | Argon2id KDF working set (гейт создания пользователей, сервер) | `argon2_concurrent_max × kdf_defaults.memory_kb` КиБ до накладных расходов. Без явного лимита при параметрах базового профиля это 6 × 128 МиБ = 768 МиБ при `MemoryMax=4G` в поставляемом unit. Явное значение сохраняется. Это не гарантия, что RSS уложится в лимит службы. Пароли и task state ожидающих допущенных задач, стеки потоков-ожидателей, память процесса, bootstrap и bootstrap-token rotation, outbound SCRAM фолловера и SQL `argon2id` учитываются отдельно. |
-| Steady-state | `50 MB + sessions × 2 KB + connections × 8 KB` |
 
-10 000 сессий и 10 000 соединений → ~150 MB по этой оценке.
-
-| Операция | CPU |
-|---|---|
-| Argon2id KDF (сервер, только создание пользователей) | Зависит от `kdf_defaults` и оборудования |
-| TLS handshake | ~5 ms |
-| Post-auth request | ~20 µs |
-| Batch query (cold) | ~1 ms / query |
+Время Argon2id при создании пользователя зависит от `kdf_defaults` и оборудования.
 
 ## 10. Prometheus + Grafana
 
@@ -3420,8 +3420,9 @@ replication: {
 
 ## Что важно знать уже сейчас (дозированно)
 
-* **Один бинарник — все платформы.** `service install` генерирует
-  платформенный юнит автоматически. Не нужен отдельный пакет.
+* **Установка службы.** `service install` использует текущий бинарник:
+  systemd на Linux, launchd на macOS, rc.d на FreeBSD, NetBSD, OpenBSD и
+  DragonFly, служба на Windows. На остальных платформах команда отказывает.
 * **Observability включена по умолчанию** на `127.0.0.1:9090` (loopback).
   Отключается только явным `addr: ""`; публичный адрес требует
   `allow_public_metrics: true` и внешней аутентификации.
@@ -3432,14 +3433,15 @@ replication: {
   drain, W = allocation high-water и сохранённого J. При следующем старте
   cold reconciliation восстанавливает выводимые v3 journal events из
   сохранившегося WAL; совпадающие события остаются без изменений,
-  несовпадающие bytes и любые I/O/decode ошибки запрещают open. v3 entries
+  для старого события без идентификаторов инкарнаций таблиц сравнение идёт
+  без них. Несовпадение или ошибка чтения/декодирования запрещает open. v3 entries
   с event header, из которых не выводится событие, gap не создают. Для
   неизвестных legacy entries или версий с отсутствующими evidence может
   остаться минимальный консервативный gap; уже существующие gap не
   очищаются. Journal и recovery floor flush'ятся до продвижения J к H, а J
   сохраняется до serving. Поэтому сам unclean shutdown не означает
-  replication gap или reseed; OS reclaim'ает сокеты.
-  «Graceful shutdown — bounded» не следует понимать как исчерпывающее доказательство гонок остановки: конкретное поведенческое тестовое покрытие не доказывает все варианты гонок с уже выполняющимися задачами или все случаи сбоя обнаружения освобождения ресурсов.
+  replication gap или reseed. Дедлайн не гарантирует завершения всех задач
+  или немедленного освобождения сокетов.
 * **Single-instance guard.** Файловая блокировка (`fs4`) на `data_dir`.
   Два процесса на одних данных → второй не стартует.
 * **Logging — non-blocking.** Для stdout переполнение очереди
@@ -3447,11 +3449,10 @@ replication: {
 
 ## Schema rules: what is stored
 
-A rule is stored as it was sent, or refused with `bad_schema` before anything
-changes. This holds for `set_table_schema`, `add_schema_rule`, the `schema` of
-`create_table`, every client and the shell. What the server accepts, it
-enforces; a rule it could not enforce is refused. The message names the field
-and the constraint; over the network only the `Validation` fault code arrives.
+For `set_table_schema`, `add_schema_rule` and the `schema` of `create_table`,
+the server checks new rules before applying them. A constraint that does not
+fit the field type gives `bad_schema` with the field and constraint (on the
+wire: `Validation`). Clients and the shell can reject invalid input earlier.
 
 A constraint is accepted on these types only (`required`, `nullable` and
 `default` on every type):
@@ -3469,10 +3470,12 @@ A constraint is accepted on these types only (`required`, `nullable` and
 * A path, nested ones too, takes the constraints of its `type`. A union of types
   has no form: use `any`. Under `any` a constraint judges the values of its kind:
   `min` / `max` numbers (big integers included), lengths strings and containers,
-  `unsigned` integers. `format` refuses every value that is not a string.
+  `unsigned` integers. Missing fields are checked for `required`, nulls for
+  `nullable`. Only present, non-null values reach `format` and `scalar`.
+  `format` refuses non-strings.
 * A string has `min_len` / `max_len`; `min` / `max` on it are refused.
-* `scalar` calls a registered function per write; an unknown name refuses every
-  value.
+* `scalar` calls a registered function on the value. An unknown name or a
+  result other than `true` fails validation.
 * `compare` refuses a value it cannot order against the other field: an incompatible
   kind, a list or a map. Integers and floats can be compared. An absent field
   is not compared.
@@ -3492,7 +3495,9 @@ A constraint is accepted on these types only (`required`, `nullable` and
   its number of arguments, over scalar literals or other such calls. `$param`
   (a parameter lives in one request), `$expr` (not evaluated on a write),
   `$ref`, `$query`, `$cond` and a list holding an expression are refused.
-  A default applies to a top-level field.
+  A default fills a missing top-level field on insert, not an explicit null;
+  an insert with `on_conflict` stores the record as sent, without defaults.
+  If a computed default fails, the server logs a warning and skips it.
 * `min` and `max` are signed 64-bit integers or floats, not NaN. A bound holds
   whether the value is an integer or a float.
 * `compare.other` and `foreign_key.ref_field` name fields of the repository.
@@ -3502,8 +3507,10 @@ null, and a `default` without a stored form was dropped. The server does not
 change stored rules. At start it logs a warning naming the table and the field
 for every rule whose `one_of` holds null, and for every rule with a constraint,
 `one_of` or `default` it would refuse now, with the reason. Such a rule keeps
-working as before: a constraint that did not fit its type stays without effect,
-an empty `one_of` allows any value, a `$param` or `$expr` default is not applied.
+working as before: bounds and lengths that did not fit the type stay without
+effect, while `one_of` is compared whatever the type is, and a `format` on a
+field that is not a string refuses every value that is present; an empty
+`one_of` allows any value, a `$param` or `$expr` default is not applied.
 Two things are judged now that were skipped before: bounds on a big integer in
 an `any` field, and `compare` where either value is a big integer, a list or a
 map (except on a `list`, `map` or `set` field). Read the rule with
@@ -3514,8 +3521,10 @@ stores them.
 * A migration journaled before the upgrade resumes with such rules. A new one is
   refused before anything is journaled; so is an old migration file applied to a
   database that has not run it.
-* A replica takes the schema of its source as it is and names such rules when it
-  restarts. A restored copy behaves as the upgraded server does.
+* A replication seed carries the source schema, but its export refuses rules with
+  `foreign_key`, `references`, `default`, `transform`, `scalar`, `auto_now` or
+  `auto_now_add`. At restart the replica reports the rules of an earlier version,
+  as does a physically restored copy.
 * A logical import refuses an artifact that carries any schema.
 
 A stored `dec` or `set` rule is reported the same way and keeps refusing every
@@ -3534,10 +3543,11 @@ quote the digits in shell filters (an unquoted integer this large is refused).
 A comparison with a stored large integer uses the numeric value of the text.
 Writing the text stores a string.
 
-In TypeScript pass a `bigint`, not an unsafe `number`. `litU64` keeps it as a
-number in a direct record write and sends text in comparisons. Other operand
-positions (a `for_each` list, `$fn` argument, `$cond` branch or schema `default`)
-reject the oversized integer literal.
+In TypeScript pass a `bigint`, not an unsafe `number`. A direct record write
+stores `litU64` as a number. Inside a comparison it becomes decimal text,
+even in a nested `$fn` argument or `$cond` branch. Outside comparisons an
+oversized operand literal is refused, for example in a `for_each` list or a
+schema `default`.
 
 A filter whose bound is such a string can use a sorted index; it answers what a
 scan would.
