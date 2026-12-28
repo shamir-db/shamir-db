@@ -312,7 +312,7 @@ fn snapshot_walk(root: &Path, directory: &Path, output: &mut Vec<SnapshotEntry>)
         bytes: None,
         // NTFS updates directory times late; the listing records what appears
         // in or leaves the directory.
-        modified: std::time::UNIX_EPOCH,
+        modified: UNIX_EPOCH,
     });
     for entry in fs::read_dir(directory).expect("read snapshot directory") {
         let entry = entry.expect("read directory entry");
