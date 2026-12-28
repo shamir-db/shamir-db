@@ -3509,7 +3509,8 @@ order (`applied`: `id` / `ordinal` / `checksum` per entry) plus the durable
 catalogue only for the next migration. `apply_next` reads `status` first. It
 submits exactly one next ordinal with its expected predecessor, rejects drift,
 short sets, gaps, or unverifiable prefixes before APPLY, and returns
-`NothingToApply` when the verified local set is fully applied. For a fresh
+`NothingToApply` when the verified local set is fully applied and the fence is
+released; while it is held, the answer is `InDoubt` or `InProgress`. For a fresh
 apply, it uses the current `status.fence_generation`; resuming an unresolved
 run uses the matching `in_flight.fence_generation`.
 A server stopped after the last step was recorded but before the fence was
