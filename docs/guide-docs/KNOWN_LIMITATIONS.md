@@ -42,7 +42,7 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
 
 ## HTTP egress (`ctx.http_fetch`)
 
-`ctx.http_fetch` depends on the system `curl` binary being available in `PATH`. If it is missing, the gateway returns `NetGatewayError::Io` with operation `"egress unavailable: curl not found"` (`crates/engine/shamir-db/src/shamir_db/gateway/curl_gateway.rs`).
+`ctx.http_fetch` has a built-in HTTP/1.1 client: one connection per request, 30 seconds for the whole request, 16 MiB of response body and 1 MiB of response headers. Redirects are returned to the function, not followed; compressed bodies are not decoded; proxy environment variables are not read. HTTPS trusts the certificates of the operating system (`SSL_CERT_FILE` and `SSL_CERT_DIR` replace them); they are read once, so a new certificate authority needs a server restart. A host without any trusted certificates cannot use `https`.
 
 ## 1. Transactions
 
