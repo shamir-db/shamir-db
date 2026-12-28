@@ -327,6 +327,7 @@ fn synthetic_snapshot() -> IndexMetricsSnapshot {
         interner_high_water: 13,
         tables_known: 65,
         tables_truncated: true,
+        tables_skipped: 2,
         interner_repo_names: 12,
         interner_repo_logical_bytes: 2048,
         interner_repo_max_names: 15,
@@ -346,13 +347,13 @@ fn index_interner_export_renders_every_series_with_other_and_truncation() {
     let rendered = handle.render();
     // build: 3 kinds x (3 buckets + count + sum); rebuild: the torn regular
     // histogram is skipped, so 2 kinds x (3 buckets + count + sum); plus
-    // 1 named row + 1 (other) row + 6 interner gauges + 2 cardinality gauges
+    // 1 named row + 1 (other) row + 6 interner gauges + 3 cardinality gauges
     // + the 6 zero-touch process budget series.
     let samples: Vec<_> = rendered
         .lines()
         .filter(|line| !line.starts_with('#') && !line.is_empty())
         .collect();
-    assert_eq!(samples.len(), 41, "{rendered}");
+    assert_eq!(samples.len(), 42, "{rendered}");
 
     let entries = sample(
         &rendered,
@@ -386,7 +387,15 @@ fn index_interner_export_renders_every_series_with_other_and_truncation() {
         "shamir_export_tables_known",
         &["db=\"index_db\"", "repo=\"index_repo\""],
     );
+    assert_label_keys(known, &["db", "repo"]);
     assert!(known.ends_with(" 65"), "known tables: {known}");
+    let skipped = sample(
+        &rendered,
+        "shamir_export_tables_skipped",
+        &["db=\"index_db\"", "repo=\"index_repo\""],
+    );
+    assert_label_keys(skipped, &["db", "repo"]);
+    assert!(skipped.ends_with(" 2"), "skipped tables: {skipped}");
     for (metric, expected) in [
         ("shamir_interner_repo_names", 12),
         ("shamir_interner_repo_logical_bytes", 2048),
@@ -523,6 +532,7 @@ fn index_entries_labels_are_exact() {
         "shamir_interner_high_water",
         "shamir_export_tables_truncated",
         "shamir_export_tables_known",
+        "shamir_export_tables_skipped",
     ] {
         assert_label_keys(
             sample(&rendered, metric, &["db=\"index_db\""]),
@@ -745,30 +755,52 @@ async fn entries_gauge_equals_written_row_count() {
     assert!(entries.ends_with(" 5"), "five indexed rows: {rendered}");
 }
 
-/// 70 tables each with a regular index: only the 32 index rows with the
-/// highest record count (tie-break ascending table name) keep per-table
-/// labels; the remaining 38 aggregate into the single `table="(other)"`
-/// row, and the companion gauges report the true table count.
+#[tokio::test]
+async fn cold_tables_are_skipped_without_opening() {
+    let shamir = boot_testdb(vec![TableConfig::new("cold_a"), TableConfig::new("cold_b")]).await;
+    execute_batch(&shamir, &["k"], |b, scope| {
+        let op = ddl::create_index("cold_a_idx", "cold_a")
+            .field("k")
+            .build(scope)
+            .expect("create_index builder");
+        b.create_index("idx", op);
+    })
+    .await;
+    let db = shamir.get_db("testdb").expect("db");
+    let repo = db.get_repo("main").expect("repo");
+    assert!(repo.table_release_probes("cold_b").is_empty());
+    let rendered = exporter_render(&shamir).await;
+    assert!(repo.table_release_probes("cold_b").is_empty());
+    let row = sample(&rendered, "shamir_index_entries", &["index=\"cold_a_idx\""]);
+    assert!(row.ends_with(" 0"), "cold_a index: {row}");
+    for (metric, value) in [
+        ("shamir_export_tables_known", 2),
+        ("shamir_export_tables_skipped", 1),
+        ("shamir_export_tables_truncated", 0),
+    ] {
+        let line = sample(&rendered, metric, &["db=\"testdb\"", "repo=\"main\""]);
+        assert!(line.ends_with(&format!(" {value}")), "{metric}: {line}");
+    }
+}
+
+/// 33 open indexed tables prove truncation counts
+/// index rows: 32 keep labels, one folds into `(other)`, zero is skipped.
 #[tokio::test]
 async fn table_cap_aggregates_into_other_with_companion_gauges() {
-    let tables: Vec<TableConfig> = (0..70)
+    let tables: Vec<TableConfig> = (0..33)
         .map(|i| TableConfig::new(format!("t{i:02}")))
         .collect();
     let shamir = boot_testdb(tables).await;
-    // A batch is capped at 50 queries: create the indexes in chunks.
-    for chunk in (0..70).collect::<Vec<_>>().chunks(35) {
-        let chunk = chunk.to_vec();
-        execute_batch(&shamir, &["k"], |b, scope| {
-            for i in chunk {
-                let op = ddl::create_index(format!("idx_t{i:02}"), format!("t{i:02}"))
-                    .field("k")
-                    .build(scope)
-                    .expect("create_index builder");
-                b.create_index(format!("idx{i}"), op);
-            }
-        })
-        .await;
-    }
+    execute_batch(&shamir, &["k"], |b, scope| {
+        for i in 0..33 {
+            let op = ddl::create_index(format!("idx_t{i:02}"), format!("t{i:02}"))
+                .field("k")
+                .build(scope)
+                .expect("create_index builder");
+            b.create_index(format!("idx{i}"), op);
+        }
+    })
+    .await;
     let rendered = exporter_render(&shamir).await;
     let named: Vec<_> = rendered
         .lines()
@@ -779,29 +811,22 @@ async fn table_cap_aggregates_into_other_with_companion_gauges() {
     assert_eq!(
         named.len(),
         INDEX_INDEXES_CAP,
-        "index-label cap honored: {rendered}"
+        "index-row cap honored: {rendered}"
     );
-    let known = sample(
-        &rendered,
-        "shamir_export_tables_known",
-        &["db=\"testdb\"", "repo=\"main\""],
-    );
-    assert!(known.ends_with(" 70"), "all tables known: {rendered}");
-    let truncated = sample(
-        &rendered,
-        "shamir_export_tables_truncated",
-        &["db=\"testdb\"", "repo=\"main\""],
-    );
-    assert!(truncated.ends_with(" 1"), "truncation flagged: {rendered}");
+    for (metric, expected) in [
+        ("shamir_export_tables_known", 33),
+        ("shamir_export_tables_skipped", 0),
+        ("shamir_export_tables_truncated", 1),
+    ] {
+        let line = sample(&rendered, metric, &["db=\"testdb\"", "repo=\"main\""]);
+        assert!(line.ends_with(&format!(" {expected}")), "{metric}: {line}");
+    }
     let other = sample(
         &rendered,
         "shamir_index_entries",
         &["db=\"testdb\"", "repo=\"main\"", "table=\"(other)\""],
     );
-    assert!(
-        other.ends_with(" 0"),
-        "empty rows aggregate to zero: {other}"
-    );
+    assert!(other.ends_with(" 0"), "folded row total: {other}");
 }
 
 /// Export the live map, persisted mark and repository admission state.
