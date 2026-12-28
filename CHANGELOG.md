@@ -64,6 +64,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Backup on Windows: the snapshot and the destination directories the server creates
   admit only their owner, as on Unix; directories that already exist keep their rights.
 - Rust and TypeScript schema-migration clients retry the verified applied head once per explicit apply call while durable fence release is pending. Planning and matching unknown-outcome resolution remain read-only and report the pending release.
+- Replies of requests inside an interactive transaction count towards
+  `max_inflight_response_bytes` and the caller's `max_result_size`, as those of
+  `Execute` do. A request whose session ended before it started no longer runs.
 - Node binding: a batch reply with a skipped result carrying the
   `visibility_dependency_pending` marker on an unplanned slot failed with an
   encoding error instead of reaching the caller.
