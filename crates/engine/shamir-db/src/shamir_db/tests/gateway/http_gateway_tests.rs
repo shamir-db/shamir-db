@@ -4,13 +4,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use hyper::header::{HeaderMap, HeaderValue, HOST};
 use shamir_engine::function::{
     HttpRequest, HttpResponse, NetGateway, NetGatewayError, ResolvedPin,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
-use crate::shamir_db::http_gateway::{prepare_request, HttpNetGateway};
+use crate::shamir_db::http_gateway::{host_header, prepare_request, HttpNetGateway};
 
 const DEADLINE: Duration = Duration::from_secs(15);
 const EMPTY_OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
@@ -435,6 +436,29 @@ async fn a_host_header_other_than_the_url_is_refused() {
     })
     .await;
     assert_eq!(lines_with(&head, "host:").len(), 1, "{head}");
+}
+
+#[test]
+fn the_default_port_may_be_named_in_the_host_header() {
+    for (host, port, https, guest, sent) in [
+        ("a.test", 443, true, "a.test:443", Some("a.test")),
+        ("a.test", 443, true, "A.test", Some("a.test")),
+        ("a.test", 80, false, "a.test:80", Some("a.test")),
+        ("a.test", 8443, true, "a.test:8443", Some("a.test:8443")),
+        ("::1", 80, false, "[::1]", Some("[::1]")),
+        ("a.test", 8443, true, "a.test", None),
+        ("a.test", 443, true, "a.test:80", None),
+    ] {
+        let pin = ResolvedPin {
+            host: host.to_string(),
+            port,
+            pinned_ips: vec![],
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static(guest));
+        let result = host_header(&pin, https, &headers).ok();
+        assert_eq!(result, sent.map(HeaderValue::from_static), "{host} {guest}");
+    }
 }
 
 #[tokio::test]

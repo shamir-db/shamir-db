@@ -150,18 +150,34 @@ fn basic_authorization(userinfo: &str) -> Result<HeaderValue, String> {
 }
 
 /// `Host` value for the guarded host; the port only when it is not the default.
-fn host_header(pin: &ResolvedPin, https: bool) -> Result<HeaderValue, NetGatewayError> {
+///
+/// A guest's own `Host` must name the same host: another one behind the same
+/// address would bypass the allowlist.
+pub(crate) fn host_header(
+    pin: &ResolvedPin,
+    https: bool,
+    guest: &HeaderMap,
+) -> Result<HeaderValue, NetGatewayError> {
     let host = if pin.host.contains(':') {
         format!("[{}]", pin.host)
     } else {
         pin.host.clone()
     };
+    let with_port = format!("{host}:{}", pin.port);
     let default_port = if https { 443 } else { 80 };
-    let host = if pin.port == default_port {
-        host
-    } else {
-        format!("{host}:{}", pin.port)
+    let bare = (pin.port == default_port).then_some(host);
+    let same = |value: &HeaderValue| {
+        [Some(&with_port), bare.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|own| value.as_bytes().eq_ignore_ascii_case(own.as_bytes()))
     };
+    if !guest.get_all(header::HOST).iter().all(same) {
+        return Err(NetGatewayError::NotAllowed(
+            "egress: the Host header differs from the host of the url".to_string(),
+        ));
+    }
+    let host = bare.unwrap_or(with_port);
     HeaderValue::from_str(&host)
         .map_err(|_| NetGatewayError::Transport("egress: invalid host in url".to_string()))
 }
@@ -216,14 +232,7 @@ impl HttpNetGateway {
             mut headers,
             body,
         } = prepared;
-        // Another host behind the same address would bypass the allowlist.
-        let host = host_header(pin, https)?;
-        let same = |value: &HeaderValue| value.as_bytes().eq_ignore_ascii_case(host.as_bytes());
-        if !headers.get_all(header::HOST).iter().all(same) {
-            return Err(NetGatewayError::NotAllowed(
-                "egress: the Host header differs from the host of the url".to_string(),
-            ));
-        }
+        let host = host_header(pin, https, &headers)?;
         headers.insert(header::HOST, host);
         let mut request = Request::new(Full::new(body));
         *request.method_mut() = method;

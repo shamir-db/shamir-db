@@ -316,6 +316,7 @@ fn url_errors_never_quote_the_url() {
     for url in [
         "https://user:SECRET@api.example.com:99999/?token=SECRET",
         "https://user:pa/SECRET@api.example.com/",
+        "https://user:SECRET:1/x@api.example.com/",
         "api.example.com/v1?token=SECRET&next=https://cb.example/",
         "api.example.com/SECRET",
         "https://user:SECRET@[::1/",

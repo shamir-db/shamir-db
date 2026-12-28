@@ -313,6 +313,13 @@ pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, NetGatewayError> {
         }
     };
 
+    // Part of a password with an unescaped '/', or IPv6 without brackets.
+    if !host_port.starts_with('[') && host.contains(':') {
+        return Err(NetGatewayError::NotAllowed(
+            "egress: invalid host in URL".to_string(),
+        ));
+    }
+
     if host.is_empty() {
         return Err(NetGatewayError::NotAllowed(
             "egress: empty host in URL".to_string(),

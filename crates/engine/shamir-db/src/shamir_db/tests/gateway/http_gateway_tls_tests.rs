@@ -121,7 +121,7 @@ async fn https_with_a_certificate_of_another_host_is_refused() {
 }
 
 #[test]
-fn trusted_certificates_come_from_the_system_and_an_empty_store_is_retried() {
+fn a_configured_certificate_file_is_read_once_and_an_empty_one_is_retried() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("trusted.pem");
     std::fs::write(&store, "").unwrap();
@@ -155,4 +155,11 @@ fn trusted_certificates_come_from_the_system_and_an_empty_store_is_retried() {
         std::fs::remove_file(&store).unwrap();
         system_tls().await.expect("kept certificates");
     });
+}
+
+/// Linux may have no certificate package; these systems always have a store.
+#[cfg(any(windows, target_os = "macos"))]
+#[tokio::test]
+async fn the_store_of_the_operating_system_is_loaded() {
+    system_tls().await.expect("trusted certificates");
 }
