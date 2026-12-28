@@ -307,6 +307,7 @@ pub(crate) fn with_error(reply: TypedReplyDto, code: &str) -> TypedReplyDto {
     };
     status.error = Some(match code {
         "schema_migration_in_doubt" => SchemaMigrationErrorCode::SchemaMigrationInDoubt,
+        "schema_migration_in_progress" => SchemaMigrationErrorCode::SchemaMigrationInProgress,
         other => panic!("unknown schema-migration error label: {other}"),
     });
     TypedReplyDto::SchemaMigrationStatusResult(status)
