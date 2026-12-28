@@ -258,7 +258,7 @@ const described = ddl.describeRepo('archive');
 всегда передаёт retention десятичной строкой. TypeScript принимает
 положительные безопасные целые числа, `bigint` или канонические десятичные
 строки только в диапазоне `1..=u64::MAX`; значения выше `i64::MAX`
-нормализуются в текст. В ответе это всегда целые числа, в TypeScript — `bigint`.
+передаются точно: билдер приводит предел к `bigint`. В ответе это всегда целые числа, в TypeScript — `bigint`.
 Неизвестные поля и недопустимые значения
 enum отклоняются. Retention должен быть не меньше удвоенного effective WAL
 segment size. `replication_serve` принимает `durable` (default) и
