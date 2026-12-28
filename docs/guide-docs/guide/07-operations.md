@@ -898,7 +898,7 @@ Writer deadline относится к записи frame: 30 секунд плю
 curl http://127.0.0.1:9090/healthz   # → 200 OK "ok\n"
 curl http://127.0.0.1:9090/readyz     # → 200 (ready) или 503 (not yet)
 curl http://127.0.0.1:9090/metrics    # → Prometheus text format
-curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
+curl http://127.0.0.1:9090/info       # → msgpack: uptime_seconds, bound_addrs, ready, visibility_stalls
 ```
 
 ### `/healthz`
@@ -909,49 +909,48 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 ### `/readyz`
 
 `200 OK` — после того, как все listener'ы привязаны (accept loop
-запущен). `503 Service Unavailable` — до готовности. K8s readinessProbe.
+запущен). `503 Service Unavailable` — до готовности или пока слушатель помечен недоступным. Для readiness используйте `/readyz`: поле `ready` в `/info` отражает только завершение запуска.
 
-`/healthz` (200) и `/readyz` (503) отвечают уже во время загрузки и
-восстановления, так что долгое восстановление не выглядит как падение.
+При загрузке и восстановлении `/healthz` (200) и `/readyz` (503) уже доступны, если задан ненулевой порт и удалось запустить временный HTTP-сервер.
 
 ### `/metrics`
 
-`/metrics` требует рабочего Prometheus recorder; процессный recorder общий для одного процесса и устанавливается один раз. Если второй observability-enabled сервер в том же процессе не смог установить собственный recorder, он всё равно запускает listener с fallback без handle: его `/metrics` отвечает `503 Service Unavailable`, а не выдаёт метрики первого сервера.
+`/metrics` требует Prometheus recorder. Серверы одного процесса повторно используют установленный сервером handle: часть метрик общая. Если установить recorder не удалось и handle нет, HTTP-сервер запускается, но `/metrics` отвечает `503 Service Unavailable`.
 
 #### Процессы и сессии
+
+Набор и смысл `process_*` зависят от платформы (сборщик `metrics-process`): на Windows нет `process_virtual_memory_max_bytes` и `process_threads`. Отсутствие серии не означает ноль. На Linux ноль в серии-лимите означает «без ограничения», а не исчерпание.
 
 | Серия | Тип | Метки | Что измеряет | Норма | Отклонение и первая проверка |
 |---|---|---|---|---|---|
 | `process_cpu_seconds_total` | counter | нет | CPU-время процесса | `rate` по нагрузке | Рост — проверить профиль запросов и нагрузку |
 | `process_resident_memory_bytes` | gauge | нет | RSS процесса, байты | зависит от нагрузки | Рост — проверить утечки и размер ответов |
-| `process_open_fds` | gauge | нет | Открытые файловые дескрипторы | ниже лимита | Сверить `process_max_fds` и открытые соединения |
-| `process_max_fds` | gauge | нет | Лимит файловых дескрипторов | конфигурация ОС | Неожиданное значение — проверить лимиты процесса |
-| `process_virtual_memory_bytes` | gauge | нет | Виртуальная память, байты | по профилю процесса | Рост — проверить память процесса |
-| `process_virtual_memory_max_bytes` | gauge | нет | Максимум виртуальной памяти | лимит ОС | Сверить с настройками среды |
+| `process_open_fds` | gauge | нет | Открытые файловые дескрипторы; на Windows — дескрипторы (handles) процесса | ниже лимита | Сверить `process_max_fds` и открытые соединения |
+| `process_max_fds` | gauge | нет | Мягкий лимит файловых дескрипторов; на Windows постоянное 16777216 | конфигурация ОС | Неожиданное значение — проверить лимиты процесса |
+| `process_virtual_memory_bytes` | gauge | нет | Виртуальная память, байты; на Windows — закрытая (private) память процесса | по профилю процесса | Рост — проверить память процесса |
+| `process_virtual_memory_max_bytes` | gauge | нет | Мягкий лимит виртуальной памяти; на Windows серии нет | лимит ОС | Сверить с настройками среды |
 | `process_start_time_seconds` | gauge | нет | Время старта процесса Unix | постоянное до рестарта | Изменение означает перезапуск |
-| `process_threads` | gauge | нет | Число потоков процесса | по нагрузке | Рост — проверить блокирующую работу |
-| `requests_in_flight` | gauge | нет | Запросы в обработке | зависит от нагрузки | Сверить с активными запросами и длительными операциями |
+| `process_threads` | gauge | нет | Число потоков процесса; на Windows серии нет | по нагрузке | Рост — проверить блокирующую работу |
+| `requests_in_flight` | gauge | нет | Запросы native-протокола в обработке | зависит от нагрузки | Сверить с активными запросами и длительными операциями |
 | `shamir_active_requests` | gauge | нет | Активные запросы этого сервера | без устойчивого роста | Рост — проверить долгие запросы и отмену |
 | `shamir_active_sessions` | gauge | нет | Открытые сессии сервера | по числу клиентов | Неожиданный рост — проверить клиентские disconnect |
 | `shamir_active_transactions` | gauge | нет | Открытые интерактивные транзакции | кратковременно ненулевое | Проверить незавершённые транзакции |
 | `shamir_active_cursors` | gauge | нет | Открытые курсоры | по числу активных чтений | Проверить закрытие курсоров |
 | `shamir_log_lines_lost_total` | counter | нет | Строки журнала, отброшенные из-за переполнения или сбоя приёмника | прирост 0 | Проверить диск и скорость приёмника, понизить уровень логирования |
-| `shutdown_unclean_total` | counter | нет | Некорректные завершения процесса | прирост 0 | Проверить ошибки shutdown, flush и deadline |
+| `shutdown_unclean_total` | counter | нет | Нештатные отчёты об остановке сервера (при `serve` счётчик обновляется уже после остановки локального `/metrics`) | прирост 0 | Проверить ошибки shutdown, flush и deadline |
 
 #### Аутентификация
 
 | Серия | Тип | Метки | Что измеряет | Норма | Отклонение и первая проверка |
 |---|---|---|---|---|---|
-| `auth_attempts_total{result}` | counter | `result=success\|bad_proof\|locked_out\|unknown_user\|rate_limited\|unsupported_version\|policy\|io_or_decode` | Результаты native-аутентификации | ошибки редки | Разбить по результату, проверить трафик и credentials |
-| `shamir_audit_events_lost_total` | counter | нет | События аудита, которые не записаны: хранилище отказало или запись отклонена. После отказа хранилища журнал не пишется до перезапуска, вход и работа продолжаются | прирост 0 | Проверить место на диске и ошибки `audit append`, затем перезапустить сервер |
+| `auth_attempts_total{result}` | counter | `result=success\|bad_proof\|locked_out\|unknown_user\|admission\|rate_limited\|unsupported_version\|policy\|io_or_decode` | Результаты native-аутентификации | ошибки редки | Разбить по результату, проверить трафик и credentials |
+| `shamir_audit_events_lost_total` | counter | нет | Ошибки добавления событий, включая сбой контрольной точки после записи. Это не точное число потерянных строк. После отказа хранилища журнал не пишется до перезапуска, вход и работа продолжаются | прирост 0 | Проверить место на диске и ошибки `audit append`, затем перезапустить сервер |
 | `shamir_auth_pair_slots` | gauge | нет | Занятые слоты таблицы пар (пользователь, источник) счётчика блокировок | ниже лимита таблицы | Проверить поток неудачных входов и лимиты блокировки |
 | `shamir_auth_pair_accounting_dropped{reason}` | counter | `reason=pair_quota\|pair_table_full` | Учёт неудачных входов отброшен из-за квоты пары или переполнения таблицы | прирост 0 | Проверить источник перебора и размер таблицы блокировок |
 | `shamir_post_auth_rate_limit_rejected_total` | counter | нет | Отказы посессионного лимита после auth | прирост 0 | Проверить паттерны запросов сессии |
 | `shamir_argon2_busy_refusals_total` | counter | нет | Отказы Argon2 admission/ожидания permit/часов | прирост 0 | Сначала проверить часы, затем capacity и blocking pool |
 | `shamir_argon2_permits_capacity` | gauge | нет | Ёмкость пула permit Argon2 | равна конфигурации | Проверить `argon2_concurrent_max` |
 | `shamir_argon2_permits_available` | gauge | нет | Свободные permit Argon2 | `0..capacity` | Устойчивый ноль — проверить admission и нагрузку |
-
-Экспортёр (pinned 0.18.3) для этой серии рендерит summary, а не histogram, поэтому серии `_bucket` нет; источник — 0.16.2 `recorder.rs` (0.18.3 локально недоступен, поведение подтверждается живым scrape в CI).
 
 **Имена в `/metrics`.** Метки `db` и `repo` называют базы и репозитории, и
 права доступа к ним не применяются: всякий, кто достаёт до порта метрик, видит
@@ -960,51 +959,51 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 
 #### Транзакции и GC
 
-Серии с метками `db`, `repo` читаются при каждом scrape из открытых репозиториев.
+При каждом scrape сервер опрашивает открытые репозитории для метрик транзакций, GC, gate, WAL, запросов и индексов. У функций и репликации свои реестры.
 
 | Серия | Тип | Метки | Что измеряет | Норма | Отклонение и первая проверка |
 |---|---|---|---|---|---|
-| `shamir_tx_started_total` | gauge-снимок | нет | Начатые транзакции | по нагрузке | Сопоставить с завершениями |
-| `shamir_tx_committed_total` | gauge-снимок | нет | Зафиксированные транзакции | по нагрузке | Проверить ошибки commit |
-| `shamir_tx_aborted_ssi_total` | gauge-снимок | нет | SSI-аборты | редки | Проверить конфликтующую нагрузку |
-| `shamir_tx_aborted_expired_total` | gauge-снимок | нет | Истёкшие транзакции | редки | Проверить долгие транзакции |
-| `shamir_tx_aborted_storage_total` | gauge-снимок | нет | Аборты по ошибкам storage | 0 | Проверить WAL и логи storage |
-| `shamir_tx_aborted_unique_total` | counter | нет | Аборты по уникальности | редки | Проверить конфликтующие записи |
-| `shamir_tx_aborted_phantom_total` | counter | нет | Phantom-аборты | редки | Проверить параллельные транзакции |
-| `shamir_tx_materialization_deferred_total` | counter | нет | Commit с отложенной материализацией | не выше темпа транзакций | Проверить поток commit и материализацию |
-| `shamir_tx_post_wal_orphans_total` | counter | нет | Операции orphan после WAL | 0 | Проверить recovery и логи |
-| `shamir_gc_runs_total` | gauge-снимок | нет | Запуски GC | растёт по расписанию | Проверить запуск GC |
-| `shamir_gc_entries_deleted_total` | gauge-снимок | нет | Удалённые GC записи | зависит от churn | Проверить старые версии и GC |
-| `shamir_degraded_indexes_total` | gauge-снимок | нет | Индексы не в состоянии Ready, в том числе строящиеся сейчас | 0 вне построения | Сначала по журналу убедиться, что индекс не строится; ремонт (`doctor`) требует остановки |
+| `shamir_tx_started_total{db,repo}` | gauge-снимок | `db,repo` | Начатые транзакции | по нагрузке | Сопоставить с завершениями |
+| `shamir_tx_committed_total{db,repo}` | gauge-снимок | `db,repo` | Зафиксированные транзакции | по нагрузке | Проверить ошибки commit |
+| `shamir_tx_aborted_ssi_total{db,repo}` | gauge-снимок | `db,repo` | SSI-аборты | редки | Проверить конфликтующую нагрузку |
+| `shamir_tx_aborted_expired_total{db,repo}` | gauge-снимок | `db,repo` | Истёкшие транзакции | редки | Проверить долгие транзакции |
+| `shamir_tx_aborted_storage_total{db,repo}` | gauge-снимок | `db,repo` | Аборты по ошибкам storage | 0 | Проверить WAL и логи storage |
+| `shamir_tx_aborted_unique_total{db,repo}` | counter | `db,repo` | Аборты по уникальности | редки | Проверить конфликтующие записи |
+| `shamir_tx_aborted_phantom_total{db,repo}` | counter | `db,repo` | Phantom-аборты | редки | Проверить параллельные транзакции |
+| `shamir_tx_materialization_deferred_total{db,repo}` | counter | `db,repo` | Commit с отложенной материализацией | не выше темпа транзакций | Проверить поток commit и материализацию |
+| `shamir_tx_post_wal_orphans_total{db,repo}` | counter | `db,repo` | Операции orphan после WAL | 0 | Проверить recovery и логи |
+| `shamir_gc_runs_total{db,repo}` | gauge-снимок | `db,repo` | Запуски GC | растёт по расписанию | Проверить запуск GC |
+| `shamir_gc_entries_deleted_total{db,repo}` | gauge-снимок | `db,repo` | Удалённые GC записи | зависит от churn | Проверить старые версии и GC |
+| `shamir_degraded_indexes_total` | gauge-снимок | нет | Индексы не в состоянии Ready, кроме индексов с активной регистрацией создания | 0 | Сначала по журналу убедиться, что индекс не строится; ремонт (`doctor`) требует остановки |
 
 #### Видимость и шлюз репозитория
 
 | Серия | Тип | Метки | Что измеряет | Норма | Отклонение и первая проверка |
 |---|---|---|---|---|---|
 | `shamir_gate_allocation_high_water{db,repo}` | gauge | `db,repo` | Высшую выделенную версию | монотонная граница | Сопоставить с commit и durable watermark |
-| `shamir_gate_visible_floor{db,repo}` | gauge | `db,repo` | Нижнюю видимую границу | движется за commit | Проверить blocker и recovery |
+| `shamir_gate_visible_floor{db,repo}` | gauge | `db,repo` | Верхнюю границу непрерывно завершённых версий | движется за commit | Проверить blocker и recovery |
 | `shamir_gate_last_committed{db,repo}` | gauge | `db,repo` | Последнюю committed-версию | растёт при записи | Проверить WAL при остановке роста |
 | `shamir_gate_durable_watermark{db,repo}` | gauge | `db,repo` | Durable watermark | не опережает commit | Проверить fsync и WAL |
 | `shamir_gate_requires_reopen{db,repo}` | gauge | `db,repo` | Требование повторного открытия, 0/1 | 0 | При 1 выполнить recovery/reopen runbook |
 | `shamir_gate_visibility_waiters{db,repo}` | gauge | `db,repo` | Ожидающие видимости | обычно 0 | Проверить возраст блокирующей версии |
 | `shamir_gate_unsettled_versions{db,repo}` | gauge | `db,repo` | Неразрешённые версии | кратковременно мало | Проверить transaction и replay |
-| `shamir_gate_pending_versions{db,repo}` | gauge | `db,repo` | Версии, ожидающие GC/разрешения | обычно мало | Проверить состояние gate |
+| `shamir_gate_pending_versions{db,repo}` | gauge | `db,repo` | Версии в состоянии Pending у completion tracker | обычно мало | Проверить состояние gate |
 | `shamir_gate_missing_versions{db,repo}` | gauge | `db,repo` | Отсутствующие версии | 0 | Проверить WAL recovery |
-| `shamir_gate_oldest_blocker_age_seconds{db,repo}` | gauge | `db,repo` | Возраст старейшего blocker | около 0 | Проверить `class`, версию, transaction/replay |
+| `shamir_gate_oldest_blocker_age_seconds{db,repo}` | gauge | `db,repo` | Время с первого наблюдения текущего blocker | около 0 | Проверить `class`, версию, transaction/replay |
 | `shamir_gate_oldest_blocker_version{db,repo}` | gauge | `db,repo` | Версию старейшего blocker | 0 при отсутствии | Найти соответствующий blocker |
 | `shamir_gate_oldest_blocker_class{db,repo,class}` | gauge, one-hot | `db,repo,class=none\|active_tail\|orphan_awaiting_replay\|unresolved_ticket\|pending_unclassified\|unknown` | Класс blocker | `none=1` без blocker | Проверить указанную причину и recovery |
 | `shamir_gate_orphan_replay_consecutive_failures{db,repo}` | gauge | `db,repo` | Последовательные ошибки replay | 0 | Проверить recovery и журнал |
 | `shamir_gate_orphan_replay_attempts_total{db,repo}` | counter | `db,repo` | Попытки replay | по необходимости | Сопоставить с неуспешными replay |
 | `shamir_orphan_replay_failures_total{db,repo}` | counter | `db,repo` | Ошибки replay orphan | 0 | Проверить recovery и storage |
 | `shamir_visibility_ack_total{db,repo,mode,result}` | counter | `mode=strict\|bounded`; `result=visible\|pending_timeout\|pending_reopen\|error` | Исход ACK видимости | ошибки редки | Проверить blocker и mode |
-| `shamir_visibility_ack_wait_seconds_bucket{db,repo,mode,result,le}` | кумулятивный gauge-сэмпл | `db,repo,mode,result,le` | Длительность реально ожидавших ACK; кумулятивные bucket | быстрый путь не учитывается | Проверить blocker и ожидание |
-| `shamir_visibility_ack_wait_seconds_count{db,repo,mode,result}` | counter | `db,repo,mode,result` | Число реально ожидавших ACK | соразмерно ACK | Проверить mode/result и blocker |
+| `shamir_visibility_ack_wait_seconds_bucket{db,repo,mode,result,le}` | кумулятивный gauge-сэмпл | `db,repo,mode,result,le` | Длительность реально ожидавших ACK; кумулятивные bucket (без `error`) | быстрый путь не учитывается | Проверить blocker и ожидание |
+| `shamir_visibility_ack_wait_seconds_count{db,repo,mode,result}` | counter | `db,repo,mode,result` | Число реально ожидавших ACK (без `error`) | соразмерно ACK | Проверить mode/result и blocker |
 | `shamir_visibility_pending_total{db,repo,reason,kind}` | counter | `reason=timeout\|reopen_required`; `kind=explicit_tx\|implicit_batch\|direct_write` | Pending исходы видимости | обычно 0 | Проверить gate blocker и WAL |
 | `shamir_visibility_read_wait_timeouts_total{db,repo}` | counter | `db,repo` | Таймауты AsOf-ожидания | 0 | Проверить видимость запрошенной версии |
 | `shamir_visibility_reconciliation_total{db,repo,result}` | counter | `result=visible\|pending_timeout\|pending_reopen\|error` | Исходы reconciliation | pending редки | Проверить orphan replay и blocker |
-| `shamir_visibility_reconciliation_wait_seconds_bucket{db,repo,result,le}` | кумулятивный gauge-сэмпл | `db,repo,result,le` | Длительность reconciliation ожиданий | короткие ожидания | Проверить replay и blocker |
-| `shamir_visibility_reconciliation_wait_seconds_count{db,repo,result}` | counter | `db,repo,result` | Число reconciliation ожиданий | соразмерно исходам | Проверить результат и длительность |
-| `shamir_visibility_ack_waiters{db,repo}` | gauge | `db,repo` | ACK, припаркованные на completion tracker | 0 | Проверить gate blocker |
+| `shamir_visibility_reconciliation_wait_seconds_bucket{db,repo,result,le}` | кумулятивный gauge-сэмпл | `db,repo,result,le` | Длительность reconciliation ожиданий (без `error`) | короткие ожидания | Проверить replay и blocker |
+| `shamir_visibility_reconciliation_wait_seconds_count{db,repo,result}` | counter | `db,repo,result` | Число reconciliation ожиданий (без `error`) | соразмерно исходам | Проверить результат и длительность |
+| `shamir_visibility_ack_waiters{db,repo}` | gauge | `db,repo` | Все ожидающие на completion tracker, не только ACK | 0 | Проверить gate blocker |
 
 При старте series zero-touch: `shamir_visibility_ack_total`, `shamir_visibility_ack_wait_seconds_bucket`, `shamir_visibility_ack_wait_seconds_count`, `shamir_visibility_pending_total`, `shamir_visibility_read_wait_timeouts_total`, `shamir_visibility_reconciliation_total`, `shamir_visibility_reconciliation_wait_seconds_count`, `shamir_visibility_reconciliation_wait_seconds_bucket` и `shamir_visibility_ack_waiters` рендерятся с нулевыми значениями без меток `db,repo`; затем появляются с `db,repo` по мере открытия репозиториев.
 
@@ -1012,7 +1011,7 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 
 | Серия | Тип | Метки | Что измеряет | Норма | Отклонение и первая проверка |
 |---|---|---|---|---|---|
-| `shamir_wal_size_bytes{db,repo}` | gauge | `db,repo` | Приблизительный размер удержанного WAL | ограничен retention | Проверить удержание сегментов |
+| `shamir_wal_size_bytes{db,repo}` | gauge | `db,repo` | Приблизительный размер удержанного WAL | ориентир — порог retention | Проверить удержание сегментов |
 | `shamir_wal_segments{db,repo}` | gauge | `db,repo` | Удержанные WAL сегменты | единицы-десятки | Рост — проверить truncate |
 | `shamir_wal_truncation_lag_versions{db,repo}` | gauge | `db,repo` | Отставание truncate | небольшое | Проверить backlog и worker |
 | `shamir_group_commit_waiters{db,repo}` | gauge | `db,repo` | Ожидающих покрытия fsync | ниже параллелизма commit | Проверить latency fsync |
@@ -1020,19 +1019,19 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_wal_fsync_seconds_bucket{db,repo,le}` | gauge, кумулятивный bucket | `db,repo,le` | Раунды sync-worker в секундах | обычно субмиллисекундные | Проверить storage latency |
 | `shamir_wal_fsync_seconds_count{db,repo}` | counter | `db,repo` | Число раундов sync-worker | по активности WAL | Сверить с write rate |
 | `shamir_wal_fsync_seconds_sum{db,repo}` | gauge | `db,repo` | Сумма длительностей fsync, секунды | соразмерно count | Проверить среднее и storage |
-| `shamir_wal_effective_commit{db,repo}` | gauge | `db,repo` | WAL commit tier: 0 buffered, 1 synced | заданная конфигурация | Проверить режим commit |
-| `shamir_replication_serve{db,repo}` | gauge | `db,repo` | Эффективный режим serving durability | 0 — durable | Сверить режим репликации |
+| `shamir_wal_effective_commit{db,repo}` | gauge | `db,repo` | Настроенный режим: 0 buffered, 1 synced. Для Mem фактически buffered даже при 1 | заданная конфигурация | Проверить режим commit |
+| `shamir_replication_serve{db,repo}` | gauge | `db,repo` | Режим выдачи репликации: 1 — CompletedReseed | 0 — durable | Сверить режим репликации |
 | `shamir_wal_backend_mem{db,repo}` | gauge | `db,repo` | WAL in-memory: 1 да, 0 нет/не инициализирован | ожидаемый backend | Проверить backend |
 | `shamir_wal_synced_lag_versions{db,repo}` | gauge | `db,repo` | Непокрытый span W−R | 0 | Проверить sync/recoverability |
 | `shamir_wal_watermark_w{db,repo}` | gauge | `db,repo` | Максимум записанной WAL версии W | следует за записями | Проверить WAL writer |
 | `shamir_wal_recoverable_through{db,repo}` | gauge | `db,repo` | Непрерывный recoverability prefix R | близко к W | Проверить sync и recovery |
-| `shamir_replication_confirmed_bound{db,repo}` | gauge | `db,repo` | Последняя подтверждённая pull-граница до clamp | в пределах W | Сверить follower receipt |
-| `shamir_replication_served_bound{db,repo}` | gauge | `db,repo` | Последняя отданная граница min(confirmed,W,R) | не выше recoverable | Проверить W/R и receipt |
+| `shamir_replication_confirmed_bound{db,repo}` | gauge | `db,repo` | Последняя наблюдаемая цель Pull до ограничения по R (для непустой страницы может быть меньше границы журнала) | в пределах W | Сверить follower receipt |
+| `shamir_replication_served_bound{db,repo}` | gauge | `db,repo` | Наблюдаемая цель Pull после ограничения по R; в CompletedReseed — без ограничения по R. Это не подтверждение доставки | не выше R только в режиме durable | Проверить W/R и receipt |
 | `shamir_wal_pending_versions{db,repo}` | gauge | `db,repo` | Непокрытый span W−R | 0 | Проверить sync worker |
 | `shamir_wal_first_pending_version{db,repo}` | gauge | `db,repo` | Первая непокрытая позиция R+1 | 0, если нет | Проверить recoverability |
 | `shamir_wal_first_pending_age_ns{db,repo}` | gauge | `db,repo` | Нижняя оценка возраста первой непокрытой версии, нс | малое значение | Проверить sync backlog |
 | `shamir_wal_sync_now_calls{db,repo}` | counter | `db,repo` | Запросы sync, включая уже покрытые | по demand | Сопоставить с раундами |
-| `shamir_wal_sync_rounds{db,repo}` | counter | `db,repo` | Завершённые раунды sync-worker | по записи | Проверить производительность sync |
+| `shamir_wal_sync_rounds{db,repo}` | counter | `db,repo` | Раунды синхронизации, включая окна Mem | по записи | Проверить производительность sync |
 | `shamir_wal_sync_coalesced{db,repo}` | counter | `db,repo` | Запросы, присоединившиеся к работающему worker | по нагрузке | Проверить конкуренцию sync |
 | `shamir_wal_sync_errors{db,repo}` | counter | `db,repo` | Ошибки раундов sync | 0 | Проверить WAL/storage логи |
 | `shamir_wal_sync_duration_ns{db,repo}` | counter | `db,repo` | Суммарное время sync, наносекунды | по нагрузке | Проверить latency storage |
@@ -1042,25 +1041,25 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_journal_checkpoint_failures_total{db,repo}` | counter | `db,repo` | Ошибки clean-horizon checkpoint | 0 | Проверить journal и I/O |
 | `shamir_journal_checkpoints_total{db,repo}` | counter | `db,repo` | Успешные runtime checkpoints | по работе | Проверить horizon progression |
 | `shamir_journal_retention_overflow_total{db,repo}` | counter | `db,repo` | Измерения выше retention cap | 0 | Проверить retention настройку |
-| `shamir_journal_retention_refusals_total{db,repo}` | counter | `db,repo` | Отказы записи enforcement retention | 0 | Проверить журнал и лимит |
+| `shamir_journal_retention_refusals_total{db,repo}` | counter | `db,repo` | Проходы retention, включившие запрет записи, не число отклонённых записей | 0 | Проверить журнал и лимит |
 | `shamir_journal_retention_gaps_total{db,repo}` | counter | `db,repo` | Durable retention GAP записи | 0 | Проверить recovery/fencing |
-| `shamir_journal_channel_dropped_total{db,repo}` | counter | `db,repo` | События journal, потерянные из-за переполнения канала | 0 | Проверить consumer и нагрузку |
+| `shamir_journal_channel_dropped_total{db,repo}` | counter | `db,repo` | События, отложенные для восстановления при переполнении канала, не обязательно потерянные | 0 | Проверить consumer и нагрузку |
 | `shamir_journal_holds_given_up_total{db,repo}` | counter | `db,repo` | Journal holds, снятые из-за превышения лимита байт WAL | 0 | Проверить отстающего follower и checkpoint (09-seed-recovery §3.2) |
 
 #### Хранилище
 
-Нет экспортируемой метрики дискового объёма репозитория/таблицы или свободного filesystem. `shamir_wal_size_bytes{db,repo}` и `shamir_wal_segments{db,repo}` описывают WAL, а не свободное место на диске.
+Встроенный экспортёр хранилища не показывает размер репозитория, таблицы или свободное место файловой системы. `shamir_wal_size_bytes{db,repo}` и `shamir_wal_segments{db,repo}` описывают WAL, а не свободное место на диске.
 
 | Серия | Тип | Метки | Что измеряет | Норма | Отклонение и первая проверка |
 |---|---|---|---|---|---|
-| `shamir_read_cache_bytes` | gauge | нет | Учтённый объём всех кешей чтения процесса | не выше `_max_bytes` | У предела растут чтения с диска: увеличить `read_cache.max_bytes` |
+| `shamir_read_cache_bytes` | gauge | нет | Учтённый объём всех кешей чтения процесса | не выше `_max_bytes` | Если места не хватает, новые данные могут не попасть в кеш. Сверьте дисковый ввод и запас памяти, прежде чем увеличивать `read_cache.max_bytes` |
 | `shamir_read_cache_max_bytes` | gauge | нет | Настроенный общий предел | константа конфигурации | — |
 
 `doctor` о счётчике записей: `counter: consistent` — сохранённое число совпало;
 `INCONSISTENT` — сохранённому числу должны верить, но оно не совпало (`--apply`
 исправляет); `not trusted` — значение не заверено (нечистая остановка или
 каталог прежнего выпуска), это не поломка: `count(*)` пересчитает таблицу сам.
-В JSON это поле `verify.counter_exact`. Doctor закрывает базу штатно.
+В JSON это поле `verify.counter_exact`. После проверки doctor вызывает `flush_all`; при ошибке выводит `close: …`.
 
 #### Запросы и нагрузка
 
@@ -1077,8 +1076,8 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_connections_limit` | gauge | нет | Глобальный лимит соединений; 0 без ограничения | конфигурация | Проверить лимит |
 | `shamir_connections_rejected_total` | counter | нет | Отказы на глобальном лимите | прирост 0 | Проверить активность и limit |
 | `shamir_connections_rejected_per_ip_total` | counter | нет | Отказы на лимите одного адреса | прирост 0 | Клиенты за прокси, балансировщиком, NAT или мостом Docker приходят с одного адреса: поднять `max_active_connections_per_ip` или поставить 0 |
-| `shamir_listener_failures_total` | counter | `transport` | Остановки слушателя, после которых сервер заново привязывает тот же адрес (сейчас считает только QUIC) | прирост 0 | Проверить UDP-порт и лог сервера; после трёх неудач подряд `/readyz` отвечает 503 |
-| `shamir_inflight_response_bytes_used` | gauge | нет | Зарезервированные байты бюджета ответов, не RSS | не выше cap | Проверить ожидания и резервы batch |
+| `shamir_listener_failures_total` | counter | `transport` | Остановки QUIC-слушателя и ошибки повторной привязки | прирост 0 | Проверить UDP-порт и лог сервера; после трёх неудач подряд `/readyz` отвечает 503 |
+| `shamir_inflight_response_bytes_used` | gauge | нет | Зарезервированные байты бюджета ответов, не RSS | обычно до cap, возможны превышения | Проверить ожидания и резервы batch |
 | `shamir_inflight_response_bytes_cap` | gauge | нет | Предел бюджета; −1 без ограничения | конфигурация | Проверить конфигурацию |
 | `shamir_response_budget_waiters` | gauge | нет | Ожидающие резервирование байтов | 0 | Проверить used/cap и result caps |
 
@@ -1088,7 +1087,7 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 
 | Серия | Тип | Метки | Что измеряет | Норма | Отклонение и первая проверка |
 |---|---|---|---|---|---|
-| `shamir_index_entries{db,repo,table,index}` | gauge | `db,repo,table,index`; агрегат `(other)` идёт без метки `index` | Число записей в индексах | порядка строк таблицы | Проверить таблицу и индекс; лимит 64 таблицы/32 индекса |
+| `shamir_index_entries{db,repo,table,index}` | gauge | `db,repo,table,index`; агрегат `(other)` идёт без метки `index` | Число записей в индексах | порядка строк таблицы | Проверить таблицу и индекс; 32 именованных индекса на репозиторий |
 | `shamir_index_build_seconds_bucket{db,repo,kind,le}` | gauge, кумулятивный bucket | `db,repo,kind=regular\|sorted\|fts,le` | Длительность первичной сборки, секунды | по размеру данных | Проверить p95 и размер индекса |
 | `shamir_index_build_seconds_count{db,repo,kind}` | counter | `db,repo,kind=regular\|sorted\|fts` | Число завершённых сборок | по изменениям схемы | Сверить с операциями DDL |
 | `shamir_index_build_seconds_sum{db,repo,kind}` | gauge | `db,repo,kind=regular\|sorted\|fts` | Сумма времени сборки, секунды | пропорционально count | Проверить среднее и нагрузку |
@@ -1107,10 +1106,10 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_interner_process_max_names` | gauge | нет | Настроенный процессный лимит на число имён | константа конфигурации | При приближении `_names` к лимиту расширять квоту |
 | `shamir_interner_process_max_bytes` | gauge | нет | Настроенный процессный лимит на логические байты имён | константа конфигурации | При приближении `_logical_bytes` к лимиту расширять квоту |
 | `shamir_interner_process_rejected_total` | counter | нет | Отказы добавления имён по процессному бюджету | 0 | Рост — исчерпание словаря; проверить `_max_*` и генерацию имён |
-| `shamir_export_tables_truncated{db,repo}` | gauge | `db,repo`, значение 0/1 | Усечение метрик по лимиту cardinality | 0 | При 1 использовать агрегат `(other)` |
-| `shamir_export_tables_known{db,repo}` | gauge | `db,repo` | Известные открытые таблицы | соответствует открытым таблицам | Сверить с truncated и open registry |
+| `shamir_export_tables_truncated{db,repo}` | gauge | `db,repo`, значение 0/1 | В конфигурации больше 64 таблиц; не показывает отсечение индексов | 0 | Проверять `(other)` и при 0 |
+| `shamir_export_tables_known{db,repo}` | gauge | `db,repo` | Число таблиц в конфигурации репозитория | по конфигурации | Сверить с каталогом и проверить свежесть снимка |
 
-Закрытые репозитории, таблицы и индексы не видны; полные метки ограничены 64 таблицами и 32 индексами на репозиторий, остаток свёрнут в `(other)`. Отдельная серия `shamir_gc_pending_versions` не существует: используется `shamir_gate_pending_versions`.
+При каждом scrape сервер перебирает все таблицы из конфигурации открытого репозитория и может открыть ещё не загруженные. Это требует времени, памяти и дискового ввода-вывода. Лимит в 32 именованных индекса ограничивает число рядов в снимке, но не объём обхода. Если хотя бы одну таблицу не удалось открыть, сервер пропускает весь снимок индексов и интернера этого репозитория; прежние значения могут остаться в `/metrics`.
 
 #### Функции
 
@@ -1150,12 +1149,12 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_backup_completed_total{kind}` | counter | `kind=online` | Успешные online backup | растёт вместе с started | Проверить failed и логи backup |
 | `shamir_backup_failed_total{kind,stage}` | counter | `kind=online`; `stage=preparing\|captured\|copying\|sealing\|verifying\|done\|failed` | Неудачные прогоны по стадии | прирост 0 | По stage проверить соответствующую фазу |
 | `shamir_backup_active` | gauge | нет, 0/1 | Выполняется ли backup | кратковременно 1 | Долгий 1 — проверить зависший прогон |
-| `shamir_backup_bytes_copied` | gauge | нет | Суммарные скопированные байты завершённых прогонов | растёт при успехе | Проверить прогресс и размер копии |
+| `shamir_backup_bytes_copied` | gauge | нет | Суммарные скопированные байты успешных прогонов | растёт при успехе | Проверить прогресс и размер копии |
 | `shamir_backup_duration_seconds` | gauge | нет | Длительность последней успешной копии | сравнивать с предыдущими | Проверить прогресс фаз и storage |
 | `shamir_backup_writer_block_seconds{phase}` | gauge | `phase=capture\|seal` | Последнее закрытое окно блокировки writer, секунды | краткие окна | Проверить длительность barrier |
-| `shamir_backup_last_success_timestamp_seconds` | gauge | нет | Unix-время последнего успешного backup | свежее по расписанию | Проверить расписание и completed |
+| `shamir_backup_last_success_timestamp_seconds` | gauge | нет | Unix-время последнего успешного backup, не позже времени scrape | свежее по расписанию | Проверить расписание и completed |
 | `shamir_backup_last_duration_seconds` | gauge | нет | Длительность последнего успешного backup | сравнивать последовательно | Проверить рост длительности |
-| `shamir_backup_last_bytes` | gauge | нет | Байты manifest последней успешной копии | зависит от данных | Сравнить с предыдущим backup |
+| `shamir_backup_last_bytes` | gauge | нет | Общий объём в байтах последней успешной копии | зависит от данных | Сравнить с предыдущим backup |
 | `shamir_backup_scheduled_runs_total{result}` | counter | `result=started\|skipped_busy\|skipped_window\|failed\|completed` | События расписания | по расписанию | Проверить пропуски и ошибки |
 | `shamir_backup_scheduled_failure_streak` | gauge | нет | Последовательные плановые ошибки | 0 | Проверить backup logs и storage |
 | `shamir_backup_schedule_enabled` | gauge | нет, 0/1 | Включено ли расписание | соответствует конфигурации | Проверить schedule config |
@@ -1172,7 +1171,7 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 |---|---|---|---|---|---|
 | `shamir_cancellations_total{result}` | counter | `result=cancelled\|already_finished\|already_committing\|not_cancellable` | Попытки отмены запросов, транзакций и курсоров | зависит от клиентского трафика | Проверить источник отмен и длительные запросы |
 
-Серии `shamir_active_*` — без меток, это снимки конкретного сервера. `shamir_sessions_active`, `shamir_admission_queue_depth`, `shamir_repo_disk_bytes` и `shamir_table_disk_bytes` — design names, не экспортируются; для ожиданий версии используется `shamir_gate_pending_versions`.
+Серии `shamir_active_*` — без меток, это снимки конкретного сервера. `shamir_sessions_active`, `shamir_admission_queue_depth`, `shamir_repo_disk_bytes` и `shamir_table_disk_bytes` — design names, не экспортируются; число ожидающих показывает `shamir_gate_visibility_waiters`.
 
 #### Подробности по семействам
 
@@ -1180,9 +1179,7 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 (у bucket-серий дополнительно `le`):
 
 `shamir_wal_size_bytes` — приблизительный размер WAL на диске в байтах
-(активный сегмент + запечатанные удержанные; Mem-бэкенд пишет 0). Норма —
-ограничена конфигурацией retention; рост сверх неё — проверить удержание
-сегментов.
+(активный сегмент и удержанные запечатанные; Mem — 0). Порог retention не гарантирует жёсткого ограничения размера. При росте проверьте удержание сегментов.
 
 `shamir_wal_segments` — число удержанных файлов сегментов (запечатанные +
 один активный), безразмерное. Норма — от единиц до десятков; непрерывный рост
@@ -1192,13 +1189,9 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 усекать нечего), безразмерное. Норма — небольшая; устойчивый рост — накопился
 backlog на truncate, проверить фоновую очистку сегментов.
 
-`shamir_group_commit_waiters` — число участников группового коммита,
-приостановленных в ожидании покрытия WAL fsync, безразмерное. Норма — меньше
-параллелизма коммитов; устойчивый рост указывает на узкое место fsync.
+`shamir_group_commit_waiters` — число активных запросов покрытия WAL fsync, включая быструю проверку покрытия. Устойчивый рост — повод проверить fsync.
 
-`shamir_wal_bytes_total` — кумулятивный счётчик байтов полезной нагрузки,
-добавленных в WAL с момента создания каталога WAL. Растёт пропорционально
-скорости записи; по нему оценивают интенсивность записи (rate()).
+`shamir_wal_bytes_total` — при открытии файлового WAL учитывает размер оставшихся сегментов, затем прибавляет байты полезной нагрузки. Это не итог за всю историю каталога.
 
 `shamir_wal_fsync_seconds` — гистограмма длительности раунда sync-worker
 (replay снапшота + fsync приёмника — тот же интервал, что
@@ -1208,20 +1201,15 @@ backlog на truncate, проверить фоновую очистку сегм
 не экспортируются, пока WAL не инициализирован (`fsync == None`); «рваный»
 снапшот (`torn`) отбрасывается вместо блокировки scrape.
 
-Серии индексов и интернера (R4a-2) — снапшоты за scrape, берутся из уже
-открытых таблиц/индексов; закрытые репозитории, таблицы и индексы невидимы —
-то же ограничение open-registry, что у `shamir_gate_*` и degraded-index.
+При scrape метрики индексов и интернера читаются из открытых репозиториев. Прекращение опроса объекта не гарантирует исчезновения старых серий из recorder.
 
 `shamir_index_entries{db,repo,table,index}` — gauge числа записей в индексе,
 снимается при scrape по живым счётчикам записей. Норма — порядок числа строк
-таблицы. Кардинальность ограничена: не более 64 таблиц и 32 индексов на
-репозиторий с полными метками; выбор — по текущему числу записей (tie-break —
-имя таблицы, детерминированно), остальные агрегируются в одну строку
-`table="(other)"` на репозиторий. Лимиты 64/32 — константы, а не настройки.
+таблицы. Из всех настроенных таблиц выбираются первые 32 индекса на репозиторий: по убыванию счётчика записей таблицы, затем по имени таблицы и индекса. Остаток суммируется в `table="(other)"` без метки `index`.
 
 `shamir_index_build_seconds{db,repo,kind}` — гистограмма длительности
-завершённой сборки индекса в секундах, с меткой `kind`; наблюдение один раз на
-завершённую сборку (на горячем пути — только чтение часов и observe).
+завершённой сборки индекса в секундах, с меткой `kind`. При наличии наблюдателя
+по завершении сборки в гистограмму добавляется измерение времени.
 
 `shamir_index_rebuild_seconds{db,repo,kind}` — та же гистограмма для
 завершённого rebuild (doctor/repair и миграция identity), те же метки.
@@ -1240,15 +1228,10 @@ backlog на truncate, проверить фоновую очистку сегм
 `shamir_interner_high_water{db,repo}` — gauge персистентного high-water mark
 интернера; значение монотонно почти не убывает.
 
-`shamir_export_tables_truncated{db,repo}` — gauge 1/0: усечение по лимитам
-кардинальности активно (есть таблицы сверх 64/32, попавшие в `(other)`).
-
-`shamir_export_tables_known{db,repo}` — gauge общего числа открытых таблиц,
-известных репозиторию; вместе с `_truncated` показывает, сколько осталось за
-лимитом (`_known`, не `_total` — суффикс `_total` зарезервирован за counter'ами).
+`shamir_export_tables_known{db,repo}` — число настроенных таблиц. `shamir_export_tables_truncated{db,repo}` равно 1, если их больше 64, иначе 0. По этим gauge нельзя определить, сколько индексов попало в `(other)`.
 
 Семейство `shamir_interner_process_*` — немаркированные процессные gauge,
-читаемые при каждом scrape атомарно из `process_interner_budget().usage()`
+читаемые при каждом scrape отдельными атомарными чтениями из `process_interner_budget().usage()`
 (без меток репозиториев и написаний полей). `_names` и `_logical_bytes` —
 принятые имена и их логические UTF-8 байты; `_resident_bytes` — оценка
 резидентных байтов (две копии плюс 128 Б на запись), только телеметрия, не
@@ -1257,14 +1240,13 @@ backlog на truncate, проверить фоновую очистку сегм
 добавления по бюджету. Значения публикуются абсолютно: каждый scrape читает
 текущее состояние и выставляет его напрямую (для counter'а — absolute).
 
-Версии, ожидающие GC, уже экспортируются как `shamir_gate_pending_versions` —
-отдельная серия `shamir_gc_pending_versions` не создаётся.
+`shamir_gate_pending_versions` считает только версии со статусом Pending выше видимой границы. Для общего числа незавершённых версий смотрите `shamir_gate_unsettled_versions`, для числа ожиданий видимости — `shamir_gate_visibility_waiters`. Это не очередь GC. Отдельной серии `shamir_gc_pending_versions` нет.
 
 `shamir_query_duration_seconds` — гистограмма длительности операций чтения (`read`), записи (`write`), пакетного запроса (`batch`), commit транзакции (`tx`) и dispatch вызываемой функции (`function`), в секундах, с метками `db`,`repo`,`op`; bucket-серии дополнительно имеют `le`, `_count` — число наблюдений, `_sum` — сумма секунд. Read/write измеряют span leaf-dispatch, batch — весь запрос, tx — span commit, а function — dispatch вызова callable, отдельно от внешнего вызова WASM, учитываемого только на глубине 0. Контейнерные и дочерние spans отражаются разными `op` и не складываются между метками. Типичный диапазон — 1 мс–1 с; метки ограничены открытыми `db`/`repo`, без таблиц, функций, пользователей и кодов. Состояние хранится в движке и опрашивается сервером; рваный снимок гистограммы пропускается, учитываются только открытые репозитории.
 
-`shamir_query_errors_total{db,repo,code}` — counter ошибок запросов, увеличиваемый один раз при отображении ошибки leaf-операции; `code` ограничен статическим allowlist, включая `other`, поэтому пользовательские коды не создают меток. Обычно близок к нулю; всплески указывают на инцидент.
+`shamir_query_errors_total{db,repo,code}` — counter ошибок запросов, учитывающий ошибки leaf-операций и ошибки commit (последние попадают в `other`); `code` ограничен статическим allowlist, включая `other`, поэтому пользовательские коды не создают меток. Обычно близок к нулю; всплески указывают на инцидент.
 
-`shamir_query_rows_viewed_total{db,repo}` — кумулятивный counter строк, реально просмотренных движком при выполнении запросов, а не число строк в финальном результате; строки, отброшенные фильтром, вытесненным в поток хранилища, движок не видит и не учитывает. Обновляется без горячих аллокаций; ожидаемо пропорционален объёму сканирования.
+`shamir_query_rows_viewed_total{db,repo}` — кумулятивный counter строк, реально просмотренных движком при выполнении запросов, а не число строк в финальном результате; строки, отброшенные фильтром, вытесненным в поток хранилища, движок не видит и не учитывает. Сам счётчик обновляется атомарным сложением без выделения памяти; это не относится ко всему сканированию.
 
 `shamir_query_rows_returned_total{db,repo}` — кумулятивный counter строк, фактически возвращённых запросами после обработки; это отдельное значение от просмотренных строк и оно обычно близко к размеру запрошенных страниц.
 
@@ -1293,15 +1275,15 @@ backlog на truncate, проверить фоновую очистку сегм
 | `shamir_argon2_permits_available` | gauge | — | Число свободных разрешений boot-семафора на момент scrape; значение может быть неточным на коротком промежутке из-за optimistic acquire и клампинга. | `0..argon2_concurrent_max`. | Устойчивый `0` указывает на давление на capacity. Новые запросы ожидают разрешение только после успешного admission; остальные отклоняются сразу. |
 | `shamir_argon2_busy_refusals_total` | counter | — | Отказы при admission сверх `2 × capacity`, истечение трёхсекундного ожидания разрешения с момента admission, сбои чтения часов и расчёта deadline (включая сбой при получении permit). Один инкремент на отказ. Post-auth отказ получить per-session in-flight slot в Argon2 counter не входит. | Прирост и скорость прироста обычно равны `0`. | Устойчивый рост не обязательно означает давление capacity: тот же счётчик растёт и от сбоя чтения часов либо невозможности вычислить deadline. Сначала проверьте, читаются ли часы на хосте (NTP/виртуализация), и только потом сверяйте admission/permit с конфигурацией и нагрузкой. |
 
-`shamir_sessions_active{db}` не экспортируется: на доступном пути наблюдения сессия не привязана к БД. Глобальная `shamir_active_sessions` не изменилась. `shamir_admission_queue_depth` нет, поскольку общей очереди допуска нет.
+`shamir_sessions_active{db}` не экспортируется: на доступном пути наблюдения сессия не привязана к БД. Глобальная `shamir_active_sessions` не изменилась. Общая метрика `shamir_admission_queue_depth` не экспортируется. Ожидание бюджета ответов показывает `shamir_response_budget_waiters`, а доступность Argon2 — `shamir_argon2_permits_available`.
 
-`argon2_concurrent_max` задаёт предел работающих серверных Argon2id derivations при создании пользователей; обычный login (проверка proof) и self-service смена пароля на сервере KDF не запускают. Исключение — первый вход по bootstrap-токену: успешный login под bootstrap-пользователем запускает ротацию credential (`handshake.rs`; `boot/bootstrap.rs`), и этот KDF идёт вне гейта. Сначала действует ограниченный admission: одновременно допускаются не более `2 × capacity` задач, включая работающие и ожидающие permit. Превысившие этот предел запросы сразу получают отказ `server_busy` и не отправляются в blocking pool. Билет admission закреплён за blocking-задачей и освобождается после её завершения, даже если запрос отменён. Блокирующий пул при этом общий и не изолирован: при `argon2_concurrent_max` выше 256 собственный backlog гейта (`2 × capacity`) больше дефолтных 512 потоков пула и может занять его целиком, поставив несвязанную блокирующую работу (WAL sync, HTTP-lookup verifier/snapshot — это не вычисление proof) в очередь за задачами деривации. Максимум допущенных задач — `2 048` (capacity `1 024` × 2); сверх него отказ приходит сразу, до blocking pool. Отдельного пула для дериваций нет, и этот предел не настраивается.
+`argon2_concurrent_max` задаёт предел работающих серверных Argon2id derivations при создании пользователей; обычный login (проверка proof) и self-service смена пароля на сервере KDF не запускают. Исключение — первый вход по bootstrap-токену: успешный login под bootstrap-пользователем запускает ротацию credential (`flow/scram_activation.rs`; `boot/bootstrap.rs`), и этот KDF идёт вне гейта. Сначала действует ограниченный admission: одновременно допускаются не более `2 × capacity` задач, включая работающие и ожидающие permit. Превысившие этот предел запросы сразу получают отказ `server_busy` и не отправляются в blocking pool. Билет admission закреплён за blocking-задачей и освобождается после её завершения, даже если запрос отменён. Деривации используют общий blocking pool и могут задерживать другие блокирующие задачи. Максимум допущенных задач — `2 048` (capacity `1 024` × 2); сверх него отказ приходит сразу, до blocking pool.
 
-Для допущенных задач трёхсекундный бюджет получения permit отсчитывается от admission и включает ожидание в очереди blocking pool. При admission фиксируются оба отсчёта — wall-clock deadline и монотонный `Instant`, — и остаток ожидания равен минимуму из двух остатков: wall-clock `deadline − сейчас` и монотонного остатка `3 с − elapsed`, где `elapsed` — время с момента admission, а `3 с` — полный бюджет `deadline − admitted`, зафиксированный тогда же (`remaining_budget` в `crates/net/shamir-connect/src/server/limits/argon2_semaphore.rs`). Если истёк любой из двух остатков — wall-clock достиг `deadline` или монотонный `elapsed` достиг полного бюджета, — задача отказывается, не получив permit. Поэтому шаг системных часов назад, пока задача стоит в очереди, не возвращает истёкший бюджет (он может увеличить wall-остаток относительно предыдущей пробы, но не исходный бюджет), а шаг вперёд может только сократить ожидание. Это бюджет ожидания permit, а не дедлайн запроса и не срок выполнения или отправки ответа. Сбой чтения часов или расчёта deadline при admission также приводит к отказу. Каждый отказ увеличивает `shamir_argon2_busy_refusals_total` один раз. Bootstrap superuser (с явным паролем или случайным токеном) и ротация bootstrap-токена при первом token login проходят вне гейта. Обычный вход (проверка proof) сервер выполняет без password KDF.
+Для допущенных задач трёхсекундный бюджет получения permit отсчитывается от admission и включает ожидание в очереди blocking pool. При admission фиксируются оба отсчёта — wall-clock deadline и монотонный `Instant`, — и остаток ожидания равен минимуму из двух остатков: wall-clock `deadline − сейчас` и монотонного остатка `3 с − elapsed`, где `elapsed` — время с момента admission, а `3 с` — полный бюджет `deadline − admitted`, зафиксированный тогда же (`remaining_budget` в `crates/net/shamir-connect/src/server/limits/argon2_semaphore.rs`). Если истёк любой из двух остатков — wall-clock достиг `deadline` или монотонный `elapsed` достиг полного бюджета, — задача отказывается, не получив permit. Поэтому шаг системных часов назад, пока задача стоит в очереди, не возвращает истёкший бюджет (он может увеличить wall-остаток относительно предыдущей пробы, но не исходный бюджет), а шаг вперёд может только сократить ожидание. Это бюджет ожидания permit, а не дедлайн запроса и не срок выполнения или отправки ответа. Сбой чтения часов или расчёта deadline при admission также приводит к отказу. Каждый такой отказ гейта увеличивает `shamir_argon2_busy_refusals_total` один раз. Отдельный отказ реестра фоновых задач до отправки в пул тоже даёт Busy, но этот счётчик не меняет. Bootstrap superuser (с явным паролем или случайным токеном) и ротация bootstrap-токена при первом token login проходят вне гейта. Обычный вход (проверка proof) сервер выполняет без password KDF.
 
 Разность `capacity` − `available` — оценка числа работающих дериваций, а не точное число держателей разрешений. Счётчик учитывает отказы, а не доставленные ответы. Тот же код `server_busy` возвращается при исчерпании посессионных слотов запросов после аутентификации, но такой отказ не увеличивает счётчик Argon2.
 
-Флаг `retryable` в SDK TypeScript и Node.js лишь классифицирует ошибку. SDK не повторяют запросы по нему, и этот флаг не делает безопасным повтор смешанного батча. Единственный автоматический повтор — один раз после `dictionary_mismatch`, когда сервер ничего не выполнил.
+`retryable` в SDK TypeScript и Node.js классифицирует ошибку, но не делает безопасным повтор батча. В TypeScript слой словаря может повторить запрос один раз после `dictionary_mismatch` (в том числе при аборте транзакции) или после `invalid_request` у чтения с проверкой scope при смене инкарнации репозитория.
 
 Известные ограничения (ни одно не обходит гейт):
 
@@ -1314,20 +1296,20 @@ backlog на truncate, проверить фоновую очистку сегм
    истечение permit-бюджета или сбой часов дают `server_busy` до KDF. Это
    описывает отказ самого gate и НЕ гарантирует, что он сохранится через
    внешний `Call` stored function. Не повторяйте смешанный батч по этому коду.
-2. Стабильный код отказавшей операции в строгом транзакционном батче читается из `transaction.abort_code`, а не из `transaction.reason`: у отклонённого `CreateUser` там будет `server_busy` (`crates/engine/shamir-engine/src/query/batch/exec/batch_execute/transactional.rs`). `reason` парсингу не подлежит, но и не всегда является debug-текстом: `skip_aborted` — единственный план-аборт, который записывается в `reason` собственным кодом (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`), а commit-time классификации теперь тоже заполняют `abort_code` — `tx_conflict`, `unique_violation`, `version_conflict`, `table_rename_in_progress`, `wal_retention_exceeded`, `commit_admission_refused`, `wal_requires_reopen`, `cancelled` (`crates/engine/shamir-engine-tx/src/commit/pipeline/phase/commit/entry.rs`). Поля `abort_code` может не быть вовсе — когда у аборта нет стабильного слова (`Storage` без собственного `code`, `Expired`; `crates/query/shamir-query-types/src/ops/batch/req/transaction_info.rs`), — поэтому полагаться на код в каждом аборте нельзя. Внутри `for_each` первая неуспешная итерация останавливает цикл. Уже независимо закоммиченный префикс сохраняется; повтор всего внешнего `ForEach` не эквивалентен повтору только упавшей итерации и может дублировать префикс. `indeterminate` у тела останавливает цикл с `wal_requires_reopen` (итерация могла закоммититься — сначала reconcile, не слепой повтор; `crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`, вызов в `crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`). TS SDK помечает `tx_conflict` как retryable для новой транзакции, но автоматически запрос не повторяет.
-3. Внешний `Call` хранимой функции несёт стабильный код отказа, который классифицировал шлюз БД на вызове `db_execute` или другого `db_*` (`crates/engine/shamir-db/src/shamir_db/execute/core/function_invoker.rs`). Код пишет только сервер (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`), поэтому гость не может его подделать: текст guest-trap, лишь упоминающий кодовое слово, кодом не становится. Если шлюз отказ не классифицировал, стабильного кода у `Call` нет, и судить о причине по тексту ошибки нельзя. Вложенный хранимый вызов (функция вызывает функцию), внутри которого транзакционный `db_execute` абортится, кода наружу не передаёт: абортированный `BatchResponse` — это успех на шлюзе (данные, которые разбирает гость), а транзакционная проверка гостя поднимает общий abort без кода (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`; `crates/wasm/shamir-lang/src/back/emit/support/db/tx.rs`), тогда как код наружного `Call` берётся только из ускользнувшего отказа шлюза (`crates/engine/shamir-db/src/shamir_db/execute/core/function_invoker.rs`). `DbGatewayError::code()` классифицирует только `not_found` и `access_denied`, поэтому отказ на ЧТЕНИЕ таблицы по ACL даёт наружному `Call` вообще без стабильного кода (не `unknown_table`): `unknown_table` намеренно не имеет ветки и попадает в общий `ExecutionSource` (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`), а сам `code()` возвращает код лишь для этих двух классов (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`).
-4. Фиксированный серверный конверт отказа доходит до клиента со своим кодом при любом клиентском `limits.max_result_size`, но таких случаев четыре: `cancelled`, типизированный `unknown_table` (текст `table is unavailable`), типизированный `server_busy` с пустым алиасом (отказ Argon2-gate прямого `CreateUser`) и типизированный `WalOutcomeUnknown` (текст `WAL outcome indeterminate` с указанием `commit_version`). Их байты резервируются заранее (`FIXED_ERROR_ALLOWANCE`), предел для них — серверный `max_result_size_bytes`. Любой ДРУГОЙ ответ, включая ошибки с контекстными полями (`resync_required`, `read_only_replica`, `permission_denied`, `AsOfVisibilityTimeout`), выше клиентского лимита заменяется на `result_too_large`. Типизированный отказ `server_busy` с пустым алиасом теперь проходит через вложенные оболочки `Batch`/`ForEach` неизменным (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`) и доходит до клиента своим фиксированным конвертом `server_busy` при любом клиентском лимите, если конверт укладывается в серверный `max_result_size_bytes` (`crates/server/shamir-server/src/engine/db_handler/repo_admin/execute.rs`). Код говорит только о занятости: отказ после уже опубликованных эффектов того же батча (ранние итерации, предыдущие операции дочернего батча) приходит тем же конвертом, поэтому смешанный батч по нему не повторяют. При включённом счётчике результата предел меньше оболочки контейнера `ForEach` отклоняется как `result_too_large` ещё до первой итерации. В множество фиксированных отказов входит и типизированный `WalOutcomeUnknown` — bounded server-owned текст с указанием попытанного `commit_version`, код `wal_requires_reopen` сохраняется при любом клиентском лимите (`crates/server/shamir-server/src/engine/db_handler/repo_admin/execute.rs`).
+2. При аборте строгого батча `transaction.reason` содержит структурированную ошибку, а `transaction.abort_code` — её числовой код, не строку. Если код отсутствует, смотрите `reason.code`. Это относится и к `server_busy`, `skip_aborted` и ошибкам commit, включая истечение транзакции. `ForEach` останавливается на первой ошибке; ранее зафиксированные итерации не откатываются. При `indeterminate` сначала выясните исход после переоткрытия репозитория. Не повторяйте весь цикл.
+3. Для внешнего `Call` учитывайте код ошибки, переданный шлюзом, а не текст ловушки гостя. Помимо `not_found` и `access_denied`, шлюз может сохранить код исходной ошибки через `ExecutionSource`, в том числе `unknown_table`. Аборт внутри успешного ответа `db_execute` — данные для гостя, а не ошибка шлюза: его код не передаётся автоматически во внешний вызов. В отличие от такого аборта, типизированный отказ шлюза может пройти через вложенный вызов.
+4. На пути финализации `Execute` ответ `cancelled` проходит отдельно. Для типизированных `unknown_table` (недоступная таблица), `server_busy` с пустым алиасом и `WalOutcomeUnknown` к резерву добавляются 512 байт, но не сверх серверного `max_result_size_bytes`. Для остальных ответов действует обычный лимит: превышение может дать `result_too_large`. При `WalOutcomeUnknown` клиент получает `wal_requires_reopen`; текст с попытанной `commit_version` ищите в серверном журнале, не в `WireFault`. `Batch` и `ForEach` сохраняют типизированный отказ, но `server_busy` не исключает уже выполненных операций. При учёте размера результата оболочка `ForEach` может превысить лимит ещё до первой итерации.
 
-Если создание было отклонено до записи, повторите после паузы только обычный нетранзакционный `CreateScramUser`, не весь батч. Стабильный код теперь и есть ответ гейта, но он не обещает, что повтор пройдёт: `server_busy` утверждает занятость, а не успех, и клиент не может вывести из кода ничего сверх того, что код сам утверждает.
+Если на отдельный `CreateScramUser` получен `server_busy`, создание отклонено до записи: после паузы можно повторить этот запрос. Не переносите это правило на весь батч, обрыв связи или другие ошибки: например, при сбое назначения ролей пользователь уже создан.
 
 Отказы native auth-init в синхронном handshake уже учитывает `auth_attempts_total{result="rate_limited"}`; дублирующих счётчиков нет.
 
 `process_*` опрашиваются каждые 5 секунд (crate `metrics-process`).
 
 Серии online backup `shamir_backup_*` (R2a, дизайн `online-backup.md` §4.8) —
-счётчики несут метку `kind=online` (offline-прогоны, если появятся, получат
-`kind=offline`); `shamir_backup_failed_total` дополнительно — `stage`, стадию,
-на которой протокол зафиксировал сбой (`preparing|captured|copying|sealing|verifying`).
+счётчики запусков, успехов и ошибок несут метку `kind=online`;
+`shamir_backup_failed_total` дополнительно указывает `stage` — стадию,
+на которой протокол зафиксировал сбой (`preparing|captured|copying|sealing|verifying|done|failed`).
 
 `shamir_backup_started_total` / `shamir_backup_completed_total` /
 `shamir_backup_failed_total{kind,stage}` — кумулятивные счётчики прогонов за
@@ -1341,9 +1323,7 @@ backup (например, `stage=sealing` — не успевает seal-фаз�
 протокола копирования, до прохода очистки, поэтому `0` ещё не означает, что
 очистка закончилась: приём в реестре (`running`) держится дольше.
 
-`shamir_backup_bytes_copied` — кумулятивные байты, скопированные завершёнными
-прогонами (счётчики хешированных байтов протокола); по rate() оценивают
-скорость копирования.
+`shamir_backup_bytes_copied` — gauge накопленных хешированных байтов успешных прогонов. Для оценки скорости сравнивайте значения за интервал без перезапуска.
 
 `shamir_backup_duration_seconds` — длительность последней **успешной** копии
 в секундах; не выставляется до первого успеха: серия рендерится только из
@@ -1371,7 +1351,7 @@ backup (например, `stage=sealing` — не успевает seal-фаз�
 
 `shamir_module_admission_rejected_total{reason}` — counter отклонённых модулей при admission, с одной из причин `parse`,`validation`,`import`,`operator`,`abi`,`interface`,`limits`; обычное значение — 0.
 
-`shamir_function_call_depth_high_water` — gauge максимальной глубины стека вызовов в кадрах, с метками `db`,`repo`; глубина контекста начинается с 0, значение монотонно растёт. Норма — ниже настроенного предела; действует реестр на 64 именованные пары и агрегат `(other)`.
+`shamir_function_call_depth_high_water` — gauge максимальной глубины контекста вызова, с метками `db`,`repo`; глубина контекста начинается с 0, значение монотонно растёт. Норма — ниже настроенного предела; действует реестр на 64 именованные пары и агрегат `(other)`.
 
 `shamir_replication_lag_versions` — gauge текущего отставания в версиях, с метками `db`,`repo`. Оно равно текущей версии лидера минус durable bookmark, сообщённый follower'ом; для `from_version` bookmark — это `from_version - 1`. Отрицательное значение ограничивается нулём.
 
@@ -1397,9 +1377,9 @@ Restart follower'а отслеживается маркером конкретн
 
 Нормальный диапазон `shamir_replication_reconnects_total` — 0 при стабильной работе; при наличии записей lag обычно мал. После потери состояния lag восстанавливается при следующем наблюдении durable progress.
 
-До 256 пар `db`,`repo` хранятся поимённо. Значения для превышающих лимит потоков агрегируются через слабо удерживаемые handles: пока есть активные handles, lag равен максимальному текущему lag среди них, не lifetime high-water; когда lag падает с 10 до 0, агрегат тоже падает до 0. Overflow-leader Pull учитывается только в `lag_versions` и не сохраняет receipt timestamp; поэтому без receipt от overflow follower `lag_seconds` равен 0. Если активных handles нет, overflow-агрегат выдаёт нулевые значения.
+До 256 пар `db`,`repo` хранятся поимённо. Значения для превышающих лимит потоков агрегируются через слабо удерживаемые handles: пока есть активные handles, lag равен максимальному текущему lag среди них, не lifetime high-water; когда lag падает с 10 до 0, агрегат тоже падает до 0. Overflow-leader Pull учитывается только в `lag_versions` и не сохраняет receipt timestamp; поэтому без receipt от overflow follower `lag_seconds` равен 0. Если активных handles нет, `lag_versions` и `lag_seconds` равны нулю.
 
-Остановленные overflow-потоки исключаются из lag-агрегации. После завершения всех overflow-потоков строка `(other)` остаётся с нулевыми значениями gauges; lifetime reconnect counter при этом сохраняется и продолжает экспортироваться. Новых серий или меток для этой агрегации нет.
+Остановленные overflow-потоки исключаются из lag-агрегации. После завершения всех overflow-потоков строка `(other)` остаётся с нулевым lag и `state="stopped"` равным 1; lifetime reconnect counter при этом сохраняется и продолжает экспортироваться. Новых серий или меток для этой агрегации нет.
 
 ### `/info`
 
@@ -1407,15 +1387,18 @@ Restart follower'а отслеживается маркером конкретн
 {
   "uptime_seconds": 3600,
   "bound_addrs": ["0.0.0.0:7331", "0.0.0.0:7332"],
-  "ready": true
+  "ready": true,
+  "visibility_stalls": []
 }
 ```
+
+`visibility_stalls` перечисляет блокировки видимости, наблюдаемые дольше 30 секунд.
 
 ### Безопасность observability
 
 Loopback-only по умолчанию. Для non-loopback — нужно явно разрешить
 `allow_public_metrics: true` в блоке `observability` (не рекомендуется).
-Экспозиция метрик на public network — M-tier audit event (M5).
+Не рассчитывайте на отдельное событие аудита при открытии публичного порта.
 
 Пустой `addr: ""` отключает observability-сервер полностью.
 
@@ -1425,8 +1408,8 @@ Loopback-only по умолчанию. Для non-loopback — нужно явн
 
 | Режим | Когда | Как работает |
 |---|---|---|
-| Stdout | `logging.file` не указан | Non-blocking tracing_appender, lossy on overflow |
-| Batched file | `logging.file: "/var/log/shamir-db/server.log"` | MPSC → single worker → BufWriter, flush каждые `flush_interval_ms` (default 2000) или при burst ≥ 256 KB |
+| Stdout | `logging.file` не указан | Неблокирующий `tracing_appender`: при переполнении очереди строки теряются, сервер не ждёт; отслеживайте потери по `shamir_log_lines_lost_total` |
+| Batched file | `logging.file: "/var/log/shamir-db/server.log"` | MPSC → single worker → BufWriter, flush каждые `flush_interval_ms` (default 2000) или при заполнении буфера (256 КиБ) |
 
 ### Slow query logging
 
@@ -1437,22 +1420,26 @@ logging: {
 }
 ```
 
-`Execute`, занявший дольше `slow_query_threshold_ms`, даёт ровно одну строку
-WARN при любом исходе: `elapsed_us`, `db`, `user`, `queries`,
-`request_exec_id`, `client_rid`, `outcome` (`ok` или код отказа, например
-`server_busy`, `cancelled`, `result_too_large`). Время считается от
-поступления запроса, вместе с ожиданиями (в том числе бюджета ответов).
-Если клиент отключился, не дождавшись ответа, `outcome` — `cancelled`; для
-записи это не значит, что она не применилась: она могла закончиться уже без
-клиента. У
-запроса, отклонённого до регистрации, нет `request_exec_id`. Запросы
-внутри интерактивной транзакции (`TxExecute`), открытие курсора и его
+Если обработка `Execute` длится дольше `slow_query_threshold_ms`, сервер один раз
+пытается записать событие WARN. Попадание в журнал не гарантировано. Порог 0
+отключает запись. Время отсчитывается с начала обработки и включает ожидания,
+в том числе ожидание бюджета ответов.
+
+Поля события: `elapsed_us`, `threshold_us`, `db`, `user`, `queries`,
+`request_exec_id`, `client_rid`, `outcome`. До регистрации запроса
+`request_exec_id` отсутствует. При завершении `outcome` берётся из результата
+движка или ответа (`ok` либо код ошибки). Если обработчик прерван до фиксации
+исхода, `outcome` — `cancelled`, а при раскрутке стека из-за паники —
+`internal_error`. Сам по себе разрыв соединения не означает `cancelled`,
+а `cancelled` не гарантирует, что запись не применилась.
+
+Запросы внутри интерактивной транзакции (`TxExecute`), открытие курсора и его
 страницы пишутся в тот же журнал с полем `request` (`tx_execute`,
 `create_cursor`, `fetch_next`); у `fetch_next` поле `db` пустое.
 
 ### Namespace masks (lock-free)
 
-13 неймспейсов с индивидуальными уровнями: `shomer`, `wal`, `tx`,
+13 стандартных префиксов для масок: `shomer`, `wal`, `tx`,
 `storage`, `engine`, `query`, `vector`, `fts`, `fn`, `auth`, `wire`,
 `server`, `migration`. Hot-path `enabled()` — одно atomic load +
 longest-prefix match. Нет mutex/RwLock. В настройках задаётся только общий
@@ -1461,11 +1448,7 @@ fjall, rustls, hyper и другие) пишут от `warn`.
 
 ### Live reload (SIGHUP)
 
-На unix: `kill -HUP <pid>` → сервер перечитывает конфиг, применяет
-`logging.level` и заново открывает `logging.file` (для `logrotate`:
-`postrotate` посылает `HUP`). Все остальные ключи, включая TLS-сертификат,
-требуют перезапуска: сертификат читается один раз при старте, поэтому после
-его продления перезапустите сервер. Windows: restart required.
+На Unix `kill -HUP <pid>` перечитывает конфиг. При успехе меняется `logging.level`, а файловый приёмник заново открывает **прежний путь** (для `logrotate` отправляйте `HUP` в `postrotate`). Смена пути `logging.file`, другие настройки и обновление TLS-сертификата требуют перезапуска. На Windows перезапустите сервер.
 
 В файл и не в терминал журнал пишется без цветовых кодов.
 
@@ -1480,13 +1463,12 @@ security: {
 ```
 
 * Default: 10 tokens/sec per subnet.
-* Warmup: ÷4 в первые 60 секунд после boot (spec §8.6); деление целочисленное,
+* Warmup: ÷4 в первые 60 секунд после boot (spec §8.6); деление целочисленное, минимум 1,
   запас равен одной секунде: при значении по умолчанию это 2 входа сразу и
   2 в секунду на всю подсеть (все клиенты за одним NAT).
 * Отказ молчаливый: соединение закрывается до первого кадра, клиент сообщает о
   закрытии до challenge (оболочка — `login_refused`, повтор имеет смысл после
-  паузы); в аудите и в
-  `auth_attempts_total` — `rate_limited`.
+  паузы). `auth_attempts_total` считает каждый `rate_limited`, в аудите повтор по подсети подавляется в течение минуты, пока запись есть в кеше.
 * При работе и восстановлении из снимка лимит — 8 192 подсети суммарно,
   из них не более 512 IPv6 `/64` на один `/48`. В IPv4 `/16` помещается
   всего 256 разных `/24`. Если новая подсеть превысит один из лимитов,
@@ -1519,7 +1501,7 @@ security: {
 }
 ```
 
-Если клиент не отправил `auth_init` за 5000 ms — соединение закрывается.
+Если клиент не отправил `auth_init` за `auth_init_timeout_ms` (по умолчанию 5000 мс) — соединение закрывается.
 
 ## 7. Audit log
 
@@ -1541,7 +1523,7 @@ Audit-лог в audit-line-формате с HMAC-chain (каждая запис
 старейший непрерывный префикс архивов, достигший возраста `retention_days`, и всегда перед
 новосозданным при этой ротации новейшим архивом (он сохраняется). Суффиксы новых ротаций
 строго возрастают, но уже существовавшие имена этому быть не обязаны; суффиксы служат
-только для упорядочения. Если следующий суффикс исчерпал бы пространство (достиг бы
+для выбора следующего имени; порядок цепочки определяют записи. Если следующий суффикс исчерпал бы пространство (достиг бы
 `u64::MAX`), ротация пропускается с предупреждением, а активный файл продолжает расти
 сверх настроенного размера; имя с суффиксом `u64::MAX` при запуске отвергается. Архив с временем в будущем
 или не достигший возраста считается негодным: он сохраняется, и из-за него нельзя удалить
@@ -1561,8 +1543,8 @@ Audit-лог в audit-line-формате с HMAC-chain (каждая запис
 файл (`symlink_metadata`), и затем отдельно открывает его на запись, поэтому эти два шага
 не атомарны: путь, подменённый между ними, был бы открыт через подмену. Гонку не
 закрывают, её ограничивает offline maintenance lock — эксклюзивная блокировка `data_dir`
-(`<data_dir>/.shamir.lock`), которую работающий сервер удерживает всё время жизни
-процесса, а offline-команды берут на время команды; процесс, игнорирующий эту блокировку,
+(`<data_dir>/.shamir.lock`), которую работающий сервер удерживает во время
+работы (при чистой остановке освобождает до возврата отчёта), а процесс, игнорирующий эту блокировку,
 ею не ограничен. Пригодность наступает по времени, а удаление происходит только при
 успешной ротации с ненулевым `retention_days`. Из остановленного `data_dir`
 оператор может вынести (и удалить) только старейшие непрерывные полные архивы в порядке следования записей; отдельного CLI
@@ -1572,24 +1554,28 @@ Audit-лог в audit-line-формате с HMAC-chain (каждая запис
 и при пустом (или отсутствующем) активном файле оставьте новейший архив. Ключ и оба якорных
 хранилища (`audit_checkpoint` и `server_meta`) нельзя редактировать или удалять.
 
-Оставшиеся offline-команды захватывают блокировку `data_dir` и при занятой блокировке отказывают немедленно.
+Захват `.shamir.lock` не ждёт освобождения файла. Не все offline-команды берут эту блокировку: например, `check` проверяет конфигурацию, а логический импорт использует отдельный файл блокировки цели.
 
 Покрытие (состояние реализации): durable-записи пишут события аутентификации рукопожатия и возобновления `shamir-sync`; отказы операций отмены `cancel_request`, `cancel_tx` и `cancel_cursor_admin` (исходы `AlreadyCommitting` и `NotCancellable`) и каждая успешная отмена чужой работы (`cancel_tx` и `cancel_cursor_admin`) аудируются по принципу
-«лучшее из возможного»: при заполненной очереди запись может быть пропущена, а в деталях только целевой дескриптор или id и исход. `GetRecord`, отказы создания курсора и получения страницы курсора также записываются как события класса Security: только имена базы, репозитория и таблицы, операция и код исхода; ключи, значения, фильтры и секреты не записываются. Очередь ограничивает один принципал максимум 32 одновременно ожидающими задачами из общей ёмкости 256; отдельный счётчик имени не позволяет чужому потоку занять его долю. Это предел ожидающей нагрузки, не временное окно и не гарантия записи при заполнении очереди. Для отказов чтения действует объединение по принципалу и ключу (operation, db, repo, table, outcome): одинаковый ключ одного принципала использует окно 3 секунды; первая запись попадает в журнал, повторы увеличивают счётчик, а первое событие после окна содержит repeated: n. Разные принципалы независимы. Неудачный приём в audit queue оставляет состояние объединения без изменений. На принципал хранится максимум 64 ключа; LRU-вытеснение позволяет вытесненному ключу повторно записаться до окончания исходного окна. Всего хранится не более 256 принципалов с LRU-вытеснением, поэтому циклы уникальных ключей или принципалов могут повторно создавать записи. Конкуренция за состояние одного принципала не блокирует другие; неудача неблокирующего доступа может направить событие прямо в ограниченную очередь без изменения состояния, а очередь может отклонить его. Успешное чтение не создаёт событий отказа; пакетное чтение пока не покрыто. alter_repo аудируется как успешное событие result=ok, а не как отказ; полное покрытие DDL и ACL-изменений не заявляется.
+«лучшее из возможного»: в деталях только цель и исход. Отказы `GetRecord`, открытия курсора и получения страницы — события Security: операция, база, репозиторий, таблица и код, без ключей и значений. Эти события отказа не охватывают чтение внутри `Execute`. Успешные типизированные чтения могут давать события Observability с `ok`. Для них действуют дополнительные пределы: 192 задачи всего и 24 на имя. Успешное изменение долговечности репозитория даёт `alter_repo` с `ok`.
 
-**Счётчик отброшенных отказов `cancel_request` — это отказы и потери в этом процессе, а не «записи, пропавшие с диска».** Он увеличивается на каждый отказ в приёме задачи аудита (очередь заполнена, приём закрыт, ожидающая задача сброшена при остановке) и на каждый отказ самой записи, а не на расхождение между ответом клиенту и содержимым `audit.log`. Ответ на `cancel_request` корректен независимо от того, попал ли отказ в аудит, и повторная запись не выполняется. Число отброшенных — диагностика давления на очередь и на диск, а не обещание полноты аудита. Кроме общего предела очереди в 256 задач действует доля одного принципала — 32 задачи (восьмая часть общего предела). Это потолок, а не резерв: он не даёт одному имени занять все 256 слотов в одиночку, но не гарантирует конкретным восьми принципалам по полной доле, если очередь уже занята другими именами. Доля считается точно по имени пользователя: у каждого имени свой счётчик, имена никогда не делят один счётчик. Если обе квоты свободны, но другой submitter удерживает spawn-gate реестра, событие аудита немедленно отбрасывается — caller не ждёт завершения этого отказа. Конкуренция за map-bucket обрабатывается ограниченными неблокирующими повторами `try_entry`, а не синхронным ожиданием писателя bucket. Отказанный admission не публикует счётчик принципала: он принадлежит первой принятой задаче аудита и удаляется, когда её число возвращается к нулю. Освобождение при уничтожении задачи — блокирующий доступ к bucket на audit worker, а при остановке runtime может выполняться на submitter. Запись в реестре создаётся только после успешного резервирования общего слота, поэтому каждая опубликованная запись удерживает живой слот, а превышения предела 256 нет. На пути ответа нет ожидания записи аудита, гейта персистентности или сброса; резервирование выполняется под коротким мьютексом spawn-gate. Обновление счётчика (операции записи `scc`) и короткий замок реестра задач при постановке могут кратко ждать другой отказ, который их удерживает. Отказ, не нашедший свободного места по доле, учитывается как отброшенный ровно так же, как отказ при заполненной общей очереди.
+Отказы чтения объединяются на 3 секунды по имени пользователя и ключу (операция, база, репозиторий, таблица, исход). Повторы подавляются; после окна следующая принятая задача передаёт их ненулевое число в `repeated`. Отказ очереди не обновляет окно ключа, но может уже изменить список пользователей. Хранится до 64 ключей на имя и 256 имён; вытеснение по давности допускает досрочную повторную запись. При неудаче `try_lock` событие отбрасывается, а не отправляется в обход объединения.
 
-**Две разные границы ожидания при остановке.** Трёхсекундная константа (`DRAIN_BUDGET`) ограничивает только ожидание уже принятых задач аудита отказов; она ничего не говорит о том, сколько ждёт остановка в целом. Асинхронные ожидания стадии аудита (присоединение планировщика и фонового сброса, финальный сброс) ограничивает общий `AUDIT_TEARDOWN_DEADLINE` (10 секунд, `server_launcher/support/audit_teardown.rs`) — один и тот же для штатной остановки и для обеих ветвей отката запуска. Это бюджет ожиданий, а не жёсткий срок по часам: ожидание задач аудита отказов имеет свой отдельный таймер, а синхронная работа, уже занявшая единственный поток однопоточного runtime (например, запись аудита рукопожатия под тем же гейтом цепочки), дедлайном не прерывается. Порядок внутри этой стадии и есть гарантия: приём новых задач закрывается, планировщик периодических задач получает сигнал остановки, дожидаются уже принятые задачи аудита отказов (не дольше трёх секунд: по истечении ещё не начавшиеся задачи отбрасываются, а остановка помечается нештатной), и планировщик присоединяется ДО того, как начнётся финальный сброс (поэтому запланированная контрольная точка аудита не может перемешаться с финальной синхронизацией журнала и записью якоря), затем останавливается и присоединяется фоновый сброс, и только после этого выполняется финальный сброс буфера, запись якоря цепочки и метаданных в хранилище `server_meta` (каталог `data_dir/server_meta`, его открывает загрузчик). Финальный сброс сам захватывает тот же синхронный гейт персистентности, что и контрольная точка, и делает это на blocking-потоке: ни захват гейта, ни `fsync`, ни `SyncAll` в fjall не ждут в опросе future остановки. Планировщик получает сигнал до присоединения, поэтому ожидание не может растянуться до следующего тика (для финализации ключей идентичности — час). Контрольная точка планировщика тоже выполняется на blocking-потоке, а не на рабочем потоке runtime, поэтому удержанный ею гейт не мешает сработать дедлайну даже на однопоточном runtime.
+**Счётчик отброшенных задач общий**, а не только для `cancel_request`. Он учитывает отказы при постановке, сброс до запуска и ошибки записи, а не расхождения с диском. Ответ не ждёт записи, повторной попытки нет. Вместе учитываются ожидающие и выполняющиеся задачи: максимум 256, из них до 32 на точное имя пользователя. Это потолок, а не резерв. Занятый мьютекс постановки, исчерпание ограниченных попыток `try_entry`, закрытый приём или превышение любой квоты приводят к потере события. Счётчик имени публикуется после занятия общего слота; при освобождении последнего слота имени запись удаляется с блокирующим доступом к таблице.
 
-**Последний шаг стадии аудита выполняется только после всех трёх условий.** Финальный сброс буфера, запись якоря цепочки и метаданных — это и есть «финальное закрытие», и оно запускается ТОЛЬКО когда внутри `AUDIT_TEARDOWN_DEADLINE` выполнены все три условия: (а) планировщик периодических задач остановился и присоединился, (б) фоновый сброс остановился и присоединился, (в) ожидание принятых задач аудита отказов установило, что незавершённой принятой работы не осталось. Если хотя бы одно условие не выполнено, задача всё ещё может находиться внутри гейта персистентности, а принятая задача отказа — ещё дойти до собственной встроенной контрольной точки, а значит финальное закрытие, запущенное сейчас, могло бы выполниться РАНЬШЕ неё — тот самый порядок, ради которого стадия существует, был бы инвертирован именно там, где это важнее всего. Поэтому в этом случае финальное закрытие не запускается вовсе, в отчёт попадает `audit final close not attempted …`, и это означает: финальное закрытие не сохранило последние буферизованные события аудита и якорь цепочки (задача, не уложившаяся в дедлайн, ещё может записать часть или всё), а следующий запуск проверяет цепочку так же, как после аварийного завершения, и может отказать при недопустимом хвосте. Отказ фонового сброса различается по слою. Строку с префиксом `audit flusher task did not join cleanly: …` формирует сама стадия остановки (общая для штатной остановки и обеих ветвей отката запуска), а хвост сообщения приходит из одного из двух мест: от обёртки задачи, которая вернула защёлкнутый отказ вложенной блокирующей задачи сброса (обёртка к этому моменту завершилась и вернула этот текст, значит вложенная работа остановлена — совпадение с защёлкнутым сбоем это доказывает, и финальное закрытие всё равно выполняется, сбрасывая оставшийся буфер), либо от `JoinError` самой обёртки (паника или отмена задачи — ничто не доказывает остановку вложенной блокирующей работы, поэтому финальное закрытие НЕ запускается, как и при нарушении любого другого из трёх условий). Финальное закрытие выполняется на ОТДЕЛЬНОМ потоке, а не в общем blocking-пуле: отменённые задачи аудита отказов ещё держат ссылки на writer, пока их не заберёт рабочий, поэтому занятый пул мог бы исчерпать дедлайн до начала закрытия. Ожидание по-прежнему ограничено общим дедлайном, а истёкшее ожидание не отменяет уже начатый `fsync`.
+**Остановка аудита.** Сначала закрывается приём и сигнализируется остановка планировщика. На дренаж принятых задач отведено до 3 секунд. При истечении этого таймера отменяются ещё не начатые задачи и фиксируется ошибка. Затем сервер ждёт планировщик и останавливает и присоединяет фоновый сброс. Для этих ожиданий и финального закрытия действует общий срок 10 секунд от входа в стадию, в том числе при откате запуска. В `serve` внешний бюджет может прервать всю стадию раньше, даже во время дренажа. Синхронную работу таймер не прерывает.
 
-**Что показывает отчёт при истечении дедлайна или ошибке сброса.** У каждого отдельного отказа свой фиксированный префикс, и каждый попадает в отчёт в момент наблюдения; более поздний тайм-аут не теряет уже записанную ошибку. Одно и то же сообщение защёлкнутого сбоя фонового сброса попадает в отчёт ОДИН раз: наблюдение при присоединении регистрируется под своим префиксом, а повторное наблюдение того же текста при финальном закрытии подавляется. Префиксы: `stores still held after the release timeout …` (последняя завершённая проба показала удерживаемые блокировки каталогов; это снимок наблюдения, а не утверждение о состоянии ровно в момент дедлайна; немедленный перезапуск тех же `data_dir` может завершиться `Locked`), `store release could not be verified …` (занятый blocking-пул оставляет состояние НЕИЗВЕСТНЫМ только если ещё нет первого пригодного наблюдения; после завершённой пробы с удерживаемыми блокировками последующий тайм-аут пробы возвращает `StillLocked` по предыдущему завершённому наблюдению; неудачная проба, неполное обнаружение хранилищ или исчерпанный бюджет до запуска пробы также оставляют состояние НЕИЗВЕСТНЫМ), `audit teardown exceeded …` (стадия не уложилась в дедлайн, с указанием шага), `scheduler did not stop within …` (планировщик не остановился), `audit flusher task did not join cleanly: …` (фоновый сброс не присоединился), `audit flush failed at shutdown: …` (финальный сброс буфера или журнала), `audit anchor or metadata write failed at shutdown: …` (запись якоря цепочки или метаданных), `audit final close not attempted: …` (финальное закрытие не запускалось, потому что планировщик, фоновый сброс или ожидание дренажа отказов не уложились в дедлайн) и `audit flush task did not complete: …` (задача сброса не завершилась: dedicated final-close thread не удалось запустить или его результат не был получен) и `refusal audit drain expired: …` (ожидание принятых задач аудита отказов истекло: ещё не начавшиеся задачи отброшены, уже работающие больше не ожидаются). Сам `ShutdownReport` хранит строки с этими фиксированными префиксами, а не типизированные варианты: супервизор и оператор различают причины по префиксу, поэтому префикс — часть контракта. Любая из них делает отчёт нештатным: код возврата, который выводит супервизор или встраивающий процесс, — 70 (`exit_code()`), даже если все репозитории сохранены чисто. Сам отчёт не завершает процесс принудительно: ни `main.rs`, ни служба Windows не вызывают `std::process::exit`, они возвращают этот код после возврата `serve`, а процесс завершается позже, когда закрывается runtime, поэтому дедлайн ограничивает стадию аудита, а не срок жизни процесса. Откат неудавшегося запуска возвращает исходную ошибку запуска, а не отчёт с кодом 70. Нечитаемый репозиторий по-прежнему отмечается отдельно.
+**Последний шаг стадии аудита выполняется только после всех трёх условий.** Финальный сброс буфера, запись якоря цепочки и метаданных — это и есть «финальное закрытие», и оно запускается ТОЛЬКО когда выполнены все три условия: (а) планировщик периодических задач остановился и присоединился, (б) фоновый сброс остановился и присоединился, (в) ожидание принятых задач аудита отказов установило, что незавершённой принятой работы не осталось. Если хотя бы одно условие не выполнено, задача всё ещё может находиться внутри гейта персистентности, а принятая задача отказа — ещё дойти до собственной встроенной контрольной точки, а значит финальное закрытие, запущенное сейчас, могло бы выполниться РАНЬШЕ неё — тот самый порядок, ради которого стадия существует, был бы инвертирован именно там, где это важнее всего. Поэтому в этом случае финальное закрытие не запускается вовсе, в отчёт попадает `audit final close not attempted …`, и это означает: финальное закрытие не сохранило последние буферизованные события аудита и якорь цепочки (задача, не уложившаяся в дедлайн, ещё может записать часть или всё), а следующий запуск проверяет цепочку так же, как после аварийного завершения, и может отказать при недопустимом хвосте. Отказ фонового сброса различается по слою. Строку с префиксом `audit flusher task did not join cleanly: …` формирует сама стадия остановки (общая для штатной остановки и обеих ветвей отката запуска), а хвост сообщения приходит из одного из двух мест: от обёртки задачи, которая вернула защёлкнутый отказ вложенной блокирующей задачи сброса (обёртка к этому моменту завершилась и вернула этот текст, значит вложенная работа остановлена — совпадение с защёлкнутым сбоем это доказывает, и финальное закрытие всё равно выполняется, сбрасывая оставшийся буфер), либо от `JoinError` самой обёртки (паника или отмена задачи — ничто не доказывает остановку вложенной блокирующей работы, поэтому финальное закрытие НЕ запускается, как и при нарушении любого другого из трёх условий). Финальное закрытие выполняется на ОТДЕЛЬНОМ потоке, а не в общем blocking-пуле: отменённые задачи аудита отказов ещё держат ссылки на writer, пока их не заберёт рабочий, поэтому занятый пул мог бы исчерпать дедлайн до начала закрытия. Ожидание по-прежнему ограничено общим дедлайном, а истёкшее ожидание не отменяет уже начатый `fsync`.
 
-**Тайм-аут останавливает ожидание, а не `fsync`.** Истёкший дедлайн аудита прекращает ждать: остановка переходит к сбросу репозиториев и к освобождению каталога, а задача сброса, уже находящаяся внутри `fsync`/`SyncAll`, продолжает выполняться — её нельзя прервать, и прерывать её небезопасно. Поэтому отчёт может быть нештатным, а запись — всё равно дописаться позже (или остаться незавершённой, если процесс завершится). Незапущенные задачи аудита отказов (принятые, но ещё не вошедшие в writer) сбрасываются не по дедлайну аудита, а по истечении трёхсекундного ожидания очереди отказа (`DRAIN_BUDGET`), и учитываются как отброшенные; задачи, уже вошедшие в writer, дорабатывают — дедлайн аудита лишь прекращает их ждать. Задача, отправленная уже после закрытия приёма (`close()`), не запускается вовсе: `close()` берёт ТОТ ЖЕ мьютекс, что и решение «зарегистрировать или не запускать» перед созданием задачи, поэтому закрытие не может вернуться, пока такое решение выполняется, а дескриптор уже запущенной задачи лежит в списке, который сбрасывает очередь.
+**Что показывает отчёт при истечении дедлайна или ошибке сброса.** У каждого отдельного отказа свой фиксированный префикс, и каждый попадает в отчёт в момент наблюдения; более поздний тайм-аут не теряет уже записанную ошибку. Одно и то же сообщение защёлкнутого сбоя фонового сброса попадает в отчёт ОДИН раз: наблюдение при присоединении регистрируется под своим префиксом, а повторное наблюдение того же текста при финальном закрытии подавляется. Префиксы: `stores still held after the release timeout …` (последняя завершённая проба показала удерживаемые блокировки каталогов; это снимок наблюдения, а не утверждение о состоянии ровно в момент дедлайна; немедленный перезапуск тех же `data_dir` может завершиться `Locked`), `store release could not be verified …` (занятый blocking-пул оставляет состояние НЕИЗВЕСТНЫМ только если ещё нет первого пригодного наблюдения; после завершённой пробы с удерживаемыми блокировками последующий тайм-аут пробы возвращает `StillLocked` по предыдущему завершённому наблюдению; неудачная проба, неполное обнаружение хранилищ или исчерпанный бюджет до запуска пробы также оставляют состояние НЕИЗВЕСТНЫМ), `audit teardown exceeded …` (стадия не уложилась в дедлайн, с указанием шага), `scheduler did not stop within …` (планировщик не остановился), `audit flusher task did not join cleanly: …` (фоновый сброс не присоединился), `audit flush failed at shutdown: …` (финальный сброс буфера или журнала), `audit anchor or metadata write failed at shutdown: …` (запись якоря цепочки или метаданных), `audit final close not attempted: …` (финальное закрытие не запускалось, потому что планировщик, фоновый сброс или ожидание дренажа отказов не уложились в дедлайн) и `audit flush task did not complete: …` (задача сброса не завершилась: dedicated final-close thread не удалось запустить или его результат не был получен) и `refusal audit drain expired: …` (ожидание принятых задач аудита отказов истекло: ещё не начавшиеся задачи отброшены, уже работающие больше не ожидаются). Для этих ошибок `ShutdownReport` хранит строки с фиксированными префиксами; истечения ожиданий владельца дополнительно типизированы: супервизор и оператор различают причины по префиксу, поэтому префикс — часть контракта. Любая из них делает отчёт нештатным: код возврата, который выводит супервизор или встраивающий процесс, — 70 (`exit_code()`), даже если все репозитории сохранены чисто. Сам отчёт не завершает процесс принудительно: после `serve` консольный сервер возвращает код, а служба Windows сообщает его диспетчеру служб. При нештатном отчёте ожидание остановки runtime ограничено. Откат неудавшегося запуска возвращает исходную ошибку запуска, а не отчёт с кодом 70. Нечитаемый репозиторий по-прежнему отмечается отдельно.
 
-**Планировщик резервного копирования и блокировка каталога данных живут дольше дедлайна остановки.** Порядок при штатной остановке прежний: задача планировщика резервного копирования и её текущий прогон дожидаются ДО сброса репозиториев. Дедлайн `serve` (30 секунд) ограничивает всю остановку целиком (дренаж соединений и фоновых задач, ожидание планировщика резервного копирования, стадии аудита и репозиториев, освобождение хранилищ): при истечении сбрасывается та стадия, что ещё выполняется, а отчёт помечается нештатным; но дедлайн не обрывает запланированную задачу и не освобождает блокировку каталога данных. Загружающий путь забирает и задачу, и блокировку у дескриптора сервера ДО запуска дедлайна, а future остановки берёт этого владельца по `&mut`, не забирая его себе: поэтому при истечении дедлайна future отбрасывается, а работник дожидается уже после дедлайна. Блокировка освобождается при возврате внутренней `drain`, то есть ДО того, как `serve` вернёт отчёт, и только после того, как работник закончил. Практическое следствие: остановка может длиться дольше дедлайна — ровно на время работы нативного работника резервного копирования, который уже прошёл свою последнюю точку проверки отмены. Ожидание работника — это сигнал о завершении прогона (канал планировщика), а не join нативного потока.
+**Тайм-аут останавливает ожидание, а не `fsync`.** Истёкший дедлайн аудита прекращает ждать: остановка переходит к следующим стадиям (сброс репозиториев возможен только при безопасном порядке), а задача сброса, уже находящаяся внутри `fsync`/`SyncAll`, продолжает выполняться — её нельзя прервать, и прерывать её небезопасно. Поэтому отчёт может быть нештатным, а запись — всё равно дописаться позже (или остаться незавершённой, если процесс завершится). Незапущенные задачи аудита отказов (принятые, но ещё не вошедшие в writer) сбрасываются, если дренаж успел зафиксировать истечение трёхсекундного ожидания очереди отказа (`DRAIN_BUDGET`), и учитываются как отброшенные; задачи, уже вошедшие в writer, дорабатывают — дедлайн аудита лишь прекращает их ждать. Задача, отправленная уже после закрытия приёма (`close()`), не запускается вовсе: `close()` берёт ТОТ ЖЕ мьютекс, что и решение «зарегистрировать или не запускать» перед созданием задачи, поэтому закрытие не может вернуться, пока такое решение выполняется, а дескриптор уже запущенной задачи лежит в списке, который сбрасывает очередь.
 
-**Известные ограничения: чего дедлайн не покрывает.** Отмена внутри нативного прогона резервного копирования проверяется между этапами (preflight, копирование, retention); внутри хеширования файлов она проверяется ТОЛЬКО в retention-проходе — его проверка отмены опрашивается между порциями по 1 MiB, перед каждым чтением (`offline.rs`, `offline/v2_verify.rs`), поэтому хеширование кандидата на удаление прерывается запросом остановки. Обычная (не retention) проверка, проверка при восстановлении и самопроверка писателем этого хука не получают и хешируют весь объём до конца: прогон, вошедший в длинное хеширование вне retention, доработает его до конца. Синхронная работа вне пути аудита и вне запланированного бэкапа дедлайном не прерывается, но больше не занимает рабочий поток runtime там, где это важно: на blocking-потоке идут сборка мусора счётчиков и тик аудита-контрольной точки (`boot/scheduler.rs`), а также периодические и финальные снимки метаданных сервера (`engine/server/meta_sinks.rs`), и остановка их дожидается. Тики lockout/rate-limit/session-GC и финализации идентичности по-прежнему идут на рабочем потоке планировщика: они короткие и дедлайном не прерываются. Дедлайн не может прервать `fsync` и не может прервать блокирующее чтение на единственном рабочем потоке runtime — он только прекращает ожидание и помечает отчёт нештатным.
+**Планировщик резервного копирования и блокировка каталога.** Обычно планировщик дожидаются до сброса репозиториев. В `serve` на основную остановку отводится 30 секунд. По истечении срока незавершённая стадия прерывается, отчёт становится нештатным. Владелец задач и блокировки извлечён заранее и передан по ссылке: после дедлайна предусмотрены дополнительные ограниченные ожидания, в том числе планировщика. Если работа ещё возможна, сброс репозиториев могут пропустить. Блокировка `data_dir` снимается до возврата отчёта только при подтверждённом завершении работ и чистом отчёте. Иначе она остаётся до выхода процесса: для повторного запуска недостаточно дождаться возврата `serve`.
+
+**Что не прерывает дедлайн.** При остановке сервер передаёт сигнал отмены и в online-копирование, и в проверку кандидатов на удаление (retention). При потоковом копировании и хешировании файлов, в том числе при проверке уже скопированных данных перед seal, отмена проверяется перед каждым чтением порции до 1 МиБ. Уже начатое чтение или `fsync` сигнал не прерывает. Обычная проверка манифеста v2, в том числе при восстановлении и финальной самопроверке писателя, не проверяет этот сигнал между порциями.
+
+Контрольные точки аудита и периодические и финальные снимки метаданных выполняются на blocking-потоках. Ожидание при остановке ограничено. Очистка lockout, rate-limit и сессий и финализация идентичности выполняются на потоке планировщика. Дедлайн не прерывает синхронную работу.
 
 **Восстановление при запуске.** Удерживая серверную блокировку `data_dir`,
 сервер до начала записи проверяет HMAC всех сохранённых записей в `audit.log`
@@ -1625,10 +1611,10 @@ HMAC-связи остаются единственной инстанцией �
 Оба якоря продвигаются durably на каждой границе ротации (до того, как
 старейшие архивы могут быть удалены по retention) и при каждом **успешном**
 закрытии аппендера аудита (финальный сброс фиксирует финальную позицию);
-порядок записи выбран так, чтобы сбой между двумя записями всё равно
-восстанавливался. Отличайте сбой процесса от потери питания: сбой процесса
-не равнозначен потере питания и сам по себе файловую последовательность не нарушает,
-тогда как потеря питания может её нарушить. На Unix сброс (fsync) записи
+сначала записывается `audit_checkpoint`, затем `server_meta`. При сбое между
+записями якоря могут различаться: при запуске каждый проверяется отдельно.
+После аварийного завершения процесса восстановление зависит от сохранившихся файлов.
+На Unix сброс (fsync) записи
 родительского каталога выполняется после переоткрытия активного файла при
 восстановлении на запуске, после ротации и после каждого успешного удаления
 архива при прореживании; на Windows эквивалентной гарантии для записи каталога
@@ -1647,11 +1633,11 @@ HMAC-связи остаются единственной инстанцией �
 `AuditKeyRead`, `AuditCheckpointRead`, `AuditAppenderCheckpoint`,
 `AuditMetaCheckpoint`) в вывод не попадают — они перечислены здесь только для
 навигации по коду.
-Online-копия, снятая сервером **этой** версии, по построению audit-согласована:
+При создании online-копии сервер защищает журнал от рассогласования с якорями:
 проход data-каталога сначала копирует хранилища якорей (`audit_checkpoint`,
 `server_meta`) и только затем перечисляет и копирует файлы аудита — архивы и
-последним активный `audit.log`, — поэтому якорь в копии не указывает за хвост
-журнала, в том числе когда аппендер ротирует журнал во время копирования (см.
+последним активный `audit.log`. Если при повторном обходе обнаружился новый архив,
+сервер повторяет сбор. Если согласованный набор файлов собрать не удалось, копия отклоняется (см.
 [раздел «Audit-файлы в online-копии»](#audit-файлы-в-online-копии)).
 Копия, снятая более старой версией сервера (или собранная вручную), может
 пройти проверку манифеста (он проверяет байты файлов, а не согласованность
