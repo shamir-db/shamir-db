@@ -12,6 +12,7 @@ use crate::bootstrap::password_verifier;
 use crate::config::KdfConfig;
 use crate::quarantine_release::{run, QuarantineReleaseArgs, ReleaseError};
 use crate::server_meta::ServerMetaStore;
+use crate::tests::boot::format_stamp::support::{write_newer_stamp, DirSnapshot};
 use crate::user_directory::FjallUserDirectory;
 
 fn kdf() -> KdfConfig {
@@ -142,9 +143,9 @@ fn quarantine_release_refuses_active_newer_migration_before_password() {
 #[test]
 fn quarantine_release_refuses_newer_stamp_without_changes() {
     let temp = quarantined();
-    crate::tests::boot::format_stamp::support::write_newer_stamp(temp.path());
+    write_newer_stamp(temp.path());
     let active = token_is_active(&temp);
-    let before = crate::tests::boot::format_stamp::support::DirSnapshot::take(temp.path());
+    let before = DirSnapshot::take(temp.path());
     let args = QuarantineReleaseArgs {
         user: "admin".to_string(),
         actor: "test-operator".to_string(),
