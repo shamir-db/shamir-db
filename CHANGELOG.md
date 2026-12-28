@@ -43,6 +43,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   exhaustively constructible (≈190 in-tree literals).
 
 ### Fixed
+- Rust, Node, and TypeScript migration clients classify unsupported operations and deferred migrations from typed wire fault codes, not locally rendered message text; uncertain post-send failures remain conservative. TypeScript repository durability builders now preserve all three u64 limits as `bigint` through wire encoding and decoding.
 - Node binding: a batch reply with a skipped result carrying the
   `visibility_dependency_pending` marker on an unplanned slot failed with an
   encoding error instead of reaching the caller.

@@ -274,23 +274,33 @@ function dbErrorDetail(error: ShamirDbErrorShape): string {
 }
 
 /**
+ * Faults that do not prove the apply changed nothing (the mirror of
+ * `may_follow_an_applied_step` in `error.rs`): a reply replaced after the run,
+ * a malformed reply, a write-ahead log in doubt, and the coarse `validation`,
+ * which also carries limits met on the way.
+ */
+const MAY_FOLLOW_AN_APPLIED_STEP: ReadonlySet<string> = new Set([
+  'internal',
+  'timeout',
+  'result_too_large',
+  'validation',
+  'wal_durability',
+  'wal_outcome_unknown',
+  'wal_requires_reopen',
+  'protocol_violation',
+  'decode',
+]);
+
+/**
  * Map a DEFINITIVE server rejection from the apply send (a `ShamirDbError`
  * from either runtime — see {@link isShamirDbError}) into the typed
- * migration error — EXCEPT for the non-definitive codes (`timeout`,
- * `limits`, `result_too_large`, and `protocol_violation` — a malformed
- * or missing peer reply AFTER the apply was sent may already have taken
- * effect, so it is uncertainty, never a known outcome) and any
+ * migration error — EXCEPT for {@link MAY_FOLLOW_AN_APPLIED_STEP} and any
  * non-`ShamirDbError` failure, which stay unmapped so the caller types
  * them as unknown-outcome.
  */
 function mapDefiniteServerError(error: unknown): MigrationError | undefined {
   if (!isShamirDbError(error)) return undefined;
-  if (
-    error.code === 'timeout' ||
-    error.code === 'limits' ||
-    error.code === 'result_too_large' ||
-    error.code === 'protocol_violation'
-  ) {
+  if (MAY_FOLLOW_AN_APPLIED_STEP.has(error.code) || error.code.startsWith('unknown_fault(')) {
     return undefined;
   }
   return mapMigrationServerError(error.code, dbErrorDetail(error));
