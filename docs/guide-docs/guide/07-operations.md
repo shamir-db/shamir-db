@@ -288,7 +288,9 @@ security: {
 }
 ```
 
-`authority` is the canonical lowercase `host[:port]` clients dial; a port of `0` stands for the bound port. It serves the `tls` certificate over TLS 1.3, and `nonce_ttl_ms` (1..=30000, default 30000) shortens the life of a one-use request nonce. A client opens a REST session over its authenticated connection and keeps that connection open; closing it, or reconnecting, ends the REST session. REST shares the connection caps, the session's rate and in-flight limits and its login time. Transactions, cursors, subscriptions, replication and credential administration are refused there. Wire contract: [TRANSPORT_HTTP.md](../client-server-protocol-spec/TRANSPORT_HTTP.md). The shell checks it with `rest ping --authority db.example.com:7443` and `rest count <db> <repo> <table> --authority db.example.com:7443`.
+`authority` is the canonical lowercase `host[:port]` clients dial; a port of `0` stands for the bound port. It serves the `tls` certificate over TLS 1.3, and `nonce_ttl_ms` (1..=30000, default 30000) shortens the life of a one-use request nonce. A client opens a REST session over its authenticated connection and keeps that connection open; closing it, or reconnecting, ends the REST session. REST shares the connection caps, the session's rate and in-flight limits and its login time. Transactions, cursors, subscriptions, replication and credential administration are refused there. REST requests also refuse `logout`, `kick` and nonce issuance; only the control connection issues nonces. Wire contract: [TRANSPORT_HTTP.md](../client-server-protocol-spec/TRANSPORT_HTTP.md). The shell checks it with `rest ping --authority db.example.com:7443` and `rest count <db> <repo> <table> --authority db.example.com:7443`.
+
+`kind: unix` requires `profile: plain`; TCP `profile: plain` is loopback-only. `kind: ws` requires a `path` beginning with `/`; `tls_no_export` requires a non-empty `browser_origin_allowlist`. Unknown fields and invalid listener combinations are rejected at startup.
 
 Key login signs the authority the client dialled, the canonical lowercase `host:port` (IPv6 in brackets), and the listener accepts it only if it answers to it. A listener's `authority` is then the only accepted value. Unset, a loopback listener accepts its bound address and `localhost` with the same port, and local IPC its endpoint; on any other address, `0.0.0.0` included, key login is refused and the server warns at start. Set `authority` to the `host:port` clients dial:
 
@@ -312,12 +314,12 @@ listeners: [
 | `keep_active` | Все действующие ключи продолжают работать. |
 | `revoke_all` | Все действующие ключи отзываются; вернуть их нельзя, нужна новая регистрация. |
 
-При любом выборе все сессии пользователя завершаются, включая ту, из которой менялся пароль. Пароль и ключи меняются одной атомарной записью: при сбое остаётся как было. В аудите ключей записывается выбор и, для `revoke_all`, число отозванных ключей.
+При успехе сервер завершает все сессии пользователя, включая текущую. Новый пароль, выбор ключей и аудит ключей записываются одной batch-операцией. Ошибка запроса после отправки не доказывает, что изменение не сохранилось: если commit прошёл, но sync/persist вернул ошибку, исход неизвестен. Не повторяйте вслепую — войдите и выясните действующие пароль и ключи. В аудите записываются выбор и, для `revoke_all`, число отозванных ключей.
 
 - **Подозрение на взлом:** `revoke_all`. Тот, кто с украденной сессией добавил свой ключ, иначе сохранил бы доступ и после смены пароля, и ничто бы об этом не сообщило.
 - **Плановая смена:** `keep_active`, после чего просмотрите `key list` и отзовите (`key revoke KID`) незнакомые ключи.
 
-Пароль меняется из любого клиента:
+Пароль меняется из любого клиента; оболочка требует `--active-keys` и подтверждение (`--yes` в пакетном режиме):
 
 | Клиент | Вызов | Что он сообщает после успеха |
 |---|---|---|
@@ -347,7 +349,7 @@ listeners: [
 shamir-server --config db.ktav recover-superuser --user <имя> --actor <кто восстановил>
 ```
 
-Только от root (Unix) или из консоли с повышенными правами Administrator (Windows). Команда печатает новый одноразовый токен (24 часа, показывается один раз), отзывает ключи и сессии этой учётной записи и позволяет ей снова задать свой пароль; остальные учётные записи не меняются, событие `recover_superuser` пишется в аудит ключей и в аудит сервера (`audit.log`, записи `intent` до изменений и `ok` после); если цепочка аудита сервера не проходит проверку, команда отказывает, не меняя учётную запись. На Unix после проверки прав команда работает уже не от root, а от владельца данных; через симлинки (на Windows — reparse points, на любой глубине `users/` и `server_meta/`) она не ходит. Условия и ограничения: IMPLEMENTATION_GUIDE.md §5.6 в `client-server-protocol-spec`.
+Только от root (Unix) или из консоли с повышенными правами Administrator (Windows). Команда печатает новый одноразовый токен (24 часа, показывается один раз), отзывает ключи выбранного суперпользователя и позволяет ему задать пароль. Отказ — если пользователя нет, он не суперпользователь или отключён. Если другой пользователь всё ещё имеет неиспользованный действующий bootstrap-токен, команда отказывает; просроченный чужой токен сначала нейтрализуется заменой verifier. В server audit пишутся `intent` до изменений и `ok` после; сломанная цепочка аудита приводит к отказу до изменения учётной записи. В аудите ключей фиксируется `recover_superuser`. Сбой после сброса доступа (например, финальная запись аудита или запись token record) может вернуть ошибку при уже изменённом состоянии; при такой ошибке повторите команду. На Unix после проверки прав команда работает от владельца данных; через ссылки не ходит. Условия: IMPLEMENTATION_GUIDE.md §5.6 в `client-server-protocol-spec`.
 
 Bootstrap создаёт только первого суперпользователя. Если в каталоге уже есть суперпользователь, а учётной записи с именем `--bootstrap-user` (по умолчанию `admin`) нет, сервер ничего не создаёт и пишет в WARN имена существующих.
 
@@ -359,7 +361,7 @@ Bootstrap создаёт только первого суперпользова�
 shamir-server --config db.ktav replace-server-key --actor <кто заменил>
 ```
 
-Команда спрашивает подтверждение (ответ `yes`; без терминала нужен `--yes`), отказывает, пока сервер работает, и печатает старый и новый pin. Заменяются ключ личности (без окна перекрытия), `server_secret`, `lockout_secret` и ключ билетов; секреты на экран не выводятся. Дальше: запустить сервер и по отдельному каналу передать новый pin клиентам, в `pin` профилей оболочки и в `replication.upstream_pins` реплик. `audit_chain_key` не меняется, а резервные копии, снятые раньше, содержат прежний ключ: после `restore` команду надо повторить. Плановой смены ключа с окном перекрытия нет. Коды выхода: 0 — заменено, 1 — отказ. Подробно: IMPLEMENTATION_GUIDE.md §5.3 в `client-server-protocol-spec`.
+Сначала команда пытается взять maintenance lock и отказывает, если сервер работает; после проверки format stamp она требует подтверждение (ввести ровно `yes`; без терминала нужен `--yes`). Далее audit chain проверяется до изменений; ошибка проверки означает отказ без замены. После начала замены возможна ошибка, хотя ключ уже сменился; финальная запись аудита может не сохраниться — тогда команда всё равно сообщает успех и печатает предупреждение. При успехе выводятся старый и новый pin. Меняются ключ личности (без окна перекрытия), `server_secret`, `lockout_secret` и ключ билетов; секреты не выводятся. Запустите сервер и по отдельному доверенному каналу передайте новый pin клиентам, в `pin` профилей оболочки и в `replication.upstream_pins` реплик. Старые backup сохраняют прежний ключ, поэтому после restore повторите замену. `audit_chain_key` не меняется. Плановой ротации с перекрытием нет. Условия: IMPLEMENTATION_GUIDE.md §5.3 в `client-server-protocol-spec`.
 
 ### Офлайн-команды, запущенные от root или Administrator
 
@@ -371,24 +373,24 @@ shamir-server --config db.ktav replace-server-key --actor <кто заменил
 
 | Команда | С чьими правами | Что нужно учётной записи службы |
 |---|---|---|
-| `doctor`, `access-tree` (без `--connect`), `release-quarantine`, `recover-superuser`, `replace-server-key` | владелец `users/` (иначе владелец `data_dir`) | ничего сверх самих данных |
+| `doctor`, `access-tree` (без `--connect`), `release-quarantine`, `recover-superuser`, `replace-server-key`, `replication-seed-holds` | владелец `users/` (иначе владелец `data_dir`) | ничего сверх самих данных |
 | `format-migrate` (и `--plan`) | то же | читать снимок `--from-backup` |
 | `logical-export`, `replication-seed-export` | то же | создать `--output` / `--out` |
 | `replication-seed-install` | то же; для ещё не созданного `data_dir` — тот, кто управляет родительским каталогом | читать `--artifact` |
-| `logical-import` | кто управляет родителем `--target`; в непустой `--target` — владелец данных | читать `--input` |
+| `logical-import` | кто управляет родителем `--target`; если цель уже непустая — владелец данных | читать `--input` |
 | `restore` | кто управляет родителем `data_dir` | читать `--from` |
 | `backup` | владелец данных | создать и записать `--to` |
 
 **Задания `backup` от root меняются.** Раньше `backup` из cron или systemd писал в каталог, доступный только root. Теперь он работает как учётная запись службы, и `--to` должен быть ей доступен, например `install -d -o shamir -g shamir -m 0700 /backup/shamir`; иначе команда отказывает и называет uid и gid. Снимки принадлежат учётной записи службы: копии, которые она не должна менять, уносите в другое место.
 
-- Если всё, что выше данных, изменить может только root, `restore` и `logical-import` остаются root (чтобы читать источник, недоступный службе). `restore` затем отдаёт новый `data_dir` владельцу прежнего. Когда прежнего владельца нет, результат принадлежит root: команда предупреждает, выполните `chown -R` на учётную запись службы.
+- Если всё, что выше данных, изменить может только root, `restore` и `logical-import` остаются root, чтобы читать недоступный службе источник. `logical-import` отказывает для непустой цели, кроме подтверждённого retry с совпадающей receipt и integrity check. `restore` затем отдаёт новый `data_dir` прежнему владельцу; если владельца нет, результат остаётся root-owned — выполните `chown -R` на службу.
 - Отказ, а не догадка: каталоги на пути принадлежат разным учётным записям или открыты на запись посторонним; данные root лежат внутри чужого каталога; на пути стоит симлинк, положенный не root и не той учётной записью, на которую переходит команда; `users/` — симлинк.
 - Ни `backup`, ни `restore` не переносят set-uid, set-gid и sticky: у копий остаются только биты `0o777`. Каталог снимка, staging-каталоги и каталог, восстановленный `restore` или созданный `logical-import`, имеют права `0700`.
 - Старые снимки, сделанные от root, принадлежат root. Для `format-migrate --from-backup` они должны читаться учётной записью службы.
 
 - Данные root (`users/` принадлежит root), при которых команда остаётся root: проверяется каждый объект в `data_dir` на любой глубине — чужой владелец или запись для посторонних дают отказ. Проверка ограничена 64 уровнями вложенности и 4 194 304 объектами; сверх этого — отказ, а не пропуск. Назначение `backup --to`, `logical-export --output` и `replication-seed-export --out` тогда тоже должно лежать там, где путь может менять только root.
 
-**Windows, консоль с повышенными правами.** Права не понижаются. Команды из таблицы отказывают, если сам `data_dir` или что-либо внутри него — reparse point (симлинк, junction); `data_dir`, `users/` и `server_meta/` на время работы нельзя переименовать или заменить. `restore` и `logical-import` отказывают, если сама цель — reparse point или если в родительский каталог цели может писать кто-то кроме Administrators, SYSTEM и запустившей учётной записи (так настроены, например, подкаталоги `C:\ProgramData` и корень несистемного диска по умолчанию). То же требование к каталогу `backup --to` (или ближайшему существующему над ним) и к каталогу, где `logical-export` и `replication-seed-export` создают результат; подготовить его: `icacls D:\backups /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"`. Новый `data_dir` получает права родителя: после `restore` заново выдайте доступ учётной записи службы (`icacls`). Остаётся окно, которое так не закрыть: учётная запись службы может добавить ссылку уже после проверки, поэтому для `data_dir`, чьему содержимому вы не доверяете, запускайте команду от самой учётной записи службы (`recover-superuser` требует Administrator).
+**Windows, консоль с повышенными правами.** Права не понижаются. `recover-superuser` и `replace-server-key` закрепляют корень, `users/`, `server_meta/` и служебные файлы аудита; зарезервированные audit-файлы проверяются, но не закрепляются. `backup`, `doctor`, `format-migrate`, `logical-export`, `replication-seed-export`, `replication-seed-install`, `replication-seed-holds`, `release-quarantine` и `access-tree` без `--connect` проверяют дерево существующего `data_dir`; `replication-seed-verify` исключён. Цель `restore` и `logical-import` проверяется отдельно, вместе с защищённостью родителя. Reparse point в проверяемых местах даёт отказ. `data_dir`, проверяемые каталоги и каталоги хранения нельзя переименовать/заменить на время работы. Для `restore` и `logical-import` отказ будет, если цель — reparse point или в её родительский каталог может писать кто-то кроме Administrators, SYSTEM и запускающей учётной записи (так настроены, например, подкаталоги `C:\ProgramData` и корень несистемного диска по умолчанию). То же требование к каталогу `backup --to` (или ближайшему существующему над ним) и к каталогу экспорта; пример подготовки: `icacls D:\backups /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"`. Новый `data_dir` получает ACL родителя: после `restore` заново выдайте доступ службе (`icacls`). Остаётся окно: сама служба может добавить ссылку после проверки; для недоверенного `data_dir` запускайте команду от службы (`recover-superuser` требует Administrator).
 
 ### Завершение сессий
 
@@ -404,16 +406,17 @@ shamir-server --config db.ktav replace-server-key --actor <кто заменил
 | Node и TypeScript | `client.logout({ otherSessions })` | `client.kickSessions(user, handle?)` |
 | Административная оболочка | `logout [--others] [--yes]` | `kick USER [--session HANDLE] [--yes]` |
 
-- **Предел 16 сессий на пользователя.** Сессия без соединения занимает место до простоя или вытеснения, а вытесняется только простоявшая больше минуты: программа, входящая на каждую операцию, после 16 входов за минуту получает отказ. Такой программе нужен `logout` вместо простого закрытия. Административная оболочка сама завершает свою сессию после пакетной команды и при выходе из интерактивного режима.
-- **Украли handle и ключ сессии:** `logout --others` из новой сессии или `kick USER`. Простое закрытие соединения сессию не завершает.
+- **Предел 16 сессий на пользователя.** SessionStore и session-family store имеют отдельные пределы по 16. В SessionStore вытесняется сессия, idle не менее 60 секунд; family может быть вытеснена, если она idle по тому же окну и у неё нет активных admissions. Если подходящего кандидата нет, вход отклоняется. Закрытие соединения без `logout` не освобождает место сразу. Оболочка завершает свою сессию после пакетной команды и при выходе из интерактивного режима.
+- **Украли handle и ключ сессии:** `logout --others` завершает все сессии пользователя, включая текущую (ответ ещё возвращается); `kick USER` завершает целевые сессии. В пакетном режиме logout/kick требуют `--yes`. Простое закрытие соединения сессию не завершает.
 - **Одна сессия:** `activity sessions --all` показывает `session_handle` подключённых сессий; `kick USER --session HANDLE` завершает выбранную. Сессию без соединения в списке не видно: её завершает только `kick USER` без `--session`.
 
 ## 2. Конфиг: `.ktav`
 
 Число рабочих потоков сервера задаёт не конфиг, а переменная окружения
-`SHAMIR_WORKER_THREADS` (1..=1024). Без неё — по потоку на ядро, не меньше
-четырёх. HTTP-сервер метрик (`/healthz`, `/readyz`) работает на отдельном
-потоке и отвечает, даже когда все рабочие потоки заняты.
+`SHAMIR_WORKER_THREADS` (1..=1024). Без неё или при пустом значении — число
+доступных ядер, ограниченное диапазоном 4..=1024; непустое некорректное
+значение отклоняется при старте. HTTP-сервер метрик (`/healthz`, `/readyz`)
+запускается после привязки слушателей; отдельный поток для него не заявляется.
 
 Конфиг — файл в формате Ktav ≥ 0.6: без кавычек и запятых, комментарии —
 только целой строкой с префиксом `##`. Минимальный конфиг:
@@ -464,12 +467,12 @@ listeners: [
 - Откройте в firewall именно **UDP**-порт: правило для TCP 7331 его не открывает.
 - Docker: публикуйте с суффиксом, `-p 7331:7331/udp` (вместе с `-p 7331:7331`, если слушаете и TCP).
 - Если UDP по пути заблокирован, клиент получает таймаут соединения; перехода на TCP сам он не делает.
-- Каждое новое соединение сначала проверяет адрес клиента (Retry): это один лишний обмен, и подделанный адрес не занимает чужие пределы.
+- Каждая попытка сначала проверяет адрес клиента (QUIC Retry): неподтверждённая попытка получает Retry, а серверные лимиты занимает только после подтверждения адреса.
 - Миграция адреса выключена: смена адреса клиента (например, перепривязка NAT) обрывает соединение, дальше — reconnect.
-- Остановившийся QUIC-слушатель привязывается заново сам: в логе ошибка, растёт `shamir_listener_failures_total`; после трёх неудач подряд `/readyz` отвечает 503.
-- Предел соединений на адрес (`max_active_connections_per_ip`, все транспорты) считает сеть IPv6 /64 одним хостом, а `::ffff:a.b.c.d` — IPv4-адресом.
-- `profile: plain` для `kind: quic` отклоняется при старте.
-- Браузеры (WebTransport): `profile: tls_no_export` с непустым `browser_origin_allowlist`, те же правила, что у `ws`. Путь всегда `/shamir/v1/browser`. Сертификат должен быть доверенным для браузера (или передан клиентом по хэшу: ECDSA, срок меньше двух недель). Нужен отдельный UDP-порт от `tls_exporter`-слушателя:
+- Остановившийся QUIC-слушатель автоматически пытается привязаться к тому же адресу снова (повтор раз в секунду); ошибка увеличивает `shamir_listener_failures_total`. Если накоплены три последовательные неудачи, `/readyz` отвечает 503, когда observability включён; успешная привязка возвращает readiness.
+- Предел `max_active_connections_per_ip` общий для всех транспортов: IPv6 /64 считается одним хостом, IPv4-mapped IPv6 — соответствующим IPv4-адресом.
+- `profile: plain` для `kind: quic` отклоняется при старте. `kind: quic` требует порт UDP; `tls_exporter` может использовать тот же номер, что TCP, на том же адресе.
+- Браузеры (WebTransport): `profile: tls_no_export` с непустым `browser_origin_allowlist`, тот же Origin policy, что у browser `ws`. Путь фиксирован `/shamir/v1/browser`; указанное поле `path` должно совпадать. Сертификат должен быть доверенным браузером либо передан через `serverCertificateHashes` (ECDSA, срок менее двух недель; поддержка зависит от браузера). Используется общий сертификат/ключ `tls`. UDP bind address/port должен отличаться от другого QUIC-слушателя; TCP может использовать тот же номер порта:
 
 ```
     {
@@ -492,7 +495,7 @@ listeners: [
 | `data_dir` | Корень данных (базы, WAL, сертификаты) |
 | `logging` | Уровень логирования, slow-query threshold, файл |
 | `kdf_defaults` | Параметры Argon2id (memory, time, parallelism) |
-| `argon2_concurrent_max` | По умолчанию 6, если ключ не указан. Лимит одновременно работающих серверных Argon2id KDF при создании пользователей. Обычный вход (проверка proof) не берёт permit вообще: серверный password KDF при нём не запускается; обычная смена пароля тоже. Исключение — первый вход по bootstrap-токену: он запускает ротацию credential, и она идёт вне гейта. Допускается не более `2 ×` этого значения задач (работающих и ожидающих; при максимальной capacity `1024` это `2 048`), остальные отклоняются сразу. Пул блокирующих потоков общий и по умолчанию равен 512, поэтому при значении выше 256 один backlog гейта больше пула и может оттеснить несвязанную блокирующую работу (WAL sync, HTTP-lookup verifier/snapshot). Отдельного пула нет. |
+| `argon2_concurrent_max` | По умолчанию 6, если ключ не указан. Лимит одновременно работающих серверных Argon2id KDF при создании пользователей. Обычный вход (проверка proof) не берёт permit вообще: серверный password KDF при нём не запускается; обычная смена пароля тоже. Исключение — первый вход по bootstrap-токену: он запускает ротацию credential, и она идёт вне гейта. Допускается не более `2 ×` этого значения задач (работающих и ожидающих; при максимальной capacity `1024` это `2 048`), остальные отклоняются сразу. Значение должно быть в `1..=1024`, иначе старт отклоняется. Пул блокирующих потоков общий и по умолчанию равен 512, поэтому при значении выше 256 один backlog гейта больше пула и может оттеснить несвязанную блокирующую работу (WAL sync, HTTP-lookup verifier/snapshot). Отдельного пула нет. |
 | `listeners[]` | Сетевые endpoints (TCP / WebSocket / QUIC, TLS-профили) |
 | `tls` | Пути к сертификату и ключу |
 | `security` | Таймауты, лимиты соединений, query limits |
@@ -500,7 +503,11 @@ listeners: [
 | `audit` | Audit log с ротацией (audit-line-формат файла) |
 | `observability` | Адрес HTTP-сервера метрик |
 
-Сертификат и ключ из `tls` читает rustls на aws-lc-rs; сертификат оператора с RSA-ключом принимается. Протокол рукопожатия RSA не использует, а самоподписанный сертификат, который сервер создаёт сам, ECDSA P-256. RSA-сертификаты оператора тестами не проверялись.
+`tls` использует существующие PEM-файлы, только если присутствуют оба; при отсутствии обоих сервер создаёт пару, а если найден только один — старт отклоняется. Сертификат и ключ из `tls` читает rustls на aws-lc-rs; TLS разрешён только
+в версии 1.3. Операторский RSA-сертификат с подходящим PKCS#8 ключом
+принимается, но PKCS#1 PEM (`RSA PRIVATE KEY`) не принимается: загрузчик
+читает `PRIVATE KEY`. Самоподписанную пару при первом старте сервер создаёт
+через rcgen (ECDSA P-256 по умолчанию).
 
 ### Лимиты выполнения запросов
 
