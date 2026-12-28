@@ -13,6 +13,7 @@ use super::super::harness::{
     migration_set, populated_status_value, predecessor_value, read_request, respond_admin_payload,
     single_admin_op, target, with_error, with_in_flight, DB,
 };
+use super::wire_ops_tests::script_peer;
 
 #[tokio::test]
 async fn applied_head_retries_exact_submission_even_at_end_of_set() {

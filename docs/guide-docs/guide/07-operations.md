@@ -3590,9 +3590,9 @@ expected predecessor and fence generation reported on that unresolved entry.
 The server refuses takeover while an owner is still running; after fencing
 that owner it acquires a new generation and reconciles. It rechecks the
 submitted body checksum and contention. If `in_flight` is already `applied`
-but release is pending, `apply_next` may return `NothingToApply` rather than
-retry release. The server accepts the identical applied request to finish
-release only when the retained marker matches and no live runner pins it;
+but release is pending, `apply_next` repeats that applied migration to finish
+the release, before anything else. The server accepts the identical applied
+request only when the retained marker matches and no live runner pins it;
 a live pin means `schema_migration_in_progress`. A retry that only syncs the journal tail does not clear a retained marker; reopen to reconcile it. An in-doubt
 diagnostic alone does not prove the result, and the client cannot confirm a
 local in-flight attempt; only server evidence can. Never edit an unresolved
@@ -3965,23 +3965,22 @@ Apply **и любые другие application-schema операции — `stat
 `status: "applied"`. Наличие миграции в префиксе само по себе не
 означает, что fence снят.
 
-Для освобождения отправьте прямой типизированный запрос
-`ApplyApplicationSchemaMigration` с теми же метаданными и идентичным
-сохранённым телом уже применённой миграции. Если серверу удаётся
-зарезервировать освобождение соответствующего поколения fence, он
-дописывает только `FenceReleased`, не повторяя DDL. Клиентский `apply_next`
-выбирает следующий неприменённый ординал и не отправляет запрос только
-на освобождение fence. После прямого запроса снова прочитайте `status`:
-успешный ответ apply может вернуть сохранённый результат и без снятия
-fence. Прежде чем продолжать, убедитесь, что fence снят; не запускайте
-следующую миграцию вслепую.
+Для освобождения вызовите `apply_next` с тем же набором (Rust и TypeScript;
+в оболочке — та же команда применения). Клиент повторяет тело именно этой, уже
+применённой миграции: это важнее следующей миграции и ответа
+`NothingToApply`. Сервер дописывает только `FenceReleased`, DDL не повторяется.
+Затем снова прочитайте `status`: успешный ответ может вернуть сохранённый
+результат и без снятия fence. Прежде чем продолжать, убедитесь, что fence снят;
+следующую миграцию применит следующий вызов. Пока fence не снят, `plan` отвечает
+`InDoubt` и направляет к `apply_next`; если раннер ещё жив, все вызовы отвечают
+`InProgress` — дождитесь его.
 
 Для незавершённой операции есть два пути:
 
 * **Возобновление.** Вызовите `apply_next` с тем же набором. Для совпадающей незавершённой миграции клиент передаёт прежнее тело, ожидаемого предшественника и поколение fence из `status`. Сервер отказывает при живом владельце, иначе при захвате нового поколения сверяет записанные намерения. Доказанный эффект не повторяется. Если эффект нельзя доказать или безопасно завершить, сервер отказывает. Отдельной операции reconcile нет.
 * **Вмешательство оператора** требуется, когда reconciliation не может
   доказать или безопасно завершить эффект (например,
-  `schema_migration_postcondition_failed`). При `MigrationError::UnknownOutcome { attempt, .. }` вызовите `resolve_unknown_apply(&attempt, &set)` с исходным набором. По одному `status` резолвер сначала проверяет `in_flight`: совпадение ID и ординала попытки даёт вердикт `InDoubt`. Иначе ошибка `status` (в том числе `MigrationError::InProgress` или `MigrationError::InDoubt`) имеет приоритет над вердиктами. Исключение: если проверенный префикс доказывает применение попытки, код 61 не мешает вернуть `Applied`; код 60 остаётся ошибкой. Без ошибки доказанное применение даёт `Applied`, а при отсутствии доказательства чужая запись `in_flight` даёт `UnmatchedUnresolved`. В остальных случаях результат — `ReadyToApply` при подтверждённой готовности к повтору или `EvidenceUnavailable` при нехватке доказательств. Если сервер записал
+  `schema_migration_postcondition_failed`). При `MigrationError::UnknownOutcome { attempt, .. }` вызовите `resolve_unknown_apply(&attempt, &set)` с исходным набором. По одному `status` резолвер сначала проверяет `in_flight`: совпадение ID и ординала попытки даёт вердикт `InDoubt` (и тогда, когда миграция применена, но fence не снят: вызовите `apply_next`). Иначе ошибка `status` (в том числе `MigrationError::InProgress` или `MigrationError::InDoubt`) имеет приоритет над вердиктами. Исключение: если проверенный префикс доказывает применение попытки, код 61 не мешает вернуть `Applied`; код 60 остаётся ошибкой. Без ошибки доказанное применение даёт `Applied`, а при отсутствии доказательства чужая запись `in_flight` даёт `UnmatchedUnresolved`. В остальных случаях результат — `ReadyToApply` при подтверждённой готовности к повтору или `EvidenceUnavailable` при нехватке доказательств. Если сервер записал
   `Refused` и освободил fence, предыдущие операции не откатываются и база
   снова принимает записи; сверьте каталог с телом миграции. При `in_doubt`
   не меняйте тело и не выполняйте DDL вручную; если эффект установить
