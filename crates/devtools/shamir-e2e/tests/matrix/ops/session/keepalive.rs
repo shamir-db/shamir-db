@@ -6,6 +6,9 @@ use shamir_client::builder::batch::subscribe::Subscribe;
 use shamir_client::builder::write::{doc, Insert};
 use shamir_client::{Client, NamedPushData};
 use shamir_connect::common::time::ns;
+use shamir_query_types::admin::activity::{
+    ActivityKind, ActivityRow, ActivityScope, ListActivityReq,
+};
 use shamir_query_types::TableRef;
 
 use crate::common::{boot, create_db_and_items, options};
@@ -23,7 +26,6 @@ async fn a_quiet_subscriber_pings_so_its_session_is_not_idle() {
         .await
         .expect("setup login");
     create_db_and_items(&setup, DB).await;
-    setup.close().await;
 
     let watcher = Client::connect(options(matrix.tcp))
         .await
@@ -44,14 +46,52 @@ async fn a_quiet_subscriber_pings_so_its_session_is_not_idle() {
         .named_subscription(&reply, &reply.handles)
         .expect("granted");
 
-    // Neither sends anything on its own behalf from here on.
-    for _ in 0..2 {
-        matrix.handle.age_sessions(AGE_NS);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    // The setup client remains connected and usable during the first age.
+    // Wait until both active clients have been observed below the idle age;
+    // the silent session must remain untouched while setup queries activity.
+    matrix.handle.age_sessions(AGE_NS);
+    tokio::time::timeout(AWAIT, async {
+        loop {
+            let page = setup
+                .list_activity(
+                    DB,
+                    ListActivityReq {
+                        scope: ActivityScope::All,
+                        kind: ActivityKind::Sessions,
+                        limit: None,
+                        continuation: None,
+                    },
+                )
+                .await
+                .expect("list sessions after first age");
+            assert_eq!(
+                page.rows.len(),
+                3,
+                "only setup, watcher, and silent sessions exist"
+            );
+            let active_sessions = page
+                .rows
+                .iter()
+                .filter(
+                    |row| matches!(row, ActivityRow::Session { idle_ns, .. } if *idle_ns < AGE_NS),
+                )
+                .count();
+            if active_sessions >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("setup and watcher sessions must be active after first age");
+
+    // A second age expires the silent client; the watcher stays alive because
+    // its keepalive pings continue throughout the wait above.
+    matrix.handle.age_sessions(AGE_NS);
 
     assert!(silent.ping().await.is_err(), "an idle session expires");
     watcher.ping().await.expect("the pinged session stays");
+    setup.close().await;
 
     let writer = Client::connect(options(matrix.tcp))
         .await

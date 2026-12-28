@@ -286,14 +286,40 @@ async fn rest_and_stream_connections_share_the_per_ip_cap() {
         .await
         .expect("connect");
     let rest: SocketAddr = fixture.authority.parse().expect("socket address");
-    // Accepted in order, so these two hold the remaining slots.
-    let _first = TcpStream::connect(rest).await.expect("TCP connect");
-    let _second = TcpStream::connect(rest).await.expect("TCP connect");
+    let config = shamir_transport_tcp::tls::make_client_config_app_authenticated(
+        shamir_transport_tcp::tls::AppLayerServerAuth::exporter_bound(),
+    )
+    .expect("client TLS config");
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+    let mut third_hello = rustls::ClientConnection::new(config, name).expect("TLS client");
+    let mut hello = Vec::new();
+    third_hello
+        .write_tls(&mut hello)
+        .expect("encode ClientHello");
+    let mut first = TcpStream::connect(rest).await.expect("TCP connect");
+    let mut second = TcpStream::connect(rest).await.expect("TCP connect");
     let mut third = TcpStream::connect(rest).await.expect("TCP connect");
-    let mut byte = [0u8; 1];
-    let read = tokio::time::timeout(Duration::from_secs(3), third.read(&mut byte))
-        .await
-        .expect("closed at once, not held until the handshake timeout");
+    // The third socket may already have been refused; otherwise send a valid
+    // ClientHello so listener handshake expiry cannot explain a quick refusal.
+    let _ = third.write_all(&hello).await;
+
+    let mut first_byte = [0u8; 1];
+    let mut second_byte = [0u8; 1];
+    let mut third_byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            biased;
+            read = first.read(&mut first_byte) => {
+                panic!("first held connection closed before third refusal: {read:?}")
+            }
+            read = second.read(&mut second_byte) => {
+                panic!("second held connection closed before third refusal: {read:?}")
+            }
+            read = third.read(&mut third_byte) => read,
+        }
+    })
+    .await
+    .expect("third connection refusal hang bound");
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
     let refused: Result<Client, ClientError> = Client::connect(options(fixture.tcp)).await;
     assert!(refused.is_err(), "the stream listener shares the cap");

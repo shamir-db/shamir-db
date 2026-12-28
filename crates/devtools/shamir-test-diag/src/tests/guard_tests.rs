@@ -72,8 +72,18 @@ fn watchdog_dumps_once_while_guard_is_alive() {
         "watchdog_dumps_once_while_guard_is_alive",
         Duration::from_millis(120),
     );
-    std::thread::sleep(Duration::from_millis(500));
-    let first = captured(&capture);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let first = loop {
+        let output = captured(&capture);
+        if output.contains("watchdog: FIRED") {
+            break output;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "watchdog output was not captured within 30 seconds"
+        );
+        std::thread::yield_now();
+    };
     assert_eq!(
         first.matches("watchdog: FIRED").count(),
         1,
