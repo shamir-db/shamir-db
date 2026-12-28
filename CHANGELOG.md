@@ -43,6 +43,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   exhaustively constructible (≈190 in-tree literals).
 
 ### Fixed
+- Rust and TypeScript schema-migration clients retry the verified applied head once per explicit apply call while durable fence release is pending. Planning and matching unknown-outcome resolution remain read-only and report the pending release.
 - Node binding: a batch reply with a skipped result carrying the
   `visibility_dependency_pending` marker on an unplanned slot failed with an
   encoding error instead of reaching the caller.
