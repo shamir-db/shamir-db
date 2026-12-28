@@ -3341,7 +3341,7 @@ your application**, applied through `shamir_client::schema_migration`. There
 is **no down or rollback API** and **no automatic retry**: after any uncertain
 apply you ask the server what happened instead of resending. Bodies are built
 **only** from the typed DDL builders (`shamir-query-builder`) — hand-written
-wire JSON has no canonical form and no checksum the server can verify.
+wire JSON has no canonical form; the server verifies the typed body's checksum.
 Version 1 admits **DDL only — no DML**.
 
 ```rust
@@ -3359,6 +3359,16 @@ let m2 = SchemaMigration::new("add-audit-archive", 2, "add audit archive")
     .build()?;
 let set = ApplicationMigrationSet::new(vec![m1, m2])?;
 ```
+
+`ApplicationMigrationSet::new` is sufficient when bodies have no repository
+field paths to canonicalize. For bodies that contain such paths, use
+`ApplicationMigrationSet::with_dictionaries(bodies, &dictionaries)`. The
+`MigrationDictionaries` value accepts each repository's pinned mapping with
+`dictionaries.pin(repo, dictionary)`; construct dictionaries with
+`PinnedFieldDictionary::from_pairs`. Each nonzero
+`FieldId` must map to its published spelling for every segment of every
+nonempty id path, including paths in functional indexes. A missing local mapping
+returns `MigrationError::Canonical` before any request is sent.
 
 `ApplicationMigrationSet::new` validates the set **before anything can be
 sent**: ordinals contiguous from exactly 1, unique ids, typed errors. A gap or
@@ -3397,32 +3407,37 @@ for a wrong identity. Permissions (design §5.2): all three operations need
 `Read` on the database — the preflight read before a write — while `plan` and
 `apply` additionally need `Manage`, and apply still passes every underlying
 operation's normal DDL authorization (that server-side `Manage` separation is
-the server's, not the client's). Schema rules, server-global code and validator
-bindings keep the rule they have outside a migration. Rules in the `schema` of
-`create_table` are in force from the table's creation, and rules that cannot be
-stored are refused before anything is journaled; a new migration body cannot
-carry `foreign_key`, `unique` or `one_of`. `set_table_schema`,
-`add_schema_rule` and `remove_schema_rule` need `Manage` on the table (its
-owner, or a superuser); `plan` and `apply` (fresh or resumed) refuse anyone
-else with `access_denied` before anything is journaled, and the rules of a table the
-migration itself creates belong to its author. A migration that creates, checks,
-renames or alters a function, or creates, renames, binds or unbinds a
-validator, needs a **superuser** — except that creating or checking a function
-from `lang = "shamir"` source also passes with `Execute` on `compiler://`
-(without `net_grants`; `secret_grants` and replacement need an HMAC tag, which a
-migration cannot carry). A `foreign_key` needs `Manage` on the referenced table
-too; names are followed through the body's renames, and a table that is absent
-is refused like one that is closed. `plan` and `apply` (fresh, resumed or repeated) refuse anyone
-else with `permission_denied` before anything is compiled, written or
-journaled; a database manager's migrations without such operations are
-unaffected. The journal, fence generation and stored
-bodies live in the server's durable system catalogue and survive restart;
-`status` and `plan` perform **no migration journal or DDL changes** — they
-are read-only with respect to migrations (the server's own legacy identity
-backfill/persistence tail may run, but it never migrates anything on their
-behalf).
+the server's, not the client's). `create_table` rules take effect immediately
+when the table is created. Scalar and `compare` constraints that cannot be
+stored are rejected locally. A new migration body cannot carry `foreign_key`,
+`unique` or `one_of`; an application migration set may retain them for legacy
+compatibility, but `plan` checks all pending migrations and fresh `apply` checks
+the next migration after status.
+`set_table_schema`, `add_schema_rule` and `remove_schema_rule` require `Manage`
+on the table (its owner or a superuser); otherwise plan/apply return
+`access_denied`. Rules on a table created by the migration belong to its
+author. Table names are followed through renames.
+A migration that creates, checks, renames or alters a function, or
+creates, renames, binds or unbinds a validator, requires a **superuser**
+(`permission_denied`) except creating or checking a function from
+`lang = "shamir"` source with `Execute` on `compiler://` and no `net_grants` or
+`secret_grants`. Replacement, secret grants and `security = "definer"` are
+HMAC-gated, so a migration never carries them. The durable
+catalogue stores journal bodies and fence generation, and survives restart.
+`apply` refuses `bind_validator` with `schema_migration_operation_deferred`.
+Binding or unbinding a validator across databases returns
+`schema_migration_identity_mismatch`. Declared function dependencies require
+`Read`; an unresolved dependency is a plan warning and fails apply with
+`schema_migration_postcondition_failed`. Status and plan make no migration
+changes except legacy identity backfill/persistence.
 
 ### Refused before anything is journaled
+
+Catalogue checks may skip an inaccessible or missing repository; apply reports
+`not_found` for a missing repository (`invalid_request` when a step names record
+fields, because their names cannot be resolved without the repository) and `access_denied` without `Create` on the
+store for `create_table`, or without `Write` on the table for `rename_table`,
+`create_index` or `rename_index`.
 
 A migration that fails while it runs stops half way, and may leave the database
 fenced (see "A step refused half way"), so `plan` and a fresh `apply` refuse what
@@ -3430,27 +3445,28 @@ the catalogue already decides, with the code the same DDL returns outside a migr
 Operations are judged in order, so a table or index the body creates or renames
 is followed:
 
-| Operation | Refused | Code |
+| Operation | Refused | Client code |
 |---|---|---|
 | any drop, or another HMAC-gated step | always | `hmac_required` |
-| `rename_table` | the table is referenced by a foreign key, carries a schema, or the new name is taken | `validation` |
-| `rename_table` | a publication or replication profile names the table (named only to a caller who may list replication) | `replication_destination_bound` |
-| `rename_table`, `create_index` | the table does not exist | none (message `not found`) |
+| `rename_table` | the table is referenced by a foreign key, carries a schema, the new name is taken, or source and destination names are equal | `validation` |
+| `rename_table` | a publication or replication profile names the table | `replication_destination_bound` |
+| `rename_table`, `create_index`, `rename_index` | the table does not exist | `invalid_request` |
 | `create_table`, `create_index` | the object exists, with `if_not_exists` too | `exists` |
 | `create_function`, `create_validator`, `rename_function`, `rename_validator` | the name is taken | `exists` |
 | `create_table`, `rename_table` | the store name is too long | `validation` |
-| `create_index` | the options contradict each other | none |
-| `alter_function`, `rename_function`, `rename_validator`, `unbind_validator` | the function or validator does not exist | none (message `not found`) |
+| `create_table` | retention options are invalid | `invalid_request` |
+| `create_index` | the options contradict each other | `invalid_request` |
+| `alter_function`, `rename_function`, `rename_validator`, `unbind_validator` | the function or validator does not exist | `invalid_request` |
 | `rename_index` | the index is missing, or the new name is taken | `rename_index_failed` |
-| `rename_index` | two index kinds share the old name (made by an early release) | `cross_family_collision` |
-| schema rules | the rules cannot be parsed or enforced | `bad_schema` |
+| `rename_index` | two index kinds share the old name | `cross_family_collision` |
+| schema rules | the rules cannot be parsed or enforced | `validation` |
 | schema rules | the table does not exist | `not_found` |
-| `set_table_schema` | `expected_version` is not the stored one | `version_conflict` |
-| schema rules | a nested path carries a default | `nested_path_transform_not_supported` |
+| `set_table_schema` | `expected_version` is not the stored one before any earlier creation or rewrite | `version_conflict` |
+| schema rules | a nested path carries a default | `unsupported_operation` |
 
 A resumed run is not judged this way: part of its effects is in place already.
-`if_not_exists` does not pass, nor does `if_exists` of `rename_index`: a
-migration's create must create the object, and its rename must rename it.
+Neither `if_not_exists` nor `rename_index`’s `if_exists` excuses a conflict
+or a missing source. Renaming an existing index to itself is a no-op.
 
 A later step may rename, alter or rewrite what an earlier step of the body made:
 the check at the end of a run (and of a resumed run) looks for each effect where
@@ -3467,20 +3483,17 @@ refused step is proven to have changed nothing, the run ends:
   The database accepts writes, and `status` reports no error and nothing in
   flight.
 * The operations before it are applied and stay.
-* `apply` answers with the code the step was refused with (`validation` when it
-  has none). The wire carries the code only; which step failed and why is in the
-  server log and in the journal.
-* A corrected body for the same ordinal continues the run. It must start with
-  the applied operations unchanged; they are checked, not run again. `plan` and
-  `apply` judge only the operations after them. A body that changes an applied
-  operation is judged from its start, so a create of what exists is refused.
-  `apply_next` sends the corrected set as usual. A response lost after a refusal
-  resolves as `ReadyToApply`, and applying the unchanged body is refused again.
+* `apply` returns the mapped step code. It falls back to `validation` for
+  missing codes and for `schema_migration_*` except
+  `schema_migration_operation_deferred`. The server log and journal identify
+  the step and the reason.
+* A corrected body for the same ordinal continues from the longest matching
+  still-valid prefix; that prefix is carried forward, not replayed. Full body
+  checks still apply. If the journal is unchanged, a lost refusal response
+  resolves as `ReadyToApply`; applying the unchanged body may fail again.
 * A corrected run that is stopped while it records the applied operations is
   resumed like any other: apply the same body again. The applied operations are
-  not run a second time. This also resumes a database that an earlier server
-  left in `schema_migration_in_doubt` at such a stop; an object such a server
-  created a second time stays and has to be removed by hand.
+  not run a second time.
 
 "Changed nothing" means that what the step may write reads the same before and
 after it: for a table, index or schema-rule step, the tables and indexes it names
@@ -3490,7 +3503,7 @@ a journal that cannot be written and a server stopped in the middle leave the
 run unresolved: `status` and `plan` report `schema_migration_in_doubt`, writes
 stay refused, and applying the same body resumes it.
 
-A journal holding such a refusal cannot be read by an earlier server.
+Servers predating the `Refused` event cannot decode a journal containing it.
 
 While a migration holds a database, creating a publication or a replication
 profile that names a table of that database is refused with
@@ -3515,7 +3528,13 @@ leave the database fenced.
   running after 600 s; start the backup again once it ends` (a scheduled run
   records `preparing: changes-running`).
 
+Waiting for an unfinished rename has its own 600 s limit. If the server cannot
+finish the rename, a scheduled run records `preparing: rename-unfinished`.
+
 ### `status`, `plan`, `apply_next`
+
+`status`, `plan` and `apply_next` require a primary; a follower returns
+`schema_migration_follower_read_only`.
 
 ```rust
 let target = SchemaMigrationTarget { database_identity };
@@ -3527,37 +3546,34 @@ client.apply_next(db, target, &set).await?;  // applies exactly one next ordinal
 `status` compares the **entire ordered applied prefix** against your local
 set: the server's status wire reports every applied migration in ordinal
 order (`applied`: `id` / `ordinal` / `checksum` per entry) plus the durable
-`fence_generation`, so a client can prove its full local prefix, not just
-the head. `plan` verifies the submitted set on the server against the same
-journal.
-
-`apply_next` itself reads `status` first and refuses **before sending the
-APPLY** when the journal drifts from your set, when your set is shorter
-than the applied journal, when the applied ordinals have a gap, when the
-prefix is unverified, or when nothing is left to apply. The only zero
-network round trip is a locally invalid set construction — every journal
-refusal costs one read-only `status`. Otherwise it submits exactly **one**
-next ordinal with the expected predecessor id and the fence generation taken
-**directly from `status`'s `fence_generation` field** — never derived or
-guessed. Concretely: on an empty journal the status reports
-`fence_generation: 0`, the apply acquires generation **1**, and after the
-fence is released the next status reports `fence_generation: 2` — the
-expected generation of the next fresh apply. The generation an apply
-acquired is not reused as the next expectation — the next expectation is
-always the fresh `fence_generation` of the following status, a distinct
-number read from the wire, not inferred from ordinals. When the set is
-already fully applied, a repeat call applies nothing and returns
-`NothingToApply`.
+`fence_generation`, so the client can verify the full prefix.
+`plan` validates every pending migration's canonical form, but preflights the
+catalogue only for the next migration. `apply_next` reads `status` first. It
+submits exactly one next ordinal with its expected predecessor, rejects drift,
+short sets, gaps, or unverifiable prefixes before APPLY, and returns
+`NothingToApply` when the verified local set is fully applied. For a fresh
+apply, it uses the current `status.fence_generation`; resuming an unresolved
+run uses the matching `in_flight.fence_generation`.
+A server stopped after the last step was recorded but before the fence was
+released reports the migration both in `applied` and as `in_flight` with the
+status `applied`. Nothing is left to run, yet writes stay refused until the fence
+is released: `apply_next` then repeats that same migration, which only releases
+the fence, and the next call goes on. A pristine sequence is
+`0 -> 1 -> 2`: the first fresh apply acquires 1, releases it, and the next
+status reports 2. `plan` also returns `NothingToApply` when no migration
+remains.
 
 ### Lost response: resolve, never resend
 
-A transport error or timeout **after** an apply was sent returns
-`MigrationError::UnknownOutcome { attempt, .. }` — the client never resends
-on its own. The opaque `UnknownApply` token binds the database, the target
-identity and the exact id / ordinal / canonical checksum of the in-flight
-body; the resolver correlates the returned status against your set locally —
-it does not ask the server "by id". Reconnect, then resolve through the
-targeted status helper:
+The server maps its internal `limits` refusal to `validation`. The client
+returns `MigrationError::Server`, not `UnknownOutcome`. Transport errors,
+timeouts, `result_too_large`, or a mismatched echo after an apply was sent
+return `MigrationError::UnknownOutcome`; a local `AttemptDoesNotMatchSet` is
+returned when resolving an attempt that does not match the set. The opaque
+`UnknownApply` token binds the database, target identity and exact id / ordinal /
+canonical checksum of the in-flight body. `InDoubt` matches id and ordinal only;
+its reason is optional generic `Internal` information rendered locally. Consult
+the journal for details.
 
 ```rust
 // `reconnected_client: &Client` — an already connected client to the SAME
@@ -3574,9 +3590,7 @@ match client.apply_next(db, target, &set).await {
             // `applied` list, even when a LATER migration already applied:
             // success, never resend
             UnknownApplyResolution::Applied { .. } => {}
-            // attempt IS the unresolved head: operator reconciliation or
-            // the identical-body resume below; the server's reason is in
-            // `reason`
+            // attempt IS the unresolved head; reconcile using the journal
             UnknownApplyResolution::InDoubt { .. } => {}
             // absence AND the predecessor are both established: safe to
             // call `apply_next` again
@@ -3586,10 +3600,11 @@ match client.apply_next(db, target, &set).await {
             // success; reconcile out of band
             UnknownApplyResolution::EvidenceUnavailable { .. }
             | UnknownApplyResolution::UnmatchedUnresolved { .. } => {}
+            _ => { /* reconcile out of band; do not retry */ }
         }
     }
     Err(MigrationError::UnsupportedServer { .. }) => { /* upgrade the server */ }
-    other => { /* §5.3 stable codes mapped onto MigrationError, message kept */ }
+    _ => { /* §5.3 stable codes mapped onto MigrationError */ }
 }
 ```
 
@@ -4062,13 +4077,6 @@ backup-дрейф (физическая схема
 `schema_migration_operation_deferred` — зафиксировать существующие
 строки до бинда безопасно нельзя. `AlterFunction` меняет **только**
 режим optimize (замены тела/кода нет).
-
-<!-- ORCHESTRATOR FOLLOW-UP (functional-index admission fix): limits of the
-     functional-index subset are under review on branch rel-r1c-fix-funcidx
-     (narrowing to `lower`/`upper`/`trim`/`length` without `functional_args`).
-     Not merged into master at the time of writing; this guide intentionally
-     does not enumerate the current limits. When the fix lands, state here:
-     the built-in function allowlist and the rule on `functional_args`. -->
 
 ### Таблица стабильных кодов ошибок
 
