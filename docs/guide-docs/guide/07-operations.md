@@ -3818,58 +3818,71 @@ onto typed variants. No server prose travels: the message is rendered by the
 client from the code. `table_rename_in_progress` (113) is a separate
 table-level refusal, not an application-schema migration code.
 
-`resolve_unknown_apply` checks the attempted id / ordinal / canonical
+`resolve_unknown_apply` checks the attempted id, ordinal and canonical
 checksum against the **whole verified reported `applied` list**, not only
-the head: the proof survives even when a later migration has already
-applied past the attempt. The safe-to-reapply verdict (`ReadyToApply`) is
-issued **only** when both the absence of the attempt and its predecessor
-are established — a proven, drift-free prefix at the attempt's predecessor,
-no unresolved event, and the attempt's ordinal being the set's next local
-ordinal. All correlation happens locally against your compiled set; the
-apply is never replayed on the strength of a status answer alone.
+the head. A later applied migration does not erase that proof. But the
+attempt's own matching `in_flight` entry takes priority: it resolves as
+`InDoubt` even if the applied entry is present, because release may still be
+pending. `Applied` is returned only when the verified applied entry proves
+the attempt and no matching unresolved entry takes priority.
 
-**Resume after in-doubt** uses the *same* `apply_next`: the identical stored
-body, expected predecessor, and the fence generation reported for the
-unresolved migration in `status` (the unresolved entry's own generation) —
-the server refuses to take over a still-running owner, then acquires a new
-generation when it fences the old owner and reconciles. The server
-re-checks the checksum of the submitted body and concurrent contention.
-An in-doubt diagnostic alone does not prove the outcome, and the client
-cannot confirm an in-flight local attempt from its own side — only the
-server's answer can. Do **not** assume a refused apply has succeeded. Recovery is an operator decision after reading the diagnostics,
-or a restore from backup — never a body edit or hand-run DDL, which would
-break checksum identity and make every later apply refuse.
+`ReadyToApply` is returned only when absence and the predecessor are proven:
+the prefix is drift-free, there is no unresolved event, the head is exactly
+the attempt's predecessor, and the attempt is the set's next ordinal. This
+is permission to retry, not an automatic replay. A clean durable `Refused`
+state permits a corrected body; earlier completed effects remain and are
+not rolled back.
+
+**Resume after in-doubt** uses `apply_next` with the identical stored body,
+expected predecessor and fence generation reported on that unresolved entry.
+The server refuses takeover while an owner is still running; after fencing
+that owner it acquires a new generation and reconciles. It rechecks the
+submitted body checksum and contention. If `in_flight` is already `applied`
+but release is pending, `apply_next` may return `NothingToApply` rather than
+retry release. The server accepts the identical applied request to finish
+release only when the retained marker matches and no live runner pins it;
+a live pin means `schema_migration_in_progress`. A retry that only syncs the journal tail does not clear a retained marker; reopen to reconcile it. An in-doubt
+diagnostic alone does not prove the result, and the client cannot confirm a
+local in-flight attempt; only server evidence can. Never edit an unresolved
+body: that breaks checksum identity and invalidates reconciliation. Hand-run
+DDL can likewise invalidate reconciliation; do not assume a refused apply
+succeeded. Recovery is an operator decision after reading diagnostics, or
+restoring from backup.
 
 ### Status wire and old peers
 
-The public status result carries two additive fields (shared contract
+The status result has two additive fields (shared contract
 `crates/query/shamir-query-types/src/admin/types/schema_migration/protocol/status.rs`):
 
-* `fence_generation: u64` — the highest durable fence generation of the
-  journal (`0` when the journal holds no event): the
-  `expected_fence_generation` of the next fresh apply.
-* `applied: Vec<SchemaMigrationAppliedEntry>` — every applied migration in
-  ordinal order, each with `id`, `ordinal` and the 32-byte canonical
-  `checksum`.
+* `fence_generation: u64` — the journal's highest durable fence generation
+  (`0` if it has no event), used as the next fresh apply's expected
+  generation.
+* `applied: Vec<SchemaMigrationAppliedEntry>` — all applied migrations in
+  ordinal order, with `id`, `ordinal` and the 32-byte canonical checksum.
 
-The existing fields (`last_applied_id`/`_ordinal`/`_checksum`,
-`checksum_validation`, the unresolved `in_flight` entry with its
-`in_doubt_reason` evidence) are unchanged; a typed wire error surface stays
-separate from the public `MigrationStatus::server_error`.
-On the client, `PrefixCoverage` now reports full-prefix coverage:
-`PrefixCoverage::Verified` when every reported entry matches your set by
-ordered id / ordinal / checksum, and `PrefixCoverage::Drift` when any entry
-differs; the existing variants for an empty journal and for a set shorter
-than the applied journal remain, with new coverage for an unverifiable
-ordinal (`Unverified { ordinal }`) and a reported gap
-(`Gap { expected, actual }`).
+Existing head fields, `checksum_validation`, and unresolved `in_flight`
+(including its `in_doubt_reason`, a lossy internal `WireFault` marker rather
+than free text) are unchanged. Typed wire errors remain separate from
+`MigrationStatus::server_error`.
 
-A peer old enough to answer `status` but omit `applied` and
-`fence_generation` while the journal head is non-empty is not silently
-treated as an empty journal: the client returns
-`MigrationError::UnsupportedServer` — upgrade the server. There is no
-guessing of fence generations, no per-id server lookup, and **no fallback
-to unjournaled DDL on any path**.
+`PrefixCoverage::Verified` means every reported entry matches the local set
+by ordered id, ordinal and checksum. `Drift` identifies a difference;
+`Gap { expected, actual }` identifies a broken ordinal sequence;
+`Unverified { ordinal }` means the report cannot be verified. Empty-journal
+and journal-beyond-set outcomes remain distinct. A nonempty old-peer status
+with a missing applied prefix or fence generation is `Unverified`, not an
+empty journal or `UnsupportedServer`. For `apply_next`, a zero generation
+on a nonempty head, or `checksum_validation: valid` without a verifiable
+prefix, is `ShapeMismatch`; other unverified checksum/prefix results are
+`JournalUnverified`. There is no guessed generation, per-id lookup or
+fallback to unjournaled DDL. An unsupported protocol version is
+`ShapeMismatch`.
+
+`plan` is different: after reading status it checks the reported head and
+uses it as predecessor, then sends all bodies for server-side verification.
+It does not locally require full-prefix coverage or a nonzero generation;
+the server verifies the prefix. It refuses unresolved entries and checks
+`Canonical` for every unapplied migration before sending the plan.
 
 ```rust
 // Sequential applies: each call reads status again before applying.
@@ -3885,20 +3898,22 @@ client.apply_next(db, target, &set).await?;            // acquires generation 3
 
 ### Migrations applied before field ids
 
-The canonical form changed with the numeric field ids: `default` literals that
-are a string, binary or list got other tags, and `foreign_key`, `unique` and
-`one_of` have no current form. A journal written before keeps the checksums of
-that time. Keep the migration files unchanged; nothing is rewritten on disk.
+The canonical form changed with numeric field ids: string, binary and list
+`default` literals received different tags, and `foreign_key`, `unique` and
+`one_of` have no current form. Keep old migration files unchanged; the
+journal is not rewritten.
 
-* The server verifies the stored checksum against the stored body in the older
-  form. `status` then reports `valid` and the checksum your set computes, and an
-  interrupted run resumes with the same file.
-* A file with `foreign_key`, `unique` or `one_of` keeps the older checksum.
-  `ApplicationMigrationSet` accepts it as applied history; `plan` / `apply_next`
-  refuse it as a new migration with `MigrationError::Canonical` before any send.
-* A body that really differs is drift, as before.
-
-The server uses the older form only for journal rows written before field ids.
+* The server verifies a stored checksum against the stored body in its old
+  form, then substitutes the current checksum in memory when possible.
+  The client computes the legacy-compatible journal checksum for bodies
+  whose current form is unavailable, so unchanged old history can match.
+  An interrupted migration resumes with that same file.
+* A migration containing `foreign_key`, `unique` or `one_of` remains valid
+  as already-applied history under its old checksum. `plan` checks every
+  unapplied body; `apply_next` checks only the next fresh body, not a
+  matching resume. The corresponding `Canonical` refusal is after status
+  and before that plan/apply send.
+* A body that actually differs is drift.
 
 ### Порядок эксплуатации: backup → status → plan → apply
 
@@ -3910,13 +3925,18 @@ snapshot (манифест проверен, копирование и seal за
 
 ```rust
 let s = client.status(db, target, &set).await?;    // только чтение: сверка префикса и fence_generation
-let plan = client.plan(db, target, &set).await?;   // только чтение: серверная сверка plan до apply
 // Осмотрите s (и план) ПЕРЕД apply: проверенный префикс, отсутствие in-flight,
 // следующий ординал. Ничего не применяйте вслепую.
 if s.journal_checksum_verified() && s.in_flight.is_none() && s.next_local_ordinal.is_some() {
-    client.apply_next(db, target, &set).await?;    // ровно один следующий ординал
+    let plan = client.plan(db, target, &set).await?;
+    // Осмотрите план до применения.
+    if s.next_local_ordinal == Some(plan.migration.ordinal) {
+        client.apply_next(db, target, &set).await?;
+    }
 }
 ```
+
+Для `status` нужен `Read` на базе, для `plan` и apply — `Manage`; применяйте на primary. При незавершённой миграции план не выдаётся; на полностью применённом наборе без ошибок `plan` и `apply_next` возвращают `NothingToApply`. План не закрепляет ординал: исключите параллельные запуски.
 
 `status` и `plan` не пишут ни журнал миграций, ни DDL; `apply_next` сам
 читает `status` и берёт `fence_generation` прямо из его ответа — не
@@ -3951,6 +3971,8 @@ if s.journal_checksum_verified() && s.in_flight.is_none() && s.next_local_ordina
 этой проверкой: apply допускается отдельно по durable-журналу, а DDL
 самой миграции выполняется под её собственным fence.
 
+Резерв жизненного цикла сам по себе не блокирует обычную запись, но для `status`, `plan` и нового apply означает `schema_migration_in_progress`.
+
 Ранний отказ **до резервирования** не создаёт ни нового fence, ни нового
 маркера и не меняет существующее состояние. Если apply прерван в
 `reserved` до первого опроса (`poll`) операции коммита захвата fence,
@@ -3958,10 +3980,12 @@ if s.journal_checksum_verified() && s.in_flight.is_none() && s.next_local_ordina
 `in_doubt`. Если изменения журнала уже подготовлены и начался опрос
 коммита, тот мог опубликовать изменения даже после отмены запроса.
 В таком случае выход из `reserved` оставляет маркер `in_doubt` для
-поколения попытки. После перехода в `live` неуспешный или
-прерванный раннер оставляет маркер `in_doubt`. При успешном завершении
+поколения попытки. Если коммит вернул ошибку, кроме `wal_requires_reopen`, действует правило отмены до первого опроса. После перехода в `live` неуспешный или
+прерванный раннер оставляет маркер `in_doubt`. Исключение — долговременный `Refused`: отказавший шаг доказанно ничего не изменил, fence снят, предыдущие эффекты остаются. При успешном завершении
 база освобождается после долговременной записи `FenceReleased`, а не
 просто после записи `Applied`.
+
+Журнал требует постоянного системного хранилища: в памяти проверка при открытии пропускается, чтение истории даёт `schema_migration_durability_unavailable`.
 
 **При перезапуске сервера.** Маркер хранится только в памяти. При открытии
 движок полностью проверяет историю журнала и её управляющую запись;
@@ -3973,7 +3997,7 @@ if s.journal_checksum_verified() && s.in_flight.is_none() && s.next_local_ordina
 **Повреждённый журнал при открытии (старт прерывается целиком).** Если
 обычная валидация истории при открытии обнаруживает повреждение
 durable-журнала миграций — как отнесённое к конкретной базе (у записи
-пригодный record key с identity базы, но содержимое повреждено:
+корректные согласованные `record_key` и `database_identity`, но содержимое повреждено:
 несовпадающие или невалидные метаданные, тип или payload записи,
 недостающие события, расхождение последовательности или поколения,
 отсутствующая control-запись при непустой истории этой базы), так и
@@ -3993,7 +4017,7 @@ ShamirDb/сервера прерывается** с отказом того же
 
 **Изоляция при запросе (рантайм), не при старте.** Если повреждённое
 событие/тело или несогласованный раздел журнала маршрутизируется на
-одну базу (у конверта записи пригодный ключ с identity), отказ
+одну базу (у конверта записи корректные согласованные `record_key` и `database_identity`), отказ
 получают `status`/`plan`/`apply` **только этой базы** — с тем же кодом
 `schema_migration_durability_unavailable`; базы, чьи разделы журнала
 прочитались без ошибок, продолжают обслуживаться. Конверт без
@@ -4010,6 +4034,8 @@ ShamirDb/сервера прерывается** с отказом того же
 незавершённый run может вместо этого отчитаться
 `schema_migration_in_doubt` — тогда действуйте по процедуре in-doubt
 ниже, а не как при повреждении журнала.
+
+Отдельно `status` проверяет тело последней применённой миграции: `checksum_validation: mismatch` — результат проверки, а не ошибка чтения журнала.
 
 **Жизненный цикл базы.** `RENAME` и `DROP` (включая `CASCADE`)
 проверяют базу, которую переименовывают или удаляют. При `reserved`,
@@ -4032,6 +4058,8 @@ ShamirDb/сервера прерывается** с отказом того же
 резерв при выходе. При `DROP … CASCADE` защита действует до первой
 мутации дочерних объектов и на протяжении удаления.
 
+Для фиксированного списка зарезервированных имён отбрасываются конечные точки и пробелы и игнорируется регистр ASCII. При открытии точное `__system__` пропускается, другое зарезервированное имя в каталоге прерывает запуск. Для CREATE ошибка валидации на проводе — `validation`.
+
 `__system__` — точное зарезервированное имя внутреннего хранилища.
 Типизированные `CREATE DATABASE` и `RENAME DATABASE TO __system__`
 отклоняются валидацией на общем для всех путей уровне. В старых версиях
@@ -4043,25 +4071,27 @@ ShamirDb/сервера прерывается** с отказом того же
 `CREATE DATABASE` резервирует имя, не изменяя существующую базу. Если
 имя отличается от имени обслуживающей базы, этот лист батча не
 проверяется по её fence и может пройти даже при выставленном fence.
-После проверки права `Create` на корне занятое имя даёт `exists` для
+После проверки права `Create` на корне точное совпадение имени с живой базой даёт `exists` для
 обычного `CREATE DATABASE` и успешный no-op (`created: false`,
 `existed: true`) для `IF NOT EXISTS`, даже если база с этим именем
 ограждена. Если имя совпадает с именем обслуживающей базы, её fence
 проверяется на входе в батч: при выставленном fence оба варианта
 отклоняются до проверки существования имени.
 
+`IF NOT EXISTS` не спасает от совпадения только по регистру ASCII. Имя, удерживаемое осиротевшими репозиториями, недоступно и для создания, и для переименования.
+
 **Явные цели и права.** Лист с явно указанной целевой базой пропускает проверку fence обслуживающей базы, только если цель отлична от неё; если цель совпадает с обслуживающей базой, лист классифицируется как операция над обслуживающей базой (см. раздел «Maintenance fence» выше). Операции, изменяющие существующую целевую базу, отличную от обслуживающей, проверяют её fence отдельно в момент диспетчеризации. Например, привязка или отвязка валидатора через другую базу не обходит fence целевой базы; fence только на обслуживающей базе сам по себе такую операцию не блокирует. `CHMOD`/`CHOWN`/`CHGRP` также проходят явную проверку целевой базы для
 любого пользовательского имени; специальная обработка системного имени
 в ACL корректна, поскольку пользовательскую базу `__system__` создать,
-переименовать под это имя или опубликовать под ним seed-образ нельзя (отказ — ошибка валидации без отдельного стабильного кода). Это проверка facade, общая для `CREATE DATABASE`, `RENAME DATABASE` и записи seed-образа в каталог; CLI-установщик seed отклоняет такой образ ещё раньше — как неподдерживаемое содержимое (`unsupported seed format or contents`), не доходя до этой проверки. Граница кодов жизненного цикла: `RENAME`/`DROP` ограждённой цели, обслуживаемой другой (свободной) базой, отклоняются проверкой жизненного цикла цели с кодом `schema_migration_in_doubt` даже при `reserved`/`live` цели; если же цель совпадает с обслуживающей базой, отказ приходит раньше — на входе в батч, с кодом состояния обслуживающей базы. Обычная авторизация сохраняется: серверный шлюз требует администратора для bind/unbind, пакет авторизуется в обслуживаемой базе (`Read` на базу и права на пары «действие, ресурс» из дерева запросов), а bind/unbind дополнительно требует `Write` на целевой таблице (`db.repo.table`). Отдельной проверки `Manage`/`Root` на целевой базе для bind/unbind нет. Для `RENAME` требуется `Write` на переименовываемой базе, для `DROP` — `Delete` на удаляемой. Множество баз-держателей привязок валидатора выводится **авторитетно — из сохранённых конвертов привязок таблиц**, а не из обратного индекса каталога. Перед заменой (`replace`), переименованием или удалением сервер опрашивает каждую живую пользовательскую базу и читает для каждой таблицы только конверт привязок валидаторов из `__info__`, непосредственно из существующего backing-хранилища: проверка существования и открытие store выполняются в facade под DDL-lock, отсутствующий store не создаётся, wrapper не гидратируется. Это редкий DDL-путь; он не инициализирует менеджеры таблиц, не читает строки данных или историю и не запускает восстановление индексов. Bind/unbind синхронно сбрасывают изменения привязок в backing-хранилище. На Fjall проверка существования и открытие store защищены facade DDL-lock, но удаление store извне facade этим lock не координируется. Ошибки чтения метаданных приводят к отказу, а не к пропуску держателя. Обратный индекс `bound_in` не участвует в выводе держателей: он ни допускает, ни блокирует операцию, а ссылка на прежнее воплощение того же имени не влияет на новую таблицу. Вне вывода держателей `bound_in` читается: при замене регистрации (`replace`) — чтобы сохранить состояние каталога и кэша, и при reconcile миграции — как свидетельство о привязке. Настроенная таблица без конверта привязок или без info-хранилища считается непривязанной: таблица, которая никогда не была привязана, законно не имеет конверта, поэтому конверт, потерянный из-за повреждения хранилища, этим опросом не обнаруживается (известное ограничение). Исключение — таблица, чей менеджер уже поднят и чей флаг in doubt поднят: она считается держателем **любой** идентичности валидатора даже при отсутствующем конверте, потому что конверт — ровно то, чему здесь доверять нельзя. Если запись привязки или отвязки не удалось сбросить на диск, операция восстанавливает прежний логический конверт — **полный** список привязок, включая ops и priority, с новым временным штампом, а не прежние байты; отсутствовавшая запись восстанавливается как **присутствующая пустая** запись, а не как отсутствующая; это возможно только для bind — обычный unbind отсутствующей привязки возвращает `false` ещё до записи, поэтому у неудавшейся отвязки прежняя запись всегда есть; операция сама записывает и сбрасывает конверт и проверяет результат: запись и сброс повторяются не более трёх раз подряд, без задержки между попытками, и результат компенсации не игнорируется. Успешная компенсация возвращает прежнее состояние привязок, и повтор той же операции начинает с него; до успешного сброса таблица остаётся для записи привязанной, так что неудачная отвязка не даёт параллельной обычной записи пройти без валидатора. Если после последней из попыток компенсацию не удалось записать **или** сбросить (достаточно одного из двух; три попытки — принятая политика, а не свидетельство того, что сбой сброса постоянен или уже исчез), операция возвращает типизированную ошибку «состояние привязок таблицы под сомнением» (без имени таблицы в тексте), и таблица до перезапуска процесса остаётся в состоянии in doubt. Флаг выражает **неопределённость**, а не гарантированное исключение: он поднимается и тогда, когда не удалась прямая запись, и тогда, когда future брошен (отмена) на прямой записи, на прямом сбросе или на шаге компенсации — отмена сама является источником сомнения; точки приостановки между успешным результатом сброса и публикацией нет, поэтому отменяемым остаётся сброс, который уже подействовал в backing-хранилище, пока future не завершён. Пока флаг поднят: bind и unbind валидаторов на этой таблице, активация схемы на этой таблице и переименование самой таблицы отказывают типизированной ошибкой «состояние привязок таблицы под сомнением» без пути к таблице; замена, переименование и удаление валидатора (если эта таблица входит в опрошенные базы) возвращают ту же ошибку, но порядок различается: обычные проводные пути (замена валидатора, проводное переименование, удаление) сначала резервируют базы-держатели и только затем спрашивают флаг, поэтому при уже занятом слоте миграции у базы-держателя раньше срабатывает прежний отказ забора — он сохраняет свой стабильный код и может называть базу в тексте; preflight миграционного переименования, наоборот, проверяет флаг **до** любого резервирования чужих целей, а прямое (`ExclusionOnly`) удаление валидатора резервирования не выполняет вовсе; свободен от пути только сам конфликт in doubt; DROP самой таблицы (`DROP TABLE`) флаг не проверяет: он отклоняется только обычными проверками (внешние ключи, незавершённое переименование), поэтому на свободной базе таблицу in doubt удалить можно. Обычные чтения и записи при этом не блокируются: живой вектор остаётся последним согласованным состоянием, проверки флага на пути записи нет (клонирование менеджера добавляет лишь клонирование `Arc` флага). Прямой API-встраивания (`create_validator_from_wasm`, `rename_validator`) выполняет replace/rename без опроса держателей: этот забор защищает проводные и миграционные пути. Переименование самой таблицы, наоборот, отклоняется facade-проверкой флага и при прямом вызове, а изменение «сырого» `TableManager` доверенным вызывающим в обход facade этим забором не покрывается. Флаг in doubt есть только у поднятого менеджера таблицы: у никогда не открытой (cold) таблицы его нет, и опрос её флагом не помечает, но сохранённый конверт такой таблицы всё равно читается, и если он называет валидатора, таблица попадает в именованное свидетельство отказа `DROP` (с путём `db/repo/table` в тексте). Перезапуск **сбрасывает флаг, но не чинит записи**: он создаёт новый менеджер с чистым флагом и перечитывает уцелевший конверт, снова считая его авторитетным, поэтому перезапуск не является восстановлением. После двойного сбоя (сброс не удался **и** компенсацию не удалось сделать durable) перезапуск может оставить два остаточных состояния. (а) Объявленный `SET TABLE SCHEMA`, чей прямой конверт уцелел: при открытии загружается привязка-сирота к артефакту, который был снят; валидируемые записи таблицы отказывают на разрешении этой привязки, а повтор той же схемной DDL выпускает новый id и **дописывает** его, не удаляя первый. Штатного средства снять привязку-сироту нет: unbind адресуется именем валидатора, а имя схемного валидатора (`__schema__/<db>/<repo>/<table>`) после перезапуска в реестре не материализуется (каталог таблицы схемы уже не содержит), поэтому unbind по имени отказывает «validator not found», а правки конверта привязок код не поддерживает. Ручной шаг оператора — пересоздать таблицу (`DROP TABLE` снимает её привязки, затем `CREATE TABLE`): это УДАЛЯЕТ данные таблицы, новая таблица пуста (получает новый идентификатор хранилища и не открывает конверт-сироту заново). Альтернатива — восстановить из резервной копии, снятой до этой DDL: это операция над всем `data_dir`, а не восстановление одной таблицы на месте. (б) Миграционный UNBIND, чей пустой конверт уцелел: живые и сохранённые привязки согласны в отсутствии, но реестр и каталог всё ещё несут старую обратную ссылку `bound_in`, и возобновление миграции отказывает на этом расхождении ещё до доказательства завершения или повтора; повторные перезапуски это свидетельство не меняют. Через обычный проводной путь это состояние не чинится: долговременный забор миграции перезапуском не снимается (пакет, обслуживаемый целевой базой, отклоняется на входе, обслуживаемый другой базой — на резервировании цели), а BIND в миграции отложен. Согласование выполняет доверенный офлайн-встраиватель прямыми API привязок `ShamirDb`, которые этот забор обходят: повторный bind той же привязки на этой таблице и последующий завершённый unbind снимают ссылку из реестра и каталога и сбрасывают пустой конверт (флаг после перезапуска чист, поэтому bind/unbind не отклоняются). Запись `bound_in` в каталог выполняется по возможности (best-effort), поэтому до возобновления миграции оператор обязан проверить, что ссылка действительно снята, и только затем возобновлять.
-Внутреннее системное хранилище определяется по собственному handle, а не по migration identity или имени; оно опрашивается так же — только метаданные, — никогда не входит в множество резервирования, а его привязки приводятся лишь как свидетельство при отказе `DROP`. Флаг in doubt внутренних таблиц не читается вовсе (внутреннее хранилище не резервирует базу, поэтому поднимать его здесь нечем): свидетельством отказа `DROP` служит только сохранённый конверт, и привязка, снятая в backing-хранилище до согласования неудавшейся отвязки, для `DROP` не видна — известное ограничение. Обычные (wire) замена, переименование и удаление привязанного валидатора резервируют каждую базу-держатель до завершения операции; `DROP` привязанного валидатора по-прежнему отказывает «still bound», даже если все держатели свободны. Preflight миграции резервирует держателей только для переименования (`RenameValidator`): замена и удаление требуют проверяемого HMAC, в тело миграции не допускаются и отклоняются ещё на входе с `hmac_required`, до первой записи в журнал. Собственная база раннера от резервирования освобождена по идентификатору (не по имени) — её fence раннер уже держит. Если preflight обнаружил ограждённого чужого держателя, отказ с его
+переименовать под это имя или опубликовать под ним seed-образ нельзя (отказ — ошибка валидации без отдельного стабильного кода). Это проверка facade, общая для `CREATE DATABASE`, `RENAME DATABASE` и записи seed-образа в каталог; CLI-установщик seed отклоняет такой образ ещё раньше — как неподдерживаемое содержимое (`unsupported seed format or contents`), не доходя до этой проверки. Граница кодов жизненного цикла: `RENAME`/`DROP` ограждённой цели, обслуживаемой другой (свободной) базой, отклоняются проверкой жизненного цикла цели с кодом `schema_migration_in_doubt` даже при `reserved`/`live` цели; если же цель совпадает с обслуживающей базой, отказ приходит раньше — на входе в батч, с кодом состояния обслуживающей базы. Обычная авторизация сохраняется: серверный шлюз требует администратора для bind/unbind, пакет авторизуется в обслуживаемой базе (`Read` на базу и права на пары «действие, ресурс» из дерева запросов), а bind/unbind дополнительно требует `Write` на целевой таблице (`db.repo.table`). Отдельной проверки `Manage`/`Root` на целевой базе для bind/unbind нет. Для `RENAME` требуется `Write` на переименовываемой базе, для `DROP` — `Delete` на удаляемой. Множество баз-держателей привязок валидатора выводится **авторитетно — из сохранённых конвертов привязок таблиц**, а не из обратного индекса каталога. Перед заменой (`replace`), переименованием или удалением сервер опрашивает каждую живую пользовательскую базу и читает для каждой таблицы только конверт привязок валидаторов из `__info__`, непосредственно из существующего backing-хранилища: проверка существования и открытие store выполняются в facade под DDL-lock, отсутствующий store не создаётся, wrapper не гидратируется. Это редкий DDL-путь; он не инициализирует менеджеры таблиц, не читает строки данных или историю и не запускает восстановление индексов. Bind/unbind синхронно сбрасывают изменения привязок в backing-хранилище. На Fjall проверка существования и открытие store защищены facade DDL-lock, но удаление store извне facade этим lock не координируется. Ошибки чтения метаданных приводят к отказу, а не к пропуску держателя. Обратный индекс `bound_in` не участвует в выводе держателей: он ни допускает, ни блокирует операцию, а ссылка на прежнее воплощение того же имени не влияет на новую таблицу. Вне вывода держателей `bound_in` читается: при замене регистрации (`replace`) — чтобы сохранить состояние каталога и кэша, и при reconcile миграции — как свидетельство о привязке. Настроенная таблица без конверта привязок или без info-хранилища считается непривязанной: таблица, которая никогда не была привязана, законно не имеет конверта, поэтому конверт, потерянный из-за повреждения хранилища, этим опросом не обнаруживается (известное ограничение). Исключение — таблица, чей менеджер уже поднят и чей флаг in doubt поднят: она считается держателем **любой** идентичности валидатора даже при отсутствующем конверте, потому что конверт — ровно то, чему здесь доверять нельзя. Если не удалась запись или сброс привязки либо отвязки, операция восстанавливает прежний логический конверт — **полный** список привязок, включая ops и priority, с новым временным штампом, а не прежние байты; отсутствовавшая запись восстанавливается как **присутствующая пустая** запись, а не как отсутствующая; это возможно только для bind — обычный unbind отсутствующей привязки возвращает `false` ещё до записи, поэтому у неудавшейся отвязки прежняя запись всегда есть; операция сама записывает и сбрасывает конверт и проверяет результат: запись и сброс повторяются не более трёх раз подряд, без задержки между попытками, и результат компенсации не игнорируется. Успешная компенсация возвращает прежнее состояние привязок, и повтор той же операции начинает с него; до успешного сброса таблица остаётся для записи привязанной, так что неудачная отвязка не даёт параллельной обычной записи пройти без валидатора. Если после последней из попыток компенсацию не удалось записать **или** сбросить (достаточно одного из двух; три попытки — принятая политика, а не свидетельство того, что сбой сброса постоянен или уже исчез), операция возвращает типизированную ошибку «состояние привязок таблицы под сомнением» (без имени таблицы в тексте), и таблица до перезапуска процесса остаётся в состоянии in doubt. Флаг выражает **неопределённость**, а не гарантированное исключение: он поднимается и тогда, когда не удалась прямая запись, и тогда, когда future брошен (отмена) на прямой записи, на прямом сбросе или на шаге компенсации — отмена сама является источником сомнения; точки приостановки между успешным результатом сброса и публикацией нет, поэтому отменяемым остаётся сброс, который уже подействовал в backing-хранилище, пока future не завершён. Пока флаг поднят: bind и unbind валидаторов на этой таблице, активация схемы на этой таблице и переименование самой таблицы отказывают типизированной ошибкой «состояние привязок таблицы под сомнением» без пути к таблице; замена, переименование и удаление валидатора (если эта таблица входит в опрошенные базы) возвращают ту же ошибку, но порядок различается: обычные проводные пути (замена валидатора, проводное переименование, удаление) сначала резервируют базы-держатели и только затем спрашивают флаг, поэтому при уже занятом слоте миграции у базы-держателя раньше срабатывает прежний отказ забора — он сохраняет свой стабильный код и может называть базу в тексте; preflight миграционного переименования, наоборот, проверяет флаг **до** любого резервирования чужих целей, а прямое (`ExclusionOnly`) удаление валидатора резервирования не выполняет вовсе; свободен от пути только сам конфликт in doubt; DROP самой таблицы (`DROP TABLE`) флаг не проверяет: он отклоняется только обычными проверками (в частности, ссылку на таблицу в публикации или профиле репликации и незавершённое переименование), поэтому на свободной базе таблицу in doubt удалить можно. Обычные чтения и записи при этом не блокируются: живой вектор остаётся последним согласованным состоянием, проверки флага на пути записи нет (клонирование менеджера добавляет лишь клонирование `Arc` флага). Прямой API-встраивания (`create_validator_from_wasm`, `rename_validator`) выполняет replace/rename без опроса держателей: этот забор защищает проводные и миграционные пути. Переименование самой таблицы, наоборот, отклоняется facade-проверкой флага и при прямом вызове, а изменение «сырого» `TableManager` доверенным вызывающим в обход facade этим забором не покрывается. Флаг in doubt есть только у поднятого менеджера таблицы: у никогда не открытой (cold) таблицы его нет, и опрос её флагом не помечает, но сохранённый конверт такой таблицы всё равно читается, и если он называет валидатора, таблица попадает в именованное свидетельство отказа `DROP` (с путём `db/repo/table` в тексте). Перезапуск **сбрасывает флаг, но не чинит записи**: он создаёт новый менеджер с чистым флагом и перечитывает уцелевший конверт, снова считая его авторитетным, поэтому перезапуск не является восстановлением. После двойного сбоя (сброс не удался **и** компенсацию не удалось сделать durable) перезапуск может оставить два остаточных состояния. (а) Объявленный `SET TABLE SCHEMA`, чей прямой конверт уцелел: при открытии загружается привязка-сирота к артефакту, который был снят; валидируемые записи таблицы отказывают на разрешении этой привязки, а повтор той же схемной DDL выпускает новый id и **дописывает** его, не удаляя первый. Штатного средства снять привязку-сироту нет: unbind адресуется именем валидатора, а имя схемного валидатора (`__schema__/<db>/<repo>/<table>`) после перезапуска в реестре не материализуется (каталог таблицы схемы уже не содержит), поэтому unbind по имени отказывает «validator not found», а правки конверта привязок код не поддерживает. Ручной шаг оператора — пересоздать таблицу (`DROP TABLE` снимает её привязки, затем `CREATE TABLE`): это УДАЛЯЕТ данные таблицы, новая таблица пуста (получает новый идентификатор хранилища и не открывает конверт-сироту заново). Альтернатива — восстановить из резервной копии, снятой до этой DDL: это операция над всем `data_dir`, а не восстановление одной таблицы на месте. (б) Миграционный UNBIND, чей пустой конверт уцелел: живые и сохранённые привязки согласны в отсутствии, но реестр и каталог всё ещё несут старую обратную ссылку `bound_in`, и возобновление миграции отказывает на этом расхождении ещё до доказательства завершения или повтора; повторные перезапуски это свидетельство не меняют. Через обычный проводной путь это состояние не чинится: долговременный забор миграции перезапуском не снимается (пакет, обслуживаемый целевой базой, отклоняется на входе, обслуживаемый другой базой — на резервировании цели), а BIND в миграции отложен. Согласование выполняет доверенный офлайн-встраиватель прямыми API привязок `ShamirDb`, которые этот забор обходят: повторный bind той же привязки на этой таблице и последующий завершённый unbind снимают ссылку из реестра и каталога и сбрасывают пустой конверт (флаг после перезапуска чист, поэтому bind/unbind не отклоняются). Запись `bound_in` в каталог выполняется по возможности (best-effort), поэтому до возобновления миграции оператор обязан проверить, что ссылка действительно снята, и только затем возобновлять.
+Внутреннее системное хранилище определяется по собственному handle, а не по migration identity или имени; оно опрашивается так же — только метаданные, — никогда не входит в множество резервирования, а его привязки приводятся лишь как свидетельство при отказе `DROP`. Флаг in doubt внутренних таблиц не читается вовсе (внутреннее хранилище не резервирует базу, поэтому поднимать его здесь нечем): свидетельством отказа `DROP` служит только сохранённый конверт, и привязка, снятая в backing-хранилище до согласования неудавшейся отвязки, для `DROP` не видна — известное ограничение. Обычные (wire) замена и переименование привязанного валидатора резервируют каждую базу-держатель до завершения операции, удаление — лишь для проверки конфликта перед отказом; `DROP` привязанного валидатора по-прежнему отказывает «still bound», даже если все держатели свободны. Preflight миграции резервирует держателей только для переименования (`RenameValidator`): замена и удаление требуют проверяемого HMAC, в тело миграции не допускаются и отклоняются ещё на входе с `hmac_required`, до первой записи в журнал. Собственная база раннера от резервирования освобождена по идентификатору (не по имени) — её fence раннер уже держит. Если preflight обнаружил ограждённого чужого держателя, отказ с его
 целевым стабильным кодом происходит после резервирования слота базы-
 раннера, но до долговечного приобретения fence и записи `Started`.
 Свежий резерв базы-раннера при этом снимается, а при resume
 восстанавливается прежний маркер `in_doubt`; эффектов нет. Это относится
 только к обнаруженному preflight-конфликту: повторная проверка во время
 эффекта и другие поздние ошибки метаданных всё ещё возможны после
-`Started` и могут оставить базу-раннер в `in_doubt`. Возобновление (resume) закрепляется за уже существующим fence прерванной попытки на её текущем поколении; preflight новых долговременных fence не создаёт.
+`Started` и могут оставить базу-раннер в `in_doubt`. Пока действует общий запрет миграционного `RenameValidator`, даже для других валидаторов отклоняются обычные создание, замена, переименование, удаление и bind, но не unbind по этой причине. При resume захват сверяет текущее долговременное поколение и увеличивает его на единицу; сам preflight поколение не меняет.
 
 **Границы проверки.** Fence ограничивает допуск новых запросов: он не
 дожидается завершения уже допущенных обычных операций и не отменяет их.
