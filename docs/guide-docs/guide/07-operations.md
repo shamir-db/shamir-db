@@ -4280,13 +4280,6 @@ backup-дрейф (физическая схема
 строки до бинда безопасно нельзя. `AlterFunction` меняет **только**
 режим optimize (замены тела/кода нет).
 
-<!-- ORCHESTRATOR FOLLOW-UP (functional-index admission fix): limits of the
-     functional-index subset are under review on branch rel-r1c-fix-funcidx
-     (narrowing to `lower`/`upper`/`trim`/`length` without `functional_args`).
-     Not merged into master at the time of writing; this guide intentionally
-     does not enumerate the current limits. When the fix lands, state here:
-     the built-in function allowlist and the rule on `functional_args`. -->
-
 ### Таблица стабильных кодов ошибок
 
 Каждый отказ приходит своим числовым проводным кодом (в скобках). Текста сервера
