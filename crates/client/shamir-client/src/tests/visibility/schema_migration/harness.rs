@@ -114,8 +114,7 @@ pub(crate) async fn respond<W: AsyncWriteExt + Unpin>(
         .expect("write response frame");
 }
 
-/// The real old-server refusal: decode-level rejection surfaced as
-/// `DbResponse::Error` with the typed `invalid_request` fault.
+/// The old-server refusal: a typed `unsupported_operation` wire fault.
 pub(crate) async fn respond_old_server_decoder_refusal<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     rid: Option<u32>,
@@ -124,7 +123,7 @@ pub(crate) async fn respond_old_server_decoder_refusal<W: AsyncWriteExt + Unpin>
         writer,
         rid,
         DbResponse::Error {
-            fault: Box::new(WireFault::code(WireFaultCode::InvalidRequest)),
+            fault: Box::new(WireFault::code(WireFaultCode::UnsupportedOperation)),
         },
     )
     .await;
