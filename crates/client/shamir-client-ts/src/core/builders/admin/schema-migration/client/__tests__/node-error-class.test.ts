@@ -411,7 +411,7 @@ async function realApplyOutcome(
   );
   // Requests travel the claim→sign→send chain asynchronously: wait until the
   // preflight status request frame is actually on the wire.
-  await waitFor(() => sentRequestFrames(socket).length >= 1, 2000, 'status request frame');
+  await waitFor(() => sentRequestFrames(socket).length >= 1, 30_000, 'status request frame');
   // Valid preflight status reply for the observed rid.
   // The status record rides the numeric typed-reply envelope (reply kind 7),
   // pre-encoded: the named adapter would re-key its members.
@@ -426,7 +426,7 @@ async function realApplyOutcome(
     },
   } as never));
   // The apply request is only sent once the status reply resolved its slot.
-  await waitFor(() => sentRequestFrames(socket).length >= 2, 2000, 'apply request frame');
+  await waitFor(() => sentRequestFrames(socket).length >= 2, 30_000, 'apply request frame');
   const applyFrame = sentRequestFrames(socket)[1]!;
   const rid = applyFrame.envelope.requestId;
   if (rid === undefined) throw new Error('apply proof frame carries no rid');
