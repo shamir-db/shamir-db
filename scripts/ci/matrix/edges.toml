@@ -349,3 +349,9 @@ paths = ["tools/fuzz/seeds/**"]
 crates = ["shamir-fuzz-checks"]
 propagate = "tests"
 reason = "the seed tests of shamir-fuzz-checks replay the fuzz corpus"
+
+[[edge]]
+paths = ["crates/wasm/shamir-wasm-host/Cargo.toml"]
+crates = ["shamir-wasm-test-compiler"]
+propagate = "tests"
+reason = "the manifest guard of the test compiler reads the host manifest to keep it a dev-dependency only"
