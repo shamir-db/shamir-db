@@ -157,18 +157,21 @@ fn response_limit_defaults_and_explicit_positive_value() {
 
 #[tokio::test]
 async fn response_headers_are_bounded() {
-    let head = |pad: usize| {
+    const LIMIT: usize = 1024 * 1024;
+    let head = |size: usize| {
         let mut bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Pad: ".to_vec();
-        bytes.resize(bytes.len() + pad, b'a');
+        bytes.resize(size - 4, b'a');
         bytes.extend_from_slice(b"\r\n\r\n");
         bytes
     };
-    let response = serve_response(head(900 * 1024), 16).await.unwrap();
+    let response = serve_response(head(LIMIT - 1), 16).await.unwrap();
     assert_eq!(response.status, 200);
-    assert_transport_contains(
-        serve_response(head(1100 * 1024), 16).await,
-        "request failed",
-    );
+    for size in [LIMIT + 1, LIMIT + 64 * 1024, 4 * LIMIT] {
+        assert_transport_contains(
+            serve_response(head(size), 16).await,
+            "message head is too large",
+        );
+    }
 }
 
 #[tokio::test]

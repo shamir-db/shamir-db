@@ -139,7 +139,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut sender, connection) = http1::Builder::new()
+        // The buffer bound alone lets a head through that ends within one read.
         .max_buf_size(HEADER_LIMIT)
+        .max_header_size(HEADER_LIMIT)
         .max_headers(HEADER_COUNT_LIMIT)
         .handshake(TokioIo::new(stream))
         .await
