@@ -589,19 +589,12 @@ export class ApplicationMigrationClient {
         `the server answered for identity ${raw.target.database_identity}, not ${this.target.database_identity}`,
       );
     }
-    // 2. Whole-prefix verification first, for every path. A real
-    //    unresolved journal reports `schema_migration_in_doubt`; that
-    //    code must NOT invalidate the applied-prefix coverage (otherwise
-    //    an identical-body resume against a NONEMPTY prefix would be
-    //    impossible) — only an identity mismatch hides coverage. Strip
-    //    the in-doubt code for the coverage check alone; it is handled
-    //    against the in-flight entry below. (Mirrors the Rust server's
-    //    own recheck of the stored prefix before a resume.)
-    const coverageRaw =
-      raw.error === 'schema_migration_in_doubt'
-        ? { ...raw, error: undefined }
-        : raw;
-    prefixCheck(coverageRaw, this.set);
+    // 2. Whole-prefix verification first, for every path. Only an identity
+    //    mismatch (refused above) hides coverage: a journal error leaves the
+    //    reported prefix as it is and keeps its own type below. Otherwise a
+    //    live run would read as a contradictory report, and an in-doubt
+    //    journal could never be resumed over a NONEMPTY prefix.
+    prefixCheck({ ...raw, error: undefined }, this.set);
     // 3. Any OTHER server-reported journal error before NothingToApply.
     if (raw.error !== undefined && raw.error !== 'schema_migration_in_doubt') {
       throw mapMigrationServerError(

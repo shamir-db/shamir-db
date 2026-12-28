@@ -493,11 +493,11 @@ describe('real ShamirClient transport: malformed framed replies after the apply 
     // namespace: the code survives verbatim, the prose is rendered locally.
     const caught = await realApplyOutcome({
       kind: 'error',
-      code: 'internal',
+      code: 'access_denied',
     });
     expect(caught).toBeInstanceOf(MigrationError);
     expect(caught?.code).toBe('server');
-    expect(caught?.serverCode).toBe('internal');
+    expect(caught?.serverCode).toBe('access_denied');
     expect(typeof caught?.message).toBe('string');
     expect(caught?.message.length).toBeGreaterThan(0);
     expect(caught?.attempt).toBeUndefined();
