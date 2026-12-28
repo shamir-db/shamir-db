@@ -18,7 +18,7 @@ use super::handler::{
     abandon_with_session, DbResponse, DisconnectCancel, ParkedCommitCleanup, ShamirDbHandler,
     INTERACTIVE_TX_MAX_LIFETIME,
 };
-use super::{scope_fence, subscribe_handler};
+use super::scope_fence;
 
 use crate::db_handler::config::NodeMode;
 
@@ -429,36 +429,6 @@ impl ShamirDbHandler {
             Err(()) => return server_busy_response(),
         };
 
-        let cancel = Arc::clone(_in_flight.cancel_handle());
-        abandon_with_session(&cancel, self.session_store.as_ref(), session);
-        // Never wait for reply capacity while holding admission or a tx lease.
-        let (mut budget, growth) = match self.reserve_batch_reply(session, &batch, &cancel).await {
-            Ok(reservation) => reservation,
-            Err(refusal) => return refusal,
-        };
-        let size_cap = batch
-            .limits
-            .max_result_size
-            .min(self.query_limits.max_result_size_bytes);
-
-        // Share the leaf classification with stateless Execute, not its
-        // backup-control exemption: TxExecute previously enrolled CancelBackup.
-        // Commit takes its own admission when staged writes land.
-        let writes = BatchTreeVisitor::new(&batch.queries)
-            .any(|visit| super::execute::op_needs_maintenance_admission(&visit.entry.op));
-        let admission = if writes {
-            match self.admit_write().await {
-                Ok(admission) => Some(admission),
-                Err(()) => return server_busy_response(),
-            }
-        } else {
-            None
-        };
-
-        // Identity-checked stale-failure removals below: `remove_owned`
-        // refuses when the reaper already replaced the tx under the same
-        // per-repo id.
-
         // Look up the handle and verify it belongs to this session.
         let (it, _lease) = match self
             .tx_registry
@@ -479,16 +449,31 @@ impl ShamirDbHandler {
             }
         };
 
-        if it.remaining_lifetime().is_zero() {
-            self.tx_registry.remove_owned(tx_handle, &it);
-            drop(it);
-            return crate::db_handler::db_error_response(
-                "tx_expired",
-                "interactive transaction exceeded its absolute lifetime",
-            );
+        // The lease prevents idle reap only. Never follow a reused handle.
+        let registry = Arc::clone(&self.tx_registry);
+        let sid = session.session_id;
+        let revalidate = move |original: &Arc<InteractiveTx>| {
+            if !registry
+                .get_owned(tx_handle, &sid)
+                .is_ok_and(|current| Arc::ptr_eq(&current, original))
+            {
+                return Some(crate::db_handler::db_error_response(
+                    "tx_not_found",
+                    format!("no open transaction for handle {}", tx_handle),
+                ));
+            }
+            if original.remaining_lifetime().is_zero() {
+                registry.remove_owned(tx_handle, original);
+                return Some(crate::db_handler::db_error_response(
+                    "tx_expired",
+                    "interactive transaction exceeded its absolute lifetime",
+                ));
+            }
+            None
+        };
+        if let Some(refusal) = revalidate(&it) {
+            return refusal;
         }
-        // Preserve wire limits: the exact remaining lifetime is passed below,
-        // after acquiring the context lock, so lock contention cannot renew it.
 
         // The handle is pinned to one (db, repo); every TxExecute must match.
         if it.db() != db_name {
@@ -497,33 +482,58 @@ impl ShamirDbHandler {
                 format!("handle pinned to db '{}', got '{}'", it.db(), db_name),
             );
         }
-        // Before the binding check: a client holding the replaced repository's
-        // dictionary must learn that it is stale.
-        if let Some((refusal, repo_gone)) = scope_fence::stale_tx_scope(
-            &self.db,
-            db_name,
-            it.repo(),
-            &batch.scopes,
-            it.bound_repo(),
-        ) {
-            if repo_gone {
-                self.tx_registry.remove_owned(tx_handle, &it);
-            }
-            drop(it);
+        if let Some(refusal) = self.tx_repo_refusal(db_name, tx_handle, &it, &batch).await {
             return refusal;
         }
-        if let Some(reason) = super::tx_binding::tx_execute_binding_refusal(
-            &self.db,
-            db_name,
-            it.repo(),
-            shamir_query_types::batch::distinct_repos(&batch.queries),
-            it.bound_repo(),
-        )
-        .await
-        {
-            self.tx_registry.remove_owned(tx_handle, &it);
-            drop(it);
-            return crate::db_handler::db_error_response("tx_wrong_repo", reason);
+        if let Some(refusal) = revalidate(&it) {
+            return refusal;
+        }
+
+        let cancel = Arc::clone(_in_flight.cancel_handle());
+        abandon_with_session(&cancel, self.session_store.as_ref(), session);
+        // Both waits end with the transaction, so a parked request never keeps
+        // the record locks and the snapshot of one that is over.
+        let reservation = tokio::select! {
+            biased;
+            () = it.ended() => Err(server_busy_response()),
+            reservation = self.reserve_batch_reply(session, &batch, &cancel) => reservation,
+        };
+        // Timeout and cancellation must not mask an ended transaction.
+        if let Some(refusal) = revalidate(&it) {
+            return refusal;
+        }
+        let (mut budget, growth) = match reservation {
+            Ok(reservation) => reservation,
+            Err(refusal) => return refusal,
+        };
+        let (size_cap, error_cap) = self.batch_reply_caps(&batch);
+
+        // Share the leaf classification with stateless Execute, not its
+        // backup-control exemption: TxExecute previously enrolled CancelBackup.
+        // Commit takes its own admission when staged writes land.
+        let writes = BatchTreeVisitor::new(&batch.queries)
+            .any(|visit| super::execute::op_needs_maintenance_admission(&visit.entry.op));
+        let admission = if writes {
+            let admitted = tokio::select! {
+                biased;
+                () = it.ended() => Err(()),
+                admitted = self.admit_write() => admitted,
+            };
+            if let Some(refusal) = revalidate(&it) {
+                return refusal;
+            }
+            match admitted {
+                Ok(admission) => Some(admission),
+                Err(()) => return server_busy_response(),
+            }
+        } else {
+            None
+        };
+        // The repository may have been replaced during the waits.
+        if budget.is_some() || writes {
+            if let Some(refusal) = self.tx_repo_refusal(db_name, tx_handle, &it, &batch).await {
+                return refusal;
+            }
         }
 
         let engine_cancel = Arc::clone(&cancel);
@@ -538,6 +548,9 @@ impl ShamirDbHandler {
         let execute = async move {
             let (_admission, _in_flight, _lease) = (admission, _in_flight, _lease);
             let mut guard = it.ctx().lock().await;
+            if let Some(refusal) = revalidate(&it) {
+                return refusal;
+            }
             let Some(tx) = guard.as_mut() else {
                 return crate::db_handler::db_error_response(
                     "tx_not_found",
@@ -586,7 +599,7 @@ impl ShamirDbHandler {
                         )
                     } else {
                         let reply = DbResponse::TxBatch { response };
-                        let Some(refusal) = subscribe_handler::finalize_reply(
+                        let Some(refusal) = super::execute::finalize_batch_reply(
                             &reply, None, false, size_cap, budget,
                         ) else {
                             return reply;
@@ -600,7 +613,12 @@ impl ShamirDbHandler {
                     }
                 }
                 Err(e) => {
-                    let response = super::cursor_handlers::error_response(&e);
+                    // Disposition follows the engine error, not an encoding refusal.
+                    let (reply, canonical) = super::execute::engine_error_reply(&e);
+                    let cap = if canonical { error_cap } else { size_cap };
+                    let response =
+                        super::execute::finalize_batch_reply(&reply, None, false, cap, budget)
+                            .unwrap_or(reply);
                     if !matches!(
                         e,
                         BatchError::ExecutionTimedOut { .. }
@@ -664,6 +682,45 @@ impl ShamirDbHandler {
         } else {
             execute.await
         }
+    }
+
+    /// Refuse a batch whose transaction belongs to a repository that was
+    /// replaced or that the batch does not target. A transaction that can never
+    /// serve again is removed (identity-checked).
+    async fn tx_repo_refusal(
+        &self,
+        db_name: &str,
+        tx_handle: u64,
+        it: &Arc<InteractiveTx>,
+        batch: &BatchRequest,
+    ) -> Option<DbResponse> {
+        // Before the binding check: a client holding the replaced repository's
+        // dictionary must learn that it is stale.
+        if let Some((refusal, repo_gone)) = scope_fence::stale_tx_scope(
+            &self.db,
+            db_name,
+            it.repo(),
+            &batch.scopes,
+            it.bound_repo(),
+        ) {
+            if repo_gone {
+                self.tx_registry.remove_owned(tx_handle, it);
+            }
+            return Some(refusal);
+        }
+        let reason = super::tx_binding::tx_execute_binding_refusal(
+            &self.db,
+            db_name,
+            it.repo(),
+            shamir_query_types::batch::distinct_repos(&batch.queries),
+            it.bound_repo(),
+        )
+        .await?;
+        self.tx_registry.remove_owned(tx_handle, it);
+        Some(crate::db_handler::db_error_response(
+            "tx_wrong_repo",
+            reason,
+        ))
     }
 
     /// Phase B COMMIT — remove the handle from the registry, run the Phase-A

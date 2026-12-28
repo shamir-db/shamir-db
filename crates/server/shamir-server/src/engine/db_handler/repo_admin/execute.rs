@@ -113,6 +113,13 @@ impl<'a> ExecuteCtx<'a> {
 const FIXED_ERROR_ALLOWANCE: usize = 512;
 
 impl ShamirDbHandler {
+    pub(super) fn batch_reply_caps(&self, batch: &BatchRequest) -> (usize, usize) {
+        (
+            self.batch_reply_cap(batch, false),
+            self.batch_reply_cap(batch, true),
+        )
+    }
+
     fn batch_reply_cap(&self, batch: &BatchRequest, include_error_allowance: bool) -> usize {
         let limit = self.query_limits.max_result_size_bytes;
         let bytes = batch.limits.max_result_size.min(limit);
@@ -470,6 +477,11 @@ impl ShamirDbHandler {
             slow.registered(&in_flight);
             let cancel = std::sync::Arc::clone(in_flight.cancel_handle());
 
+            abandon_with_session(&cancel, self.session_store.as_ref(), session);
+            if cancel.is_abandoned() {
+                return error_response(&BatchError::Cancelled);
+            }
+
             // Listing is tracked but never parks behind the shared byte budget.
             // Other requests register first so operators can see and wake them.
             // R4b step 4: the shape listing and the shape reset follow the
@@ -490,6 +502,9 @@ impl ShamirDbHandler {
                         Ok(reservation) => reservation,
                         Err(response) => return response,
                     };
+            }
+            if cancel.is_abandoned() {
+                return error_response(&BatchError::Cancelled);
             }
             if let Some(req) = single_activity {
                 let response =
@@ -544,7 +559,9 @@ impl ShamirDbHandler {
                     let Ok(admission) = on_heap(|| self.admit_write()).await else {
                         return server_busy_response();
                     };
-                    abandon_with_session(&cancel, self.session_store.as_ref(), session);
+                    if cancel.is_abandoned() {
+                        return error_response(&BatchError::Cancelled);
+                    }
                     let db = self.db.clone();
                     let worker_db_name = db_name.to_owned();
                     let worker_batch = Arc::clone(&engine_batch);
@@ -692,22 +709,9 @@ impl ShamirDbHandler {
                                 .code()
                                 .unwrap_or_else(|| crate::db_handler::handler::error_code(&e));
                             slow.engine_outcome = Some(code.to_owned());
-                            typed_canonical_refusal = is_typed_canonical_refusal(&e);
-                            if typed_canonical_refusal {
-                                table_unavailable_response()
-                            } else if is_typed_server_busy_refusal(&e) {
-                                typed_canonical_refusal = true;
-                                server_busy_response()
-                            } else if let BatchError::WalOutcomeUnknown { commit_version, .. } = &e
-                            {
-                                // Preserve the typed outcome so its stable code survives caller caps;
-                                // bounded server-owned text fits fixed headroom and claims only the attempted version.
-                                typed_canonical_refusal = true;
-                                crate::db_handler::db_error_response("wal_requires_reopen".to_string(), format!(
-                                        "WAL outcome indeterminate (commit_version {commit_version}); repository must be reopened"))
-                            } else {
-                                error_response(&e)
-                            }
+                            let (reply, canonical) = engine_error_reply(&e);
+                            typed_canonical_refusal = canonical;
+                            reply
                         }
                     }
                 }
@@ -718,49 +722,15 @@ impl ShamirDbHandler {
             guard.absorb(growth);
         }
 
-        // Fixed cancellation error remains a fixed-limit exception, but its
-        // bytes are covered by the pre-execution allowance above.
-        //
-        // OWNER DECISION PENDING (FK-PROD-FOLLOWUP): the 14-code `WireFault`
-        // namespace has no `Cancelled` code, so `db_fault_label` can never
-        // yield the legacy "cancelled" string — this guard is currently
-        // dead and the abort path below is unreachable until the owner
-        // picks a mapping (an existing code such as
-        // `WireFaultCode::UnsupportedOperation`, or a new namespace entry).
-        // The surrounding structure is kept so the mapping is a one-line
-        // change when decided; do not fold this arm into another branch.
-        if matches!(
-            &final_response,
-            DbResponse::Error { ref fault } if crate::db_handler::db_fault_label(fault) == shamir_query_types::wire::error_code::CANCELLED
-        ) {
-            if let Some(activation) = pending_activation.as_mut() {
-                activation.abort();
-            }
-            drop(budget_guard);
-            return final_response;
-        }
-
-        // B6: the caller-cap exceptions are typed unknown-table and server_busy
-        // refusals with server-owned fixed text. Their possible bytes were reserved
-        // before execution as part of FIXED_ERROR_ALLOWANCE; never grow a live guard.
-        // All other replies, including resync/as-of errors with contextual
-        // fields, are caller-capped. The guard is stashed until writer completion.
-        // Lane 4: the reply carries the typed grant unions when the opted-in cohort selected
-        // the numeric triple; the gate is released only after the real ack serialization,
-        // per-alias cap, envelope feasibility and stash acceptance — on cancel, failed encode
-        // or oversize ALL of this request's reservations are removed and no Event/Closed is emitted.
         let size_cap = self.batch_reply_cap(&batch, typed_canonical_refusal);
-        if let Some(refusal) = subscribe_handler::finalize_reply(
+        finalize_batch_reply(
             &final_response,
             pending_activation.as_mut(),
             control_op,
             size_cap,
             budget_guard,
-        ) {
-            return refusal;
-        }
-
-        final_response
+        )
+        .unwrap_or(final_response)
     }
 
     /// R3-2b — the standalone online-export worker. Reached only through
@@ -957,4 +927,59 @@ fn receipt_response(
             .with_transaction(None)
             .with_interner_delta(shamir_collections::TMap::default()),
     }
+}
+
+/// Only typed, fixed-text errors may use the reserved error allowance.
+pub(super) fn engine_error_reply(error: &BatchError) -> (DbResponse, bool) {
+    let reply = if is_typed_canonical_refusal(error) {
+        table_unavailable_response()
+    } else if is_typed_server_busy_refusal(error) {
+        server_busy_response()
+    } else if let BatchError::WalOutcomeUnknown { commit_version, .. } = error {
+        crate::db_handler::db_error_response(
+            "wal_requires_reopen",
+            format!("WAL outcome indeterminate (commit_version {commit_version}); repository must be reopened"),
+        )
+    } else {
+        return (error_response(error), false);
+    };
+    (reply, true)
+}
+
+pub(super) fn finalize_batch_reply(
+    final_response: &DbResponse,
+    pending_activation: Option<&mut SubscriptionActivation>,
+    control_op: bool,
+    size_cap: usize,
+    budget_guard: Option<ByteBudgetGuard>,
+) -> Option<DbResponse> {
+    // Fixed cancellation error remains a fixed-limit exception, but its
+    // bytes are covered by the pre-execution allowance above.
+    if matches!(
+        final_response,
+        DbResponse::Error { fault } if crate::db_handler::db_fault_label(fault) == shamir_query_types::wire::error_code::CANCELLED
+    ) {
+        if let Some(activation) = pending_activation {
+            activation.abort();
+        }
+        drop(budget_guard);
+        return None;
+    }
+
+    // B6: the caller-cap exceptions are typed unknown-table and server_busy
+    // refusals with server-owned fixed text. Their possible bytes were reserved
+    // before execution as part of FIXED_ERROR_ALLOWANCE; never grow a live guard.
+    // All other replies, including resync/as-of errors with contextual
+    // fields, are caller-capped. The guard is stashed until writer completion.
+    // Lane 4: the reply carries the typed grant unions when the opted-in cohort selected
+    // the numeric triple; the gate is released only after the real ack serialization,
+    // per-alias cap, envelope feasibility and stash acceptance — on cancel, failed encode
+    // or oversize ALL of this request's reservations are removed and no Event/Closed is emitted.
+    subscribe_handler::finalize_reply(
+        final_response,
+        pending_activation,
+        control_op,
+        size_cap,
+        budget_guard,
+    )
 }
