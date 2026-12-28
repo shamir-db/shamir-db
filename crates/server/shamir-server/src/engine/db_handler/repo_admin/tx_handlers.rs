@@ -491,11 +491,20 @@ impl ShamirDbHandler {
 
         let cancel = Arc::clone(_in_flight.cancel_handle());
         abandon_with_session(&cancel, self.session_store.as_ref(), session);
-        // Both waits end with the transaction, so a parked request never keeps
-        // the record locks and the snapshot of one that is over.
+        if cancel.is_abandoned() {
+            return super::cursor_handlers::error_response(&BatchError::Cancelled);
+        }
+        // Every wait below ends with the transaction, so a parked request never
+        // keeps the record locks and the snapshot of one that is over.
+        let ended = move || {
+            crate::db_handler::db_error_response(
+                "tx_not_found",
+                format!("no open transaction for handle {}", tx_handle),
+            )
+        };
         let reservation = tokio::select! {
             biased;
-            () = it.ended() => Err(server_busy_response()),
+            () = it.ended() => return revalidate(&it).unwrap_or_else(ended),
             reservation = self.reserve_batch_reply(session, &batch, &cancel) => reservation,
         };
         // Timeout and cancellation must not mask an ended transaction.
@@ -506,6 +515,9 @@ impl ShamirDbHandler {
             Ok(reservation) => reservation,
             Err(refusal) => return refusal,
         };
+        if cancel.is_abandoned() {
+            return super::cursor_handlers::error_response(&BatchError::Cancelled);
+        }
         let (size_cap, error_cap) = self.batch_reply_caps(&batch);
 
         // Share the leaf classification with stateless Execute, not its
@@ -516,7 +528,7 @@ impl ShamirDbHandler {
         let admission = if writes {
             let admitted = tokio::select! {
                 biased;
-                () = it.ended() => Err(()),
+                () = it.ended() => return revalidate(&it).unwrap_or_else(ended),
                 admitted = self.admit_write() => admitted,
             };
             if let Some(refusal) = revalidate(&it) {
@@ -547,15 +559,16 @@ impl ShamirDbHandler {
         let max_tx_bytes = self.tx_limits.max_tx_bytes;
         let execute = async move {
             let (_admission, _in_flight, _lease) = (admission, _in_flight, _lease);
-            let mut guard = it.ctx().lock().await;
+            let mut guard = tokio::select! {
+                biased;
+                () = it.ended() => return revalidate(&it).unwrap_or_else(ended),
+                guard = it.ctx().lock() => guard,
+            };
             if let Some(refusal) = revalidate(&it) {
                 return refusal;
             }
             let Some(tx) = guard.as_mut() else {
-                return crate::db_handler::db_error_response(
-                    "tx_not_found",
-                    format!("no open transaction for handle {}", tx_handle),
-                );
+                return ended();
             };
             let remaining = it.remaining_lifetime();
             let exec = if engine_cancel.is_abandoned() {

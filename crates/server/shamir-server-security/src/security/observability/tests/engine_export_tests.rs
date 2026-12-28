@@ -23,7 +23,7 @@ use shamir_types::core::interner::{
 use super::super::export::engine::{record_engine_metrics, register_engine_metrics};
 use super::super::export::index_interner::{
     record_index_interner_metrics, record_process_budget_metrics, record_process_budget_usage,
-    register_index_interner_metrics,
+    register_index_interner_metrics, with_index_entries,
 };
 
 fn sample<'a>(rendered: &'a str, name: &str, labels: &[&str]) -> &'a str {
@@ -344,11 +344,11 @@ fn index_interner_export_renders_every_series_with_other_and_truncation() {
         register_index_interner_metrics();
         record_index_interner_metrics("index_db", "index_repo", &snapshot);
     });
-    let rendered = handle.render();
-    // build: 3 kinds x (3 buckets + count + sum); rebuild: the torn regular
-    // histogram is skipped, so 2 kinds x (3 buckets + count + sum); plus
-    // 1 named row + 1 (other) row + 6 interner gauges + 3 cardinality gauges
-    // + the 6 zero-touch process budget series.
+    let rendered = with_index_entries(handle.render(), &[("index_db", "index_repo", &snapshot)]);
+    // The recorder never forgets labels, so this family must stay out of it.
+    assert!(!handle.render().contains("shamir_index_entries"));
+    // 15 build + 10 rebuild (one torn) series, 1 named and 1 (other) row,
+    // 6 interner + 3 cardinality gauges, 6 zero-touch process budget series.
     let samples: Vec<_> = rendered
         .lines()
         .filter(|line| !line.starts_with('#') && !line.is_empty())
@@ -514,7 +514,7 @@ fn index_entries_labels_are_exact() {
         register_index_interner_metrics();
         record_index_interner_metrics("index_db", "index_repo", &snapshot);
     });
-    let rendered = handle.render();
+    let rendered = with_index_entries(handle.render(), &[("index_db", "index_repo", &snapshot)]);
     assert_label_keys(
         sample(
             &rendered,
@@ -630,7 +630,7 @@ async fn exporter_render(shamir: &ShamirDb) -> String {
         register_index_interner_metrics();
         record_index_interner_metrics("testdb", "main", &snapshot);
     });
-    handle.render()
+    with_index_entries(handle.render(), &[("testdb", "main", &snapshot)])
 }
 
 fn numeric_suffix(line: &str) -> f64 {

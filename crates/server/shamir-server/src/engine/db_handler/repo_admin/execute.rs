@@ -941,7 +941,11 @@ pub(super) fn engine_error_reply(error: &BatchError) -> (DbResponse, bool) {
             format!("WAL outcome indeterminate (commit_version {commit_version}); repository must be reopened"),
         )
     } else {
-        return (error_response(error), false);
+        // The caller must learn that the transaction can only be rolled back.
+        return (
+            error_response(error),
+            error.code() == Some("tx_rollback_only"),
+        );
     };
     (reply, true)
 }

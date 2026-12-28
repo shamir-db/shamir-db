@@ -539,12 +539,18 @@ fn observer_publications_are_ordered_by_the_store_mutex() {
     // the absolute occupancy) runs while the mutex is held, so B cannot
     // publish until A's callback returns.
     let (b_done, b_done_rx) = mpsc::channel();
+    let (b_started, b_started_rx) = mpsc::channel();
     let b_store = Arc::clone(&store);
     let b = std::thread::spawn(move || {
+        let _ = b_started.send(());
         b_store.register_failure(key(2, 1), now);
         let _ = b_done.send(());
     });
 
+    // The pause counts only from B's own start.
+    b_started_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("thread B runs");
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(
         *recording.lock().unwrap(),

@@ -175,3 +175,37 @@ fn dropped_write_waiter_leaves_charge_with_parked_worker_until_exit() {
         assert_eq!(budget.used(), 0);
     });
 }
+
+/// A request queued behind a running one lets go of its share of the budget
+/// when the transaction ends, not when the running one is done.
+#[test]
+fn a_request_queued_for_the_context_leaves_with_its_transaction() {
+    on_big_stack(|| async {
+        let budget = ByteBudget::new(Some(CAP));
+        let (handler, session, handle) =
+            fixture_with_budget(Duration::from_secs(300), budget.clone()).await;
+        let handler = handler.with_query_limits(METERED_READS);
+        let running = handler
+            .tx_registry
+            .get_owned(handle, &session.session_id)
+            .expect("open transaction");
+        let context = running.ctx().lock().await;
+        let mut call = Box::pin(guarded_execute(
+            &handler,
+            &session,
+            handle,
+            read(BatchLimits::default()),
+        ));
+        assert_waiting(&mut call).await;
+        assert_eq!(budget.used(), RESULT_BUDGET_FLOOR);
+        assert!(matches!(
+            handler.tx_rollback(&session, "app", handle).await,
+            DbResponse::TxRolledBack { .. }
+        ));
+        let (response, guard) = call.await;
+        assert_fault(response, WireFaultCode::TxNotFound);
+        assert!(guard.is_none());
+        assert_eq!(budget.used(), 0, "released while the context is still held");
+        drop(context);
+    });
+}

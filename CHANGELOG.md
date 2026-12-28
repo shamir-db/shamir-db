@@ -240,7 +240,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ### Fixed
 - `shamir_wal_effective_commit` now reports buffered for in-memory repositories even when configured as synced.
-- An index scrape no longer opens tables and survives a table it cannot read: `shamir_export_tables_skipped` counts the tables without samples, `shamir_export_tables_truncated` is 1 only when rows were folded into `(other)`.
+- An index scrape no longer opens tables, survives a table it cannot read and never repeats the old values of a table that is gone: `shamir_export_tables_skipped` counts the tables without samples, `shamir_export_tables_truncated` is 1 only when rows were folded into `(other)`.
 - `auth_attempts_total{result="admission"}` now starts at zero before the first admission refusal.
 - Exact HNSW prefilter and staged scoring run on the blocking pool (#2693).
 - Dictionary snapshots copy only names above the requested cursor (#2694).
