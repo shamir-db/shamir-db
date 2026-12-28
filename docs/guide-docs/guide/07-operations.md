@@ -6,7 +6,7 @@
 
 ## Repository durability changes
 
-Use `ALTER REPO` to patch a repository's durability override. Each successfully applied ALTER produces its own audit event, including operations inside sub-batches and loop bodies; row-result suppression does not suppress the event. Earlier successful operations remain audited if a later operation fails. Failed or suppressed operations do not generate success events.
+Use `ALTER REPO` to patch a repository's durability override. When the audit observer is configured and the append succeeds, each applied ALTER produces its own event, including operations inside sub-batches and loop bodies; row-result suppression does not suppress the event. Earlier successful operations remain audited if a later operation fails. Failed or suppressed operations do not generate success events.
 
 До этого этажа сервер запускался вручную: `shamir-server --config …` в
 терминале. Для разработки этого хватает. Но продакшен требует: сервисный
@@ -14,7 +14,7 @@ Use `ALTER REPO` to patch a repository's durability override. Each successfully 
 структурированные логи, rate-limit, audit trail. Этот этаж — о том, как
 ShamirDB живёт в проде.
 
-Server configuration is strict: an unknown key at any level is rejected and the error names the key and its section; `logging.level` and `observability.addr` are validated, and KDF parameters above what clients accept (`memory_kb` 262144, `time` 8, `parallelism` 8) are refused. `shamir-server --config <file> check` runs these checks and prints the effective values without starting; it can run beside a working server. See [PR1c migration](./PR1C-MIGRATION.md).
+Server configuration is strict: an unknown key at any level is rejected and the error names the key and its section; `logging.level` and `observability.addr` are validated. A non-loopback observability address requires `allow_public_metrics: true`; `/metrics` exposes authentication-attempt results, so protect a public scrape endpoint with reverse-proxy authentication. KDF parameters above what clients accept (`memory_kb` 262144, `time` 8, `parallelism` 8) are refused. `shamir-server --config <file> check` runs these checks and prints the effective values without starting; it can run beside a working server. See [PR1c migration](./PR1C-MIGRATION.md).
 
 ## Границы первого релиза
 
@@ -38,15 +38,18 @@ shamir-server --config db.ktav
 # То же, явно:
 shamir-server --config db.ktav run
 
-# Как systemd-сервис (Linux)
-shamir-server --config db.ktav run --service
+# Сгенерированный systemd unit сам вызывает `run`.
 ```
 
-Все режимы проходят через одну точку входа — `runtime::serve()`.
-Различается только триггер остановки: Ctrl+C/SIGTERM (foreground),
-SCM Stop (Windows), `systemctl stop` (systemd). Drain-логика одинакова:
-прекратить приём → доработать in-flight (30 s deadline) → долить буферы
-→ fsync → отпустить блокировки.
+Все режимы проходят через одну точку входа — `runtime::serve()`. При
+остановке работающего сервера сигнал запускает bounded drain: Ctrl+C / SIGTERM,
+SCM Stop или `systemctl stop`. Deadline ограничивает ожидания, а не прерывает
+синхронную работу; после него владелец всё ещё ожидается. При истечении owner
+wait блокировка data_dir остаётся удержанной до завершения процесса. Вызов
+`on_ready` происходит после bind listener'ов; сигналы foreground/SCM
+обрабатываются только после установки обработчика, не во время раннего boot.
+`/healthz` во время запуска доступен best-effort только если health listener
+успешно поднялся; это не признак готовности основного сервера.
 
 Прерванная shutdown-ом online-копия ведёт себя так, и только так: прерывание
 до публикации манифеста (`manifest.json`) не оставляет ничего, что приняли бы
@@ -60,8 +63,9 @@ verify, restore или retention — прогона как результата 
 `manifest.json` остаётся распознаваемой как незавершённая.
 
 Если предыдущая остановка не была чистой (убитый процесс, код 70), следующий
-запуск пишет об этом WARN. Пока сервер загружается, `/healthz` отвечает; при
-передаче порта основному listener'у соединения ждут, а не отклоняются.
+запуск пишет об этом WARN. `/healthz` отвечает во время запуска только если
+удалось поднять boot health probe; при передаче порта основному listener'у
+соединения ждут, а не отклоняются.
 
 Блокировка каталога данных (`<data_dir>/.shamir.lock`) освобождается ТОЛЬКО
 завершённой чистой остановкой; полный операторский контракт остановки —
@@ -77,22 +81,30 @@ PW='admin-pass'
 printf '%s\n' "$PW" | shamir-server --config /etc/shamir/server.ktav --bootstrap-password-stdin
 ```
 
-Остановка: `Ctrl+C` (везде) или `SIGTERM` (unix). Процесс доливает все
-буферы и выходит. Сигнал во время запуска не теряется: сервер завершает запуск
-и сразу останавливается.
+Остановка: `Ctrl+C` (везде) или `SIGTERM` (unix). После принятого сигнала
+сервер выполняет bounded drain; при истечении wait владелец может оставаться
+ожидаемым. Foreground shutdown handler ставится до boot, поэтому ранний сигнал
+может быть сохранён и обработан после установки сервера.
 
 ## Имена баз данных и обновление
 
 На верхнем уровне `data_root` сервер резервирует имена `__system__`,
 `shamir_db_meta.redb`, `shamir_db_default_main.redb`, `users`, `server_meta`,
-`cache`, `counters`, `audit`, `audit_checkpoint`, `audit.log`,
-`bootstrap_token.txt`, `format.stamp`, `.logical-import-receipt.json`,
-`.shamir.lock`, `wire_tables.mpack`, `format.stamp.tmp`,
-`shamir_db_meta.redb.shamirwal` и `shamir_db_default_main.redb.shamirwal`.
-Сравнение платформонезависимо: ASCII-регистр сворачивается; Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, в том числе с расширением) и имена, оканчивающиеся точкой или пробелом, запрещены; точное имя `system` разрешено.
-Имя базы допускается, только если оно не зарезервировано при таком сравнении
-и проходит проверку имени для WIRE DDL; это требование относится только к WIRE DDL,
-а не к embedder или offline import.
+`cache`, `counters`, `audit`, `audit_checkpoint`, `api_tokens`, `audit.log`,
+`manifest.json`, `backup.meta.json`, `bootstrap_token.txt`, `format.stamp`,
+`.logical-import-receipt.json`, `.shamir.lock`, `wire_tables.mpack`,
+`format.stamp.tmp`, `.shamir_restore_epoch`,
+`shamir_db_meta.redb.shamirwal` и `shamir_db_default_main.redb.shamirwal`, а также
+имена форм `seed-<64 lowercase hex>[-attempt-<canonical decimal меньше u64::MAX>]`,
+`.seed-<32 lowercase hex>`, `audit.log.<20 digits>` и `<непустой префикс>.import.lock`
+(суффикс сравнивается без учёта ASCII-регистра). Фиксированные имена сравниваются
+после свёртки ASCII-регистра и удаления конечных точек/пробелов; формы сгенерированных
+имён требуют указанного регистра и формата. Windows device names (`CON`, `PRN`, `AUX`,
+`NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, в том числе с расширением) и имена,
+оканчивающиеся точкой или пробелом, запрещены; точное имя `system` разрешено.
+Имя базы должно быть незарезервированным; для WIRE DDL дополнительно требуется
+проверка имени WIRE DDL. Запрет зарезервированных имён действует также для embedder,
+offline import, restore и seed install.
 
 Создать или переименовать базу **в** такое имя нельзя. Для уже сохранённого дома
 только бинарник предыдущего выпуска может переименовать существующую базу **из**
@@ -129,13 +141,15 @@ offline export существующей базы с её точным зарез
 до установки. Файлы, на которые он ссылается (ключи TLS), не проверяются.
 
 `--user` действует на Linux, macOS и FreeBSD; на Windows и других BSD команда
-с ним завершается ошибкой. Без `--user` служба в Unix работает от root (с
-предупреждением). Каталог данных должен принадлежать указанной учётной записи.
+с ним завершается ошибкой. На поддерживаемых системах имя учётной записи
+проверяется: ASCII-буквы/цифры, `_`, `.`, `-`, допустим конечный `$`; имя не
+может начинаться с `-` или `.`. Без `--user` служба в Unix работает от root
+(с предупреждением). Сам установщик не проверяет владельца `data_dir`.
 
 ### systemd (Linux)
 
 ```bash
-# Сгенерировать юнит shamir-server.service:
+# Сгенерированный unit сам вызывает `run` (без `--service`).
 shamir-server --config /etc/shamir/server.ktav service install --user shamir
 
 # Включить и запустить:
@@ -145,16 +159,19 @@ systemctl status shamir-server
 systemctl stop shamir-server
 ```
 
-Юнит несёт те же ограничения, что и поставляемый, кроме требующих знать
-каталог данных: `ProtectSystem=full` вместо `strict`, без `ReadWritePaths`;
-`ProtectHome` опускается, если бинарник или конфиг лежат в `/home` или `/root`.
-Каталог данных под `/home` при конфиге вне его потребует убрать эту строку.
+Сгенерированный юнит задаёт `ProtectSystem=full`, не задаёт `ReadWritePaths`
+и включает `ProtectHome=yes`, только если бинарник и конфиг не находятся в
+`/home` или `/root`. Это не эквивалентно production-юниту ниже: тот использует
+`ProtectSystem=strict`, собственные `ReadWritePaths` и настройки пользователя.
+Для каталога данных под `/home` при конфиге вне него в сгенерированном юните
+нужно вручную изменить `ProtectHome`.
 
 `service install` генерирует юнит с абсолютными путями и печатает следующие
 шаги; `systemctl enable` выполняет оператор. Без `--user` служба работает от
-root. Тип юнита — `Type=notify`: сервер вызывает
+root (с предупреждением). Тип юнита — `Type=notify`: сервер вызывает
 `sd_notify(READY=1)` после bind listener'ов — systemd знает, что сервис
-готов.
+готов. Сгенерированный юнит не задаёт `RuntimeDirectory`; если нужен
+одноразовый bootstrap-token в tmpfs, настройте путь и права отдельно.
 
 Готовый production-юнит — `deploy/shamir-db.service` (`Type=notify`,
 hardening, `RuntimeDirectory=shamir` + `--bootstrap-token-path` для
@@ -173,27 +190,37 @@ shamir-server --config C:\ProgramData\shamir\server.ktav service install
 `LocalSystem`. `data_dir` в настройках должен быть абсолютным путём и не
 содержать ни программу, ни настройки; `logging.file`, если задан, тоже
 абсолютный. Установка выдаёт этой записи право изменения на `data_dir`, на файл
-журнала (или его отдельную папку) и на `<имя настроек>.startup-error.log`. Всё
-остальное, куда сервер пишет (резервные копии, выгрузки), разрешите сами:
+журнала (или его отдельную папку) и на `<имя настроек>.startup-error.log`. По
+`service/mod.rs` установщик отказывает, если путь default/custom log или
+startup-error sidecar совпадает с путём программы либо конфига. Для
+`server.ktav` sidecar называется `server.startup-error.log`; задавайте
+`logging.file`, не конфликтующий с exe или config. Всё остальное, куда сервер
+пишет (резервные копии, выгрузки), разрешите сами:
 
 ```powershell
 icacls D:\backups /grant "NT SERVICE\shamir-server:(OI)(CI)M"
 ```
 
 Читать настройки и ключи TLS эта запись тоже должна: если вы сузили права их
-папки, добавьте `"NT SERVICE\shamir-server:(OI)(CI)R"`. Папки запланированных резервных копий должны принадлежать учётной записи
-службы. Токен начальной настройки читает только служба; администратору для
-чтения нужно сначала взять файл во владение (`takeown`). Службу, установленную
-прежней версией, удалите (`service uninstall`) и установите заново. Пароль
+папки, добавьте `"NT SERVICE\shamir-server:(OI)(CI)R"`. Папки запланированных
+резервных копий должны принадлежать учётной записи службы. Bootstrap-token
+создаётся с ограниченными правами файла; доступ администратора зависит от
+фактического DACL на файл и каталоге — до административного чтения проверьте
+DACL и при необходимости настройте права. Службу, установленную прежней
+версией, удалите (`service uninstall`) и установите заново. Пароль
 `--bootstrap-password` в строке запуска службы не принимается: служба с ним не
-запустится. Консоли у службы нет:
-без `logging.file` журнал пишется в `shamir-server.log` рядом с файлом настроек,
-а причина отказа запуска — в `<имя настроек>.startup-error.log` там же.
+запустится. Консоли у службы нет: без `logging.file` журнал пишется в
+`shamir-server.log` рядом с файлом настроек; ошибка запуска до инициализации
+логгера best-effort записывается в `<имя настроек>.startup-error.log` там же.
+При заданном `logging.file` ошибка старта всё равно идёт в этот sidecar.
 
 ### macOS / BSD
 
-`service install` генерирует launchd plist (macOS) или rc.d-скрипт (BSD).
-`--user` попадает в ключ `UserName` plist или в `daemon -u` (FreeBSD).
+`service install` генерирует launchd plist (macOS) или rc.d-скрипт (FreeBSD,
+NetBSD, OpenBSD, DragonFly BSD). `--user` попадает в ключ `UserName` plist
+или в `daemon -u` (FreeBSD). Без `--user` служба работает от root (с
+предупреждением); конфиг и программа, а также все их родительские каталоги
+должны пройти ту же проверку прав, что и на других Unix.
 
 ### Per-repository durability
 
@@ -207,70 +234,52 @@ const alter = ddl.alterRepo('archive', { wal_retention_max_bytes: 1073741824 });
 const described = ddl.describeRepo('archive');
 ```
 
-`DESCRIBE REPO` строится через `ddl.describeRepo('archive')` и сообщает эффективную `durability` и sparse `durability_override`. Rust DTO запроса всегда передаёт retention десятичной строкой. TypeScript принимает положительные безопасные числа, `bigint` или канонические десятичные строки и без потери точности нормализует значения выше `i64::MAX` в текст. В эффективном ответе значения до `i64::MAX` включительно — native MessagePack integer, декодируемый в TypeScript как `number` или `bigint` согласно ширине wire integer; значения выше `i64::MAX` — десятичные строки. Неизвестные поля и недопустимые значения enum отклоняются. Retention должен быть не меньше удвоенного effective WAL segment size. `replication_serve` принимает `durable` (default) и `completed_reseed` (см. ниже). In-memory и hybrid WAL игнорируют `wal_commit`; выбор `synced` не делает их persistent.
+`DESCRIBE REPO` строится через `ddl.describeRepo('archive')` и сообщает
+эффективную `durability` и sparse `durability_override`. Rust DTO запроса
+всегда передаёт retention десятичной строкой. TypeScript принимает
+положительные безопасные целые числа, `bigint` или канонические десятичные
+строки только в диапазоне `1..=u64::MAX`; значения выше `i64::MAX`
+нормализуются в текст. В эффективном ответе значения до `i64::MAX`
+включительно — native MessagePack integer, декодируемый в TypeScript как
+`number` или `bigint` согласно ширине wire integer; значения выше
+`i64::MAX` — десятичные строки. Неизвестные поля и недопустимые значения
+enum отклоняются. Retention должен быть не меньше удвоенного effective WAL
+segment size. `replication_serve` принимает `durable` (default) и
+`completed_reseed` (см. ниже). In-memory и hybrid WAL игнорируют `wal_commit`;
+выбор `synced` не делает их persistent.
 
 ### After a leader crash
 
-После нештатной остановки cold open записывает консервативный GAP
-`[J + 1, H]`, если восстановленный horizon H больше persisted clean horizon J.
-Во время работы перед каждой попыткой удаления запечатанных WAL-сегментов
-drainer фиксирует settled-префикс: сначала сохраняет и сбрасывает recovery floor
-не ниже текущего J, затем сбрасывает события и GAP-журнал и продвигает J.
-Если checkpoint завершается ошибкой, WAL-сегменты не удаляются. При превышении
-лимита retained WAL режим `refuse_writes` отклоняет новые транзакции до успешного
-безопасного удаления; режим `declare_gap` сначала надёжно записывает GAP и J с
-соответствующим recovery floor, затем удаляет только сегменты ниже безопасной
-границы history/interner. Если журнал недоступен, запись отклоняется. Для
-in-memory/hybrid репозиториев без постоянного WAL checkpoint и ограничение
-retention не применяются. Холодная сверка сохранившихся WAL-событий относится
-к PR4, поэтому runtime-checkpoint не устраняет все возможные GAP после сбоя.
-Follower при холодном старте (PR6c) сертифицирует журнал через J из своей
-bookmark-записи: неопределённым остаётся только in-flight батч; без известного
-J действует прежний консервативный gap.
-Follower при чтении через известный GAP останавливается с `JournalGap`, не
-применяя сопутствующие события и не продвигая bookmark.
+После нештатной остановки cold open сверяет persistent journal с сохранившимися WAL: восстанавливает выводимые события и сохраняет GAP для отсутствующих/неоднозначных версий; clean horizon продвигается после flush журнала. Для обычного репозитория пропуск в WAL нельзя отличить от потерянного commit, поэтому GAP консервативен. Для follower известный J из bookmark сертифицирует версии до J, неопределённым остаётся только in-flight batch; без известного J действует консервативная сверка. Во время работы перед удалением запечатанных WAL-сегментов drainer сохраняет recovery floor и checkpoint, затем удаляет только безопасный префикс. При превышении retention cap `refuse_writes` отказывает новым writes. `declare_gap` надёжно фиксирует GAP и clean horizon перед удалением; seed hold может ограничить удаляемый префикс. `Held` означает, что hold сохраняет часть диапазона и writes не отказываются; `Refused` — безопасное удаление не состоялось, writes отказываются. Ошибки floor/journal/checkpoint также отказывают в eviction. Для in-memory/hybrid без persistent WAL retention не применяется. Runtime checkpoint не отменяет GAP, уже возникший при crash/recovery.
 
-Дополнительно действует универсальный identity-fence (S5c-X PR7) на КАЖДОЙ
-подписке — с сидом и без: follower записывает `(lineage, history epoch)`
-лидера при первом успешном Hello/Pull в один durable record со своим
-bookmark; каждое продвижение bookmark сохраняет identity. Отсутствующая
-identity запрещает даже первый контакт; отключения fence в production нет.
-Старый bookmark без identity принимает её один раз с WARN. Follower терминально останавливается с `seed_wrong_identity` /
-`seed_wrong_history_epoch` (структурированные `recorded_identity` и `observed_identity`
-в `ReplicationStatus`),
-если позже лидер ответит другой lineage или epoch. Перезапущенный
-`in_memory`/`hybrid` лидер получает новый lineage (его `__tx__` живёт
-только в RAM) и потому останавливает подписки; durable (`fjall`) лидер
-сохраняет идентичность. Ремонт — операторский: проверить историю лидера и
-пересидировать (см. `guide/09-seed-recovery.md`).
+Follower при чтении через подтверждённый GAP останавливается с `JournalGap`, не применяя сопутствующие события и не продвигая bookmark; supervisor помечает subscription `resync_required`.
+
+Дополнительно identity fence проверяет ответы follower Hello/Pull. При первом принятом ответе с identity follower сохраняет `(lineage, history epoch)` вместе с bookmark; дальнейшие ответы сравниваются с ней. Отсутствующая identity отвергается. Старый bookmark без fence identity принимает впервые увиденную identity с WARN. Несовпадение lineage/epoch терминально переводит подписку в `resync_required`; причины — `seed_wrong_identity` и `seed_wrong_history_epoch`, статус содержит `recorded_identity` и `observed_identity`. Перезапущенный `in_memory`/`hybrid` лидер получает новый lineage, durable (`fjall`) лидер сохраняет identity. Это identity fence, отдельное от GAP repair.
 
 1. Остановите replication и writes; сохраните **offline** backup лидера и
-   followers. Не копируйте живой data_dir: backup — stop-and-copy, не online
-   consistent snapshot.
+   followers. Не копируйте живой data_dir. Offline backup — stop-and-copy;
+   online backup является отдельной операцией.
 2. Не используйте `Resume` как ремонт и не поднимайте bookmark без данных.
-   Новый follower с bookmark 0 снова встретит сохранённый GAP; clean stop
-   лидера и пересоздание subscription тоже не очищают интервал.
-3. Для полного replay с нуля выгрузите проверенные authoritative logical data,
-   создайте **новую независимую source lineage** с тем же schema и загрузите
-   данные через обычные writes (они создают новый gap-free journal). Создайте
-   пустые followers с тем же schema и без secondary indexes; пересоздайте
-   profiles/subscriptions на новый upstream и запустите replay. Старую lineage
-   сохраните offline, не удаляйте GAP metadata вручную. Проверяйте данные и
-   достижение нового head, прежде чем вернуть writes. Путь через seed — другой:
-   установите seed в НОВЫЙ follower data directory, затем `Resume` свежей
-   подписки, созданной installer'ом (`guide/09-seed-recovery.md:28–42`); это
-   восстановление quarantined-подписки, а не `Resume` как попытка закрыть
-   старый GAP (см. шаг 2).
-4. Альтернатива — проверенный follower image с данными **и его matching upstream
-   bookmark** через H. Произвольный старый backup недостаточен. Встроенного
-   snapshot-plus-bookmark seed command и автоматического reseed нет; такой
-   image требует отдельного проверенного tooling/procedure.
+   Follower с bookmark ниже GAP снова остановится; чистая остановка лидера и
+   пересоздание subscription не очищают интервал.
+3. Для полного replay с нуля выгрузите проверенные authoritative logical
+   data, создайте **новую независимую source lineage** с той же schema и
+   загрузите данные обычными writes. Создайте пустых followers с той же
+   schema и без secondary indexes; пересоздайте profiles/subscriptions на
+   новый upstream и запустите replay. Старую lineage сохраните offline; не
+   удаляйте GAP metadata вручную. Проверьте данные и достижение нового head
+   до возврата writes. Перед пересидированием проверьте историю лидера и
+   пересидируйте согласно [руководству по seed recovery](./09-seed-recovery.md).
+   Seed — отдельный путь: installer создаёт в новом follower data directory
+   свежую paused subscription; `Resume` её не ремонтирует старую
+   quarantined subscription и не закрывает старый GAP
+   (`guide/09-seed-recovery.md:62–73`).
+4. Альтернатива — проверенный follower image с данными и matching upstream
+   bookmark, покрывающим историю до H; произвольный старый backup
+   недостаточен. Snapshot-plus-bookmark image требует отдельного проверенного
+   tooling/procedure; не предполагайте наличие встроенной команды.
 
-Источники: `crates/engine/shamir-engine/src/repo/instance/repo_instance.rs`,
-`crates/server/shamir-sync/src/sync/replication/follower_loop`,
-`crates/server/shamir-sync/src/sync/replication/supervisor`,
-`crates/engine/shamir-db/src/shamir_db/execute/admin_db/admin_replication.rs`,
-`crates/server/shamir-sync/src/sync/durability/backup/offline.rs`.
+Источники: [`cold_reconcile/algorithm.rs`](../../../crates/engine/shamir-engine-tx/src/recovery/cold_reconcile/algorithm.rs), [`clean_horizon/checkpoint.rs`](../../../crates/engine/shamir-engine-tx/src/recovery/clean_horizon/checkpoint.rs), [`clean_horizon/retention.rs`](../../../crates/engine/shamir-engine-tx/src/recovery/clean_horizon/retention.rs), [`follower_loop/run.rs`](../../../crates/server/shamir-sync/src/sync/replication/follower_loop/loop_body/run.rs), [`identity_fence/checks.rs`](../../../crates/server/shamir-sync/src/sync/replication/identity_fence/checks.rs), [`supervisor/start.rs`](../../../crates/server/shamir-sync/src/sync/replication/supervisor/start.rs), [`offline backup`](../../../crates/server/shamir-sync/src/sync/durability/backup/offline.rs).
 
 ## Session-only authentication
 
