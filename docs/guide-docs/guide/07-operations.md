@@ -18,7 +18,9 @@ Server configuration is strict: an unknown key at any level is rejected and the 
 
 ## Границы первого релиза
 
-- **Высокой доступности нет: один пишущий лидер; нет выбора лидера, кворума или автоматического переключения.** Это восстановление, не promotion. После сбоя: остановите replication и writes; снимите offline backups лидера и followers; не считайте `Resume` или поднятый bookmark ремонтом; для полного replay выгрузите проверенные authoritative logical data в новую независимую lineage с той же schema и загрузите данные обычными writes; создайте пустые followers с той же schema и без secondary indexes; пересоздайте profiles/subscriptions; переподключите их к новому upstream и запустите replay; проверьте достижение нового head до возврата writes. Путь через seed — другой: установите seed в НОВЫЙ follower data directory (installer отказывает на существующем обычном destination), затем `Resume` свежей подписки, созданной installer'ом на этой директории (`guide/09-seed-recovery.md:28–42`). Альтернатива — проверенный образ follower с matching upstream bookmark, требующий отдельного проверенного tooling. Не реализованы: изоляция/fencing старого лидера, promotion, проверка готовности продвинутого лидера и перенаправление клиентов/сервиса ([инструкция после сбоя](#after-a-leader-crash); [восстановление из seed](./09-seed-recovery.md)).
+- **Высокой доступности нет:** один пишущий лидер, без выбора лидера, кворума или
+  автоматического переключения. Это восстановление, не promotion; подробности и
+  ограничения — в [процедуре после сбоя](#after-a-leader-crash).
 - **Шифрования данных при хранении нет.** Оператор шифрует тома с данными, WAL, резервными копиями и экспортами, ограничивает доступ к данным и родительским каталогам и защищает seed-артефакты ([защита данных](../security/data-protection.md)).
 - **Откат** — восстановление проверенной копии до обновления.
 - **Для обновления сервис нужно остановить** на время резервного копирования и переноса формата ([процедура format epoch](#штамп-формата-и-обновление-версии-format-epoch)).
@@ -58,9 +60,19 @@ verify, restore или retention — прогона как результата 
 копия может пройти verify и restore: это завершённая копия, но сам прогон не
 дошёл до собственного `Done`. Больше ничего про такие прогоны не утверждается.
 
-Зависший online-бэкап не удерживает сервер дольше бюджета остановки: после
-30 с и ещё 5 с ожидание прекращается, код выхода — 70, а копия без
-`manifest.json` остаётся распознаваемой как незавершённая.
+Сигнал начинает shutdown с внешним deadline 30 с. Это не общий лимит: pending
+listener и connection drain каждый могут занять до 10+2 с, online export — до
+60 с, flush — до 15 с; backup после deadline получает 5 с grace, release drain
+имеет отдельный предел 10 с. В аварийном исходе завершение Tokio runtime имеет
+отдельный timeout 5 с. Ожидания этапов ограничены, но синхронная работа не
+прерывается; после deadline owner ещё дожидается своих bounded этапов. Поэтому
+ни 30+5, ни сумма этих сроков не гарантирует время выхода.
+
+Сгенерированный и поставляемый `deploy/shamir-db.service` не задают
+`TimeoutStopSec`. Для systemd задайте `TimeoutStopSec=180s` как начальный запас,
+не как гарантию: значение 60 с из `deploy/README.md:103` или унаследованный
+systemd default 90 с могут оборвать остановку. При принудительном завершении
+остановка нечистая; блокировка удерживается до завершения процесса.
 
 Если предыдущая остановка не была чистой (убитый процесс, код 70), следующий
 запуск пишет об этом WARN. `/healthz` отвечает во время запуска только если
@@ -105,6 +117,11 @@ printf '%s\n' "$PW" | shamir-server --config /etc/shamir/server.ktav --bootstrap
 Имя базы должно быть незарезервированным; для WIRE DDL дополнительно требуется
 проверка имени WIRE DDL. Запрет зарезервированных имён действует также для embedder,
 offline import, restore и seed install.
+
+Имена существующих баз, различающиеся только ASCII-регистром, конфликтуют;
+создание и переименование в такой дубль отказывают. Имя, удерживаемое
+репозиториями после утраты записи базы, тоже нельзя занять — сначала восстановите
+её через `shamir-server doctor --db <имя> --apply`.
 
 Создать или переименовать базу **в** такое имя нельзя. Для уже сохранённого дома
 только бинарник предыдущего выпуска может переименовать существующую базу **из**
@@ -190,12 +207,14 @@ shamir-server --config C:\ProgramData\shamir\server.ktav service install
 `LocalSystem`. `data_dir` в настройках должен быть абсолютным путём и не
 содержать ни программу, ни настройки; `logging.file`, если задан, тоже
 абсолютный. Установка выдаёт этой записи право изменения на `data_dir`, на файл
-журнала (или его отдельную папку) и на `<имя настроек>.startup-error.log`. По
-`service/mod.rs` установщик отказывает, если путь default/custom log или
-startup-error sidecar совпадает с путём программы либо конфига. Для
-`server.ktav` sidecar называется `server.startup-error.log`; задавайте
-`logging.file`, не конфликтующий с exe или config. Всё остальное, куда сервер
-пишет (резервные копии, выгрузки), разрешите сами:
+журнала (или его отдельную папку) и на `<имя настроек>.startup-error.log`. Установщик
+отказывает, если default/custom log или startup-error sidecar совпадает с путём
+программы либо конфига. Для `server.ktav` sidecar называется `server.startup-error.log`;
+задавайте `logging.file`, не конфликтующий с exe или config. При запуске сервер
+отвергает `logging.file`, если после разрешения пути файл лежит прямо в `data_dir`
+и называется `audit.log` или `audit.log.<цифры>` (одна или более ASCII-цифр,
+регистр ASCII не важен). Всё остальное, куда сервер пишет (резервные копии,
+выгрузки), разрешите сами:
 
 ```powershell
 icacls D:\backups /grant "NT SERVICE\shamir-server:(OI)(CI)M"
@@ -239,10 +258,8 @@ const described = ddl.describeRepo('archive');
 всегда передаёт retention десятичной строкой. TypeScript принимает
 положительные безопасные целые числа, `bigint` или канонические десятичные
 строки только в диапазоне `1..=u64::MAX`; значения выше `i64::MAX`
-нормализуются в текст. В эффективном ответе значения до `i64::MAX`
-включительно — native MessagePack integer, декодируемый в TypeScript как
-`number` или `bigint` согласно ширине wire integer; значения выше
-`i64::MAX` — десятичные строки. Неизвестные поля и недопустимые значения
+нормализуются в текст. В ответе это всегда целые числа, в TypeScript — `bigint`.
+Неизвестные поля и недопустимые значения
 enum отклоняются. Retention должен быть не меньше удвоенного effective WAL
 segment size. `replication_serve` принимает `durable` (default) и
 `completed_reseed` (см. ниже). In-memory и hybrid WAL игнорируют `wal_commit`;
@@ -250,11 +267,30 @@ segment size. `replication_serve` принимает `durable` (default) и
 
 ### After a leader crash
 
-После нештатной остановки cold open сверяет persistent journal с сохранившимися WAL: восстанавливает выводимые события и сохраняет GAP для отсутствующих/неоднозначных версий; clean horizon продвигается после flush журнала. Для обычного репозитория пропуск в WAL нельзя отличить от потерянного commit, поэтому GAP консервативен. Для follower известный J из bookmark сертифицирует версии до J, неопределённым остаётся только in-flight batch; без известного J действует консервативная сверка. Во время работы перед удалением запечатанных WAL-сегментов drainer сохраняет recovery floor и checkpoint, затем удаляет только безопасный префикс. При превышении retention cap `refuse_writes` отказывает новым writes. `declare_gap` надёжно фиксирует GAP и clean horizon перед удалением; seed hold может ограничить удаляемый префикс. `Held` означает, что hold сохраняет часть диапазона и writes не отказываются; `Refused` — безопасное удаление не состоялось, writes отказываются. Ошибки floor/journal/checkpoint также отказывают в eviction. Для in-memory/hybrid без persistent WAL retention не применяется. Runtime checkpoint не отменяет GAP, уже возникший при crash/recovery.
+После нештатной остановки cold open сверяет persistent journal с сохранившимися WAL: восстанавливает выводимые события и сохраняет GAP для отсутствующих/неоднозначных версий; clean horizon продвигается после flush журнала. Для обычного репозитория пропуск в WAL нельзя отличить от потерянного commit, поэтому GAP консервативен. Для follower известный J из bookmark сертифицирует версии до J, неопределённым остаётся только in-flight batch; без известного J действует консервативная сверка. Во время работы перед удалением запечатанных WAL-сегментов drainer сохраняет recovery floor и checkpoint, затем удаляет только безопасный префикс. При превышении retention cap `refuse_writes` отказывает новым writes. `declare_gap` надёжно фиксирует GAP и clean horizon перед удалением; seed hold может ограничить удаляемый префикс. `Held` означает, что hold сохраняет часть диапазона; нового отказа writes он не вызывает, но и прежний не снимает; `Refused` — безопасное удаление не состоялось, writes отказываются. Ошибки floor/journal/checkpoint также отказывают в eviction. Для in-memory/hybrid без persistent WAL retention не применяется. Runtime checkpoint не отменяет GAP, уже возникший при crash/recovery.
 
 Follower при чтении через подтверждённый GAP останавливается с `JournalGap`, не применяя сопутствующие события и не продвигая bookmark; supervisor помечает subscription `resync_required`.
 
-Дополнительно identity fence проверяет ответы follower Hello/Pull. При первом принятом ответе с identity follower сохраняет `(lineage, history epoch)` вместе с bookmark; дальнейшие ответы сравниваются с ней. Отсутствующая identity отвергается. Старый bookmark без fence identity принимает впервые увиденную identity с WARN. Несовпадение lineage/epoch терминально переводит подписку в `resync_required`; причины — `seed_wrong_identity` и `seed_wrong_history_epoch`, статус содержит `recorded_identity` и `observed_identity`. Перезапущенный `in_memory`/`hybrid` лидер получает новый lineage, durable (`fjall`) лидер сохраняет identity. Это identity fence, отдельное от GAP repair.
+Дополнительно identity fence проверяет ответы follower Hello/Pull. Отсутствующая
+identity отвергается. Legacy, malformed и unknown-version bookmark записи
+отказываются при чтении и не мигрируются. На свежем хранилище без durable floor
+принимается и сохраняется первая identity; при наличии floor без v3 bookmark
+adoption отказывается. Валидная v3 запись без fence тоже может принять и
+сохранить наблюдённую identity, сохраняя bookmark. Несовпадение lineage/epoch
+терминально переводит подписку в `resync_required`; причины —
+`seed_wrong_identity` и `seed_wrong_history_epoch`, статус содержит
+`recorded_identity` и `observed_identity`. Перезапущенный `in_memory`/`hybrid`
+лидер получает новый lineage, durable (`fjall`) лидер сохраняет identity.
+Это identity fence, отдельное от GAP repair.
+
+Карантин `resync_required` блокирует Resume, Pause и SetProfile без изменения
+строки. Исключение: Resume допускается, если к подписке уже привязан новый
+seed receipt, отличный от baseline карантина. Новую seed устанавливают в
+новую follower directory; installer создаёт там свежую paused subscription.
+Чтение таблицы отказывается при получении handle (уже выданный handle не
+отзывается); чтение и подписка на changelog карантинированного репозитория
+отказываются с `resync_required`, а активные receiver закрываются при
+переходе в карантин.
 
 1. Остановите replication и writes; сохраните **offline** backup лидера и
    followers. Не копируйте живой data_dir. Offline backup — stop-and-copy;
@@ -262,22 +298,19 @@ Follower при чтении через подтверждённый GAP ост�
 2. Не используйте `Resume` как ремонт и не поднимайте bookmark без данных.
    Follower с bookmark ниже GAP снова остановится; чистая остановка лидера и
    пересоздание subscription не очищают интервал.
-3. Для полного replay с нуля выгрузите проверенные authoritative logical
-   data, создайте **новую независимую source lineage** с той же schema и
-   загрузите данные обычными writes. Создайте пустых followers с той же
-   schema и без secondary indexes; пересоздайте profiles/subscriptions на
-   новый upstream и запустите replay. Старую lineage сохраните offline; не
-   удаляйте GAP metadata вручную. Проверьте данные и достижение нового head
-   до возврата writes. Перед пересидированием проверьте историю лидера и
-   пересидируйте согласно [руководству по seed recovery](./09-seed-recovery.md).
-   Seed — отдельный путь: installer создаёт в новом follower data directory
-   свежую paused subscription; `Resume` её не ремонтирует старую
-   quarantined subscription и не закрывает старый GAP
-   (`guide/09-seed-recovery.md:62–73`).
+3. Для полного replay выгрузите и проверьте authoritative logical data, создайте
+   новую независимую source lineage той же schema и загрузите их обычными writes,
+   затем создайте пустых followers той же schema без secondary indexes.
+   Пересоздайте profiles и subscriptions на новый upstream, запустите replay и
+   дождитесь, пока followers дойдут до нового head; проверьте данные и только
+   потом верните writes. Старую lineage оставьте offline, GAP metadata вручную не
+   удаляйте. Для seed recovery сначала проверьте историю лидера: installer
+   создаёт свежую paused subscription в новой follower directory. `Resume`
+   допустим для неё, но не чинит прежнюю quarantined subscription и не закрывает
+   GAP (см. [руководство по seed recovery](./09-seed-recovery.md)).
 4. Альтернатива — проверенный follower image с данными и matching upstream
-   bookmark, покрывающим историю до H; произвольный старый backup
-   недостаточен. Snapshot-plus-bookmark image требует отдельного проверенного
-   tooling/procedure; не предполагайте наличие встроенной команды.
+   bookmark до H; произвольный старый backup не подходит. Встроенного
+   snapshot-plus-bookmark seed command нет: нужен отдельный проверенный tooling.
 
 Источники: [`cold_reconcile/algorithm.rs`](../../../crates/engine/shamir-engine-tx/src/recovery/cold_reconcile/algorithm.rs), [`clean_horizon/checkpoint.rs`](../../../crates/engine/shamir-engine-tx/src/recovery/clean_horizon/checkpoint.rs), [`clean_horizon/retention.rs`](../../../crates/engine/shamir-engine-tx/src/recovery/clean_horizon/retention.rs), [`follower_loop/run.rs`](../../../crates/server/shamir-sync/src/sync/replication/follower_loop/loop_body/run.rs), [`identity_fence/checks.rs`](../../../crates/server/shamir-sync/src/sync/replication/identity_fence/checks.rs), [`supervisor/start.rs`](../../../crates/server/shamir-sync/src/sync/replication/supervisor/start.rs), [`offline backup`](../../../crates/server/shamir-sync/src/sync/durability/backup/offline.rs).
 
