@@ -131,6 +131,11 @@ pub fn write_same_version_stamp(dir: &Path, epoch: u64) {
     write_stamp(dir, &stamp).expect("write fixture stamp");
 }
 
+/// Write a valid stamp one epoch beyond this binary, using its own version.
+pub fn write_newer_stamp(dir: &Path) {
+    write_same_version_stamp(dir, compiled_current_epoch().saturating_add(1));
+}
+
 /// Path of the compiled constants for fixtures that need "always newer".
 pub fn compiled_current_epoch() -> u64 {
     EpochPolicy::compiled().current
