@@ -615,8 +615,11 @@ fn avg_finish(sum: &BigInt, count: u64) -> QueryValue {
     let den = den << shift;
     let q = m / &den;
     let twice = (m - &q * &den) << 1usize;
-    let rounded = q.to_u64().expect("significand fits u64")
-        + u64::from(twice > den || (twice == den && q.bit(0)));
+    // `shift` leaves at most 54 bits in the quotient.
+    let Some(significand) = q.to_u64() else {
+        return QueryValue::Null;
+    };
+    let rounded = significand + u64::from(twice > den || (twice == den && q.bit(0)));
     let bits = (shift << 52) + rounded;
     if bits >= f64::INFINITY.to_bits() {
         return QueryValue::Null;

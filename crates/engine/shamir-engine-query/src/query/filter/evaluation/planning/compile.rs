@@ -1,7 +1,9 @@
 use shamir_collections::TSet;
 
 use crate::index2::expr::IndexExpr;
-use crate::query::filter::evaluation::filter_node::{CompactPath, CompareOp, FilterNode};
+use crate::query::filter::evaluation::filter_node::{
+    dec_big_positions as dec_big_members, CompactPath, CompareOp, FilterNode,
+};
 use crate::query::filter::evaluation::semantics::pattern_guard::{build_like_regex, build_regex};
 use crate::query::filter::evaluation::semantics::resolve::{filter_value_to_query, id_path_keys};
 use crate::query::filter::{Filter, FilterValue};
@@ -486,8 +488,7 @@ fn compile_contains_all_node(path: CompactPath, values: &[FilterValue]) -> Filte
         // Prepartition once (#2724): hoist the Dec/Big member positions out
         // of the per-record scan — `contains_all_scan` used to rebuild them
         // from all M requirements on every row.
-        let dec_big_positions =
-            crate::query::filter::evaluation::filter_node::dec_big_positions(&set);
+        let dec_big_positions = dec_big_members(&set);
         FilterNode::ContainsAllSet {
             field_path: path,
             values: set,
