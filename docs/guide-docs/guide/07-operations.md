@@ -504,16 +504,10 @@ listeners: [
 
 ### Лимиты выполнения запросов
 
-`security.query_limits` задаёт серверную policy для `Execute` и `TxExecute`.
-Эффективный лимит — минимум из лимита клиента, server-owned `ExecPolicy.caps`
-оператора и жёсткого `BatchLimits::CEILING` движка; вложенные батчи не могут
-поднять его. Потолки движка: 100 MiB / 1000 queries / 3600 s; это caps,
-а не defaults запроса (у клиента defaults 10 MiB / 50 / 30 s).
-Источники: `crates/server/shamir-server/src/engine/db_handler/config.rs::policy`,
-`crates/query/shamir-query-types/src/ops/batch/req/batch_limits.rs`.
+`security.query_limits` задаёт серверную политику для `Execute` и `TxExecute`. Эффективный лимит — минимум из лимита клиента, политики сервера и жёсткого потолка движка; вложенные батчи не могут его увеличить. Потолки движка: 100 MiB, 1000 запросов и 3600 секунд; это максимумы, а не значения по умолчанию. Клиентские значения по умолчанию — 10 MiB, 50 запросов и 30 секунд.
 
-| Поле | Default | Максимум при старте |
-|---|---|---|
+| Поле | По умолчанию | Максимум при старте |
+|---|---:|---:|
 | `max_result_size_bytes` | 67108864 (64 MiB) | 104857600 (100 MiB) |
 | `max_execution_time_secs` | 60 | 3600 |
 | `max_queries_per_batch` | 100 | 1000 |
@@ -525,196 +519,47 @@ listeners: [
 | `max_page_size` | 100000 | 100000 |
 | `max_offset` | 1000000 | 1000000 |
 
-`max_in_flight_requests_per_session` ограничивает одновременно выполняемые
-запросы аутентифицированной сессии по всем соединениям и при повторной
-авторизации тем же bearer (default 32, минимум 1; 0 отвергается при старте).
-Исчерпание возвращает `server_busy` до execution и byte-budget ожидания.
+`max_in_flight_requests_per_session` ограничивает число одновременно выполняемых запросов сессии на всех соединениях и при повторной авторизации тем же bearer. По умолчанию — 32, минимум — 1; ноль запрещён. При исчерпании запрос немедленно получает `server_busy`.
 
-Если задан `security.query_limits.max_inflight_response_bytes`, startup
-validation требует не менее `2 * max_result_size_bytes`; явное `null`
-оставляет глобальный byte budget без ограничения. При насыщении budget запрос
-ждёт до 30 секунд, затем получает `server_busy`.
+`max_inflight_response_bytes` не ограничен при явном `null`; значение по умолчанию — 256 MiB. Для конечного значения при запуске требуется минимум `2 * max_result_size_bytes`. При поступлении запроса ожидание резервации ограничено 30 секундами, после чего возвращается `server_busy`. При нехватке места для роста ответа чтения сервер сразу возвращает `server_busy`, без ожидания. На сессию приходится половина общего бюджета; первая резервация сессии является исключением. Пишущие запросы и запросы с выключенным enforcement резервируют полный лимит заранее.
 
-Defaults и startup validation: `crates/server/shamir-server/src/boot/config.rs`;
-engine caps: `crates/query/shamir-query-types/src/ops/batch/req/batch_limits.rs`.
+Встроенный API: `TableManager::{insert, delete, set}_with_receipt` принимают `VisibilityWait` и возвращают `WriteOutcome<T>` с результатом, `commit_version: Option<u64>` и видимостью. `set` возвращает `true` при создании. `insert_many_with_receipt` доступен только в тестах или с `test-util`. Для пустой вставки, удаления отсутствующей записи и без MVCC версия равна `None`, ожидания нет. Методы без квитанций используют `Strict`: если до появления записи требуется переоткрыть репозиторий, `WriteCommittedVisibilityPending` сообщает версию, границу видимости и причину. Прямые операции не используют WAL и не гарантируют атомарности или сохранности при сбое. Не прерывайте запись на полпути. Блокировки снимаются до ожидания видимости; отмена ожидания не отменяет запись или восстановление.
 
-Requests are additionally gated at every entrance (native dispatch and session WebSocket)
-by an iterative MessagePack scanner with a round protocol limit of 448 container levels — a
-policy-aware ceiling, not a measured frame cost (no frame measurement exists); the
-default-limited request surface (~16 wrappers + 3×4 nested-batch + 3×64 filter/expression
-recursion ≈ 220 container levels, at client defaults `max_nesting_depth` 4 / filter depth 64)
-stays far below it (~228 headroom), while the recursive `QueryValue` echoed as
-`BatchRequest.id` has no filter-depth bound, so this cap is its limit
-(`crates/net/shamir-connect/src/common/primitives/msgpack_extent.rs`).
+`max_total_queries` ограничивает число узлов дерева батча; `max_total_work` учитывает статическую оценку и фактические dispatch, включая повторения и контейнеры. Пропущенная по `when` операция work не расходует. Это счётчик dispatch, а не строк или CPU-времени. При отказе из-за размера страницы, смещения, числа операций дерева, объёма работы или числа итераций сервер возвращает общий код `validation`. Превышение глубины вложенности отдельно возвращает `nesting_too_deep`. `max_page_size` и `max_offset` ограничивают пагинацию независимо от `security.cursors`.
 
-`max_total_queries` ограничивает число узлов всего дерева батча;
-`max_total_work` ограничивает и статическую оценку вложенных батчей/циклов,
-и **runtime dispatch**: `ExecScope::charge_work(1)` списывает единицу перед
-каждым реально выполняемым alias, включая Batch/ForEach-контейнер и их
-вложенные dispatch. Пропущенный по `when` alias не списывает work.
-Динамические повторения тоже учитываются; все вложенные исполнения делят
-один root counter, предварительный `check_work` не резервирует работу.
-Это счётчик dispatch, не строк, CPU-инструкций или времени сканирования
-(`crates/engine/shamir-engine/src/query/batch/exec/exec_scope.rs`, `batch_execute.rs`,
-`query_runner.rs`). `max_page_size` и `max_offset` ограничивают пагинацию query,
-отдельно от `security.cursors`. Превышение запрошенной страницы/offset возвращает
-`pagination_too_large`, работы — `work_budget_exceeded`, вложенности —
-`nesting_too_deep`, итераций — `too_many_iterations`.
+Все поля проверяются при запуске. Ноль допустим для `max_nesting_depth`, `max_dependency_depth` и `max_offset`: соответственно без вложенности, только независимые запросы и без пропуска строк. Клиентский лимит не может превысить серверную политику и потолок движка. `max_result_size_bytes` не может превышать 100 MiB; большой профиль использует ровно 100 MiB.
 
-Все поля выше валидируются при старте. Ноль допустим только для
-`max_nesting_depth` (без вложенности), `max_dependency_depth` (только
-независимые запросы) и `max_offset` (без пропуска строк). Ранее неограниченные поля по
-умолчанию равны CEILING, а не request-default: клиент сохраняет возможность
-поднять свои лимиты в пределах движка. `max_result_size_bytes` и
-`max_execution_time_secs` используют указанные выше operator defaults; `max_result_size_bytes` выше 100 MiB
-(потолок движка) отвергается при старте; large-профиль использует ровно
-100 MiB.
+Запросы на входе native dispatch и session WebSocket дополнительно проверяются итеративным MessagePack scanner с пределом 448 уровней контейнеров.
 
-Для батчей `security.query_limits.enforce_result_size` по умолчанию `true`:
-движок консервативно оценивает накопленные материализованные байты и
-проверяет `max_result_size_bytes` до commit, включая промежуточные результаты
-с `return_result: false`, ForEach и вложенные контейнеры, без возврата бюджета
-при фильтрации или удалении результатов. Это не cap сериализованного ответа
-и не live RSS. Явное `false` отключает runtime-проверку батчей; оценка
-upfront-резерва RI-15 сохраняется. Embedded API остаётся OFF по умолчанию.
-Страницы курсоров сохраняют жёсткий байтовый cap `max_result_size_bytes`
-на сериализованный ответ.
-Embedded `ExecPolicy::EMBEDDED` и WASM `FacadeDbGateway` → `execute_as`
-оставляют enforcement OFF (флаг серверный:
-`crates/server/shamir-server/src/engine/db_handler/config.rs`,
-`crates/query/shamir-query-types/src/ops/batch/plan/exec_policy.rs`,
-`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`).
+`security.query_limits.enforce_result_size` по умолчанию включён. Движок оценивает материализованные байты всего исполнения, включая промежуточные и вложенные результаты, а не размер сериализованного ответа или RSS. Фильтрация и удаление ранее учтённого результата не возвращают расход; вложенные payload не учитываются повторно при сборке контейнера. Превышение приводит к `result_too_large` до решения о commit, но не откатывает уже выполненные нетранзакционные операции. При выключенном enforcement runtime-проверка батчей не выполняется, но сохраняется предварительная резервация полного бюджета ответа. Embedded API и WASM-путь работают с enforcement OFF. Страницы курсоров по-прежнему ограничены размером сериализованного ответа.
 
-Embedded direct CRUD: `TableManager::{insert, delete, set}_with_receipt` — плюс
-test/test-util-only `insert_many_with_receipt` — принимают explicit `VisibilityWait`
-и возвращают must-use `WriteOutcome<T>`: value + `commit_version: Option<u64>` +
-visibility. `set` сохраняет `bool` (created), не unit. Missing delete / empty
-insert-many / non-MVCC не выдают позицию 0: version = `None`, без таймера.
-Bounded Pending — committed, **не retry**; reconcile на той же incarnation repo,
-затем открыть новый snapshot. Старые value-only методы — explicit Strict
-adapters, даже при bounded repo policy; reopen-before-visible возвращает
-`WriteCommittedVisibilityPending` (`write_committed_visibility_pending`) с
-committed version, sampled W и reason, не обычный retryable write failure.
-Direct CRUD остаётся best-effort/no-WAL, не transactional atomicity /
-crash-durability и unsafe to cancel mid-sequence; отмена только observer
-освобождает waiter, не отменяет write/recovery. Guards освобождаются до
-observation. Аналогичные MVCC receipt APIs используют local storage/tx
-visibility types. Implicit batch propagation — VIS-4b; bounded server default /
-SDK rollout всё ещё gated. Полный контракт:
-[Transaction outcomes](../client-server-protocol-spec/TRANSACTION_OUTCOMES.md).
-
-При включённом enforcement (`ExecPolicy { enforce_result_size: true, … }`) общий root
-budget означает **«bytes materialized by this execution»**, а не длину
-MessagePack, allocator capacity или live RSS. `ResultSize` детерминированно
-оценивает payload и контейнеры: промежуточные результаты, даже не возвращаемые
-клиенту, nested Batch и ForEach-оболочки тоже платят. Фильтрация/удаление
-результатов не возвращает bytes; внутренние payload контейнера не считаются
-повторно при его сборке. Превышение возвращает `LimitExceeded(ResultBytes)`
-→ `result_too_large` до решения о commit; уже выполненные non-transactional
-операции этим не откатываются. Источники:
-`crates/engine/shamir-engine/src/query/batch/exec/exec_scope.rs::charge_bytes`,
-`result_size.rs`, `batch_execute.rs`, `query_runner.rs`.
+Для обычного `Execute` сервер отдельно проверяет размер закодированного ответа даже при `enforce_result_size: false`. Превышение лимита даёт `result_too_large`, нехватка бюджета при увеличении резерва — `server_busy`. Записи уже могли примениться: не повторяйте их без сверки.
 
 ### Пишущие батчи: обрыв соединения, отзыв сессии, пределы
 
-Пишущий батч выполняется на задаче сервера. Если server-side waiter future
-отменён (например, соединение оборвалось), `DisconnectCancel` помечает запрос
-abandoned и пытается отменить его до commit-claim. Отмена cooperative:
-checkpoint останавливает дальнейшие операции, но не прерывает уже начатую
-операцию. Простая отмена ожидания на клиенте сама по себе не означает, что
-server waiter future dropped. Logout, kick и revocation отдельно помечают
-сессию завершённой; batch проверяет liveness на checkpoints. Применённое
-остаётся и попадает в аудит; shutdown дожидается worker. У `TxExecute` тоже
-есть `DisconnectCancel`, но отзыв сессии сам по себе его не активирует.
+Пишущие `Execute` и `TxExecute` выполняются в отдельных задачах сервера. Тайм-аут клиента сам по себе не отменяет запрос. Если сервер перестал ждать ответ из-за разрыва соединения, он помечает запрос оставленным и пытается отменить его, пока исполнитель не получил право на запись. После `logout`, `kick` или отзыва сессии исполнитель также останавливается на ближайшей контрольной точке. Уже начатую запись это не прерывает и не откатывает. Журнал аудита обычные записи данных не перечисляет: отсутствие события не доказывает, что запись не применилась, сверяйте сами данные. При остановке сервер дожидается этих задач.
 
-Построение индекса, начатое таким батчем, отменить нечем: `cancel_request`
-действует только до первой записи. `DROP TABLE` с `cascade` во время онлайн-копии
-получает `tx_conflict` и не удаляет ничего.
-
-Одновременно сервер выполняет не более 1024 пишущих батчей. Пока онлайн-экспорт
-замораживает записи, в очереди за заморозкой ждут не более 32. Сверх любого из
-пределов — `server_busy` до любых изменений.
+Построение индекса после первой записи нельзя прервать через `cancel_request`. `DROP TABLE ... CASCADE` во время онлайн-копии возвращает `tx_conflict` и ничего не удаляет. Одновременно выполняется не более 1024 пишущих батчей; за замороженными экспортом записями может ждать не более 32 запросов. При превышении любого предела возвращается `server_busy` до изменений.
 
 ### Время TxExecute и string_agg
 
-Абсолютный срок interactive handle — 300 s. Budget одного `TxExecute` —
-минимум effective request/policy time и оставшегося срока handle **с полной
-точностью `Duration`**, без округления до секунд и без продления на каждый
-вызов. Остаток берётся **после** захвата context lock; authorization тоже
-вычитается из него (`crates/server/shamir-server/src/engine/db_handler/repo_admin/tx_handlers.rs`,
-`crates/engine/shamir-db/src/shamir_db/execute/core/db_tx.rs`,
-`crates/engine/shamir-engine/src/query/batch/exec/exec_scope.rs`). Deadline cooperative:
-застрявшая операция не прерывается таймером; перед commit проверяется deadline
-и work budget, а начатый commit не отменяется по timeout.
+Интерактивная транзакция живёт 300 секунд без продления. Если срок уже истёк при проверке, `TxExecute` удаляет дескриптор и возвращает `tx_expired`. После захвата блокировки сервер берёт минимум из оставшегося срока и лимита запроса с учётом политики, без округления до секунд. Авторизация тоже расходует время. Таймер не прерывает операцию или начатую фиксацию. При любой из трёх ошибок — `ExecutionTimedOut`, `LimitExceeded` или `Cancelled` — сервер удаляет дескриптор. Если объём подготовленных изменений превысил `max_tx_bytes`, сервер также удаляет дескриптор и возвращает `tx_too_large`.
 
-`string_agg` имеет независимые caps, даже при byte enforcement OFF:
-separator ≤ **1024 bytes** (не символов), default separator `,`;
-каждый accumulator, в том числе отдельная GROUP BY-группа, ограничен root
-`max_result_size` (не более 100 MiB). Без execution context cap — 100 MiB.
-Размер строки проверяется **до** добавления значения и разделителя; NULL
-пропускается. Nested batch наследует root accumulator cap, даже если его
-локальный `max_result_size` меньше. Превышение идёт как **query error** с
-диагностикой `result_too_large: ResultBytes …`, не `LimitExceeded`, и само по
-себе не удаляет interactive handle. Источники:
-`crates/engine/shamir-engine-query/src/query/read/aggregation::CappedStringAgg`,
-`crates/engine/shamir-engine-query/src/query/filter/evaluation/runtime/core/eval_context.rs`,
-`crates/engine/shamir-engine/src/query/batch/runner/query_runner`.
+`string_agg` имеет отдельные ограничения: разделитель не длиннее 1024 байт, по умолчанию — `,`; размер каждого аккумулятора, включая каждую группу `GROUP BY`, ограничен root `max_result_size` (не более 100 MiB). Без execution context предел — 100 MiB. Проверка выполняется до добавления значения и разделителя; NULL пропускается. Вложенный батч использует ограничение корневого исполнения. Превышение возвращает код `validation` и само по себе не удаляет interactive handle.
 
 ### Исход commit
 
-`wal_requires_reopen` требует reopen/reconciliation, новые commits отказаны.
-Попытка commit с неизвестным исходом WAL (frame уже поставлен в очередь)
-возвращается как `status: "indeterminate"`, `error: "wal_outcome_unknown"`, с ATTEMPTED
-`commit_version` (без claim успеха) и `snapshot_version`; reopen и сверка чтением решают, что сохранилось.
-Отказ ДО admission (repository уже остановлен) остаётся `status: "aborted"`.
-`status: committed` с `error: wal_durability` — уже опубликованные writes,
-**не retry и не rollback**: TS `db.tx()` сохраняет warning в committed receipt.
-`materialized: false` не означает abort: проекции отложены до recovery на
-следующем open; при durability error нельзя обещать crash-durability.
-Полный wire contract и cleanup/retry table:
-[Transaction outcomes](../client-server-protocol-spec/TRANSACTION_OUTCOMES.md).
+При `wal_requires_reopen` новые фиксации запрещены: переоткройте репозиторий и сверьте данные. Отказ до приёма записи в очередь WAL даёт `aborted`. Если после постановки в очередь исход неизвестен, `status` равен `indeterminate`, ошибка — `wal_outcome_unknown`; `snapshot_version` и назначенная `commit_version` не доказывают успеха. При `committed` с предупреждением `wal_durability` изменения опубликованы, но сохранность при сбое не гарантирована. Не повторяйте и не откатывайте их. `materialized: false` имеет смысл только при `status: committed`: проекции отложены до восстановления, транзакция не отменена. При `indeterminate` это поле тоже `false` и ничего не доказывает, поэтому сначала смотрите `status`.
+
+У записи вне транзакции неизвестный исход WAL приходит иначе: обычный `Execute` отвечает отказом `wal_requires_reopen` без квитанции. Этот отказ не доказывает, что записи нет: не повторяйте её вслепую, переоткройте репозиторий и сверьте данные. См. [Transaction outcomes](../client-server-protocol-spec/TRANSACTION_OUTCOMES.md).
 
 ### Client visibility receipts (VIS-5a)
 
-Pending is **committed**, never an instruction to resend. Rust exposes
-`CommitResult::Committed { transaction, visibility }` from `tx_commit` and
-`execute_transactional`; TS `db.tx()` returns `{ status: 'committed', state,
-value, transaction, visibility }`. `commit` is a success only for a committed
-transaction in every SDK: Rust `tx_commit` returns
-`ClientError::TransactionOutcome`, TypeScript and Node `txCommit` reject with a
-`ShamirDbError` whose `transaction` holds the `aborted` or `indeterminate`
-outcome. A transactional batch sent through `execute` still resolves: read
-`transaction.status`. Published `wal_durability` warnings remain
-in `transaction.error`, independently of pending/visible. Aborts and
-`wal_requires_reopen` remain errors with their original reason, and an abort
-exposes the failing op's stable code in `transaction.abort_code` when one
-exists (`crates/query/shamir-query-types/src/ops/batch/req/transaction_info.rs`); indeterminate
-WAL is not proof that writes are absent and is reported as
-`status: "indeterminate"`. `transaction.reason` is not uniformly debug text:
-`skip_aborted` is the one plan-abort special case that is written into
-`reason` as its own code
-(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`),
-and commit-time classifications also populate `abort_code` now — `tx_conflict`,
-`unique_violation`, `version_conflict`, `table_rename_in_progress`,
-`tx_rollback_only`, `wal_retention_exceeded`, `commit_admission_refused`,
-`wal_requires_reopen`, `cancelled`, plus classified storage errors
-(`crates/engine/shamir-engine-tx/src/commit/pipeline/phase/commit/entry.rs`).
-Inside `for_each`, a transactional body's `indeterminate` outcome stops the
-loop with `wal_requires_reopen` (the iteration may have committed, so the
-prefix is unknown and must be reconciled, not retried), while a committed
-prefix is NOT rolled back when a later iteration fails
-(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`,
-ForEach call site `crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`).
-A transactional `Batch` sub-batch surfaces its aborted or indeterminate commit
-the same way instead of an empty child value; the sub-batch caller has no
-committed-prefix knowledge, so an abort is always reported as
-`transaction_aborted` with its cause in the text
-(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`).
-A child that commits but fails the required sync keeps its committed receipt
-(with the sync error) in the nested results and does not fail the container
-(`crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`).
-No value-only transaction convenience
-hides these outcomes.
+`pending` означает, что транзакция зафиксирована, но изменения ещё не видны. При успехе Rust `tx_commit` и `execute_transactional` возвращают `CommitResult::Committed { transaction, visibility }`, а TS `db.tx()` — `{ status: 'committed', state, value, transaction, visibility }`. При `aborted` или `indeterminate` Rust возвращает `ClientError::TransactionOutcome`, а `txCommit` в TS и Node — ошибку `ShamirDbError` с полем `transaction`. При отправке транзакционного батча через `execute` проверяйте `transaction.status` в ответе.
+
+Предупреждение `wal_durability` сохраняется в `transaction.error` независимо от видимости. При отмене на этапе плана или фиксации `transaction.reason` содержит `WireFault`, а `abort_code` — его числовой код. Для `skip_aborted` исключения нет. TS показывает причину строковой меткой. Сервер передаёт структурированные поля, а не текст диагностики. В ответе `as_of_visibility_timeout` передаются `requested`, `visible_through` и `blocking_version`.
+
+В `for_each` ошибка последующей итерации не откатывает предыдущие фиксации. Неизвестный исход останавливает цикл с `wal_requires_reopen`: сверьте применённые изменения. Для вложенного транзакционного `Batch` отмена даёт `transaction_aborted`, неизвестный исход — `wal_requires_reopen`. Если фиксация состоялась, но синхронизация не удалась, квитанция с предупреждением остаётся во вложенном результате и не прерывает батч.
 
 ```ts
 const receipt = await db.tx(async (tx) => {
@@ -735,56 +580,19 @@ if (receipt.state === 'pending') {
 // Inspect receipt.transaction.error even when state is visible.
 ```
 
-Rust reconciliation is `client.wait_for_visibility(db, repo, version,
-VisibilityWait::Bounded { timeout_ms: 0 }).await?`. Zero is an immediate
-predicate check, not infinity. Strict is explicit and waits on the server
-without a bound; the client's request deadline (35 s by default, `0` for none)
-still ends the wait, with an unknown acknowledgement. A long operation (index
-build, migration, history purge) has no default deadline: see
-[client-matrix](./client-matrix.md#дедлайны-и-исход-commit).
-Use the SAME repository incarnation; names cannot detect deletion/recreation.
-Observation proves settlement through a position, not whether an unknown write
-committed, and upgrades neither durability nor `async` index visibility.
+В Rust вызовите `client.wait_for_visibility(db, repo, version, VisibilityWait::Bounded { timeout_ms: 0 }).await?`. Ноль проверяет видимость сразу. Сервер отклоняет позицию выше последней выделенной. Ожидание дольше разрешённого политикой (по умолчанию 30 000 мс) и `Strict`, если он запрещён, дают `visibility_wait_invalid`. `Strict` не задаёт срока на сервере, но клиент по умолчанию ждёт 35 секунд (`0` отключает тайм-аут). Для построения индекса, применения миграции и очистки истории срока по умолчанию нет. Проверка видимости не подтверждает исход неизвестной записи, её сохранность или обновление асинхронного индекса.
 
-Rust positions stay `u64`; TS reconciliation/prefix positions are `bigint`.
-Transaction version fields accept a documented lossless wire dual (`number |
-bigint`); SDK decoding normalizes present versions to bigint. MessagePack
-preserves 2^53+1 and u64::MAX without JSON or Number conversion. Transport
-timeouts/disconnects mean UNKNOWN acknowledgement, not pending/abort proof.
-After an ordinary commit attempt, never rollback or replay uncertain outcomes;
-TS `db.tx()` has one explicit `tx_rollback_only` refusal exception: it resets
-its attempt flag and tries rollback because the server refused the commit
-(`crates/client/shamir-client-ts/src/core/visibility/transaction.ts`). Never
-replay an uncertain outcome; reconcile externally without assuming settlement
-proves an unknown transaction committed.
-
-Current wire limitation: only `as_of_visibility_timeout` carries structured
-`requested`, `visible_through`, `blocking_version`. Other visibility codes
-carry code/message only; typed client mappings do not parse diagnostics or
-invent missing positions.
+В Rust позиции имеют тип `u64`. TS принимает безопасные целые `number` и `bigint`, а версии возвращает как `bigint`. Если после отправки фиксации связь оборвалась или истёк срок ожидания, не откатывайте и не повторяйте запись до сверки. При явном отказе `tx_rollback_only` метод `db.tx()` пытается откатить транзакцию.
 
 ### Клиентские квитанции неявных батчей и changes_since (VIS-5b)
 
-Не-транзакционный батч: квитанция прикрепляется к каждому успешно исполненному
-write-алиасу с commit outcome; skipped/failed операции квитанции не имеют.
-Если результат не выбран (`return_only` имеет приоритет над `return_all` и `return_result`), квитанция остаётся в «оболочке» без строк. Квитанция —
-известное committed-решение: `pending` не ошибка и не команда на повторную
-отправку. Rust: `client.execute_with_receipts(db, batch, visibility_wait)`
-возвращает ответ и `Vec<AliasReceipt>` (alias, transaction, visibility, repo);
-репозиторий выводится из table-ref запроса. Если его нельзя вывести однозначно
-(вложенный sub-batch/for-each), `repo: None`, и `reconcile_receipts`
-отказывается угадывать.
-TS: `client.executeWithReceipts(db, batch, visibilityWait?)` извлекает те же
-квитанции из успешных write-результатов.
+В нетранзакционном батче `QueryResult.receipt` содержит квитанцию выполненной записи, но не пропущенной операции. Если результат не выбран, квитанция остаётся в оболочке без строк. `return_only` имеет приоритет над `return_all` и `return_result`.
 
-`reconcileReceipts` принимает квитанции и callback наблюдения; он пропускает
-visible, а для pending отказывается продолжать без repo ИЛИ
-`transaction.commit_version`. Остальные группирует по repo и вызывает
-наблюдение один раз на максимальной pending-позиции; записи не переотправляются
-и цикла повторов нет. Позиции относятся к текущей инкарнации repo: удаление и
-повторное создание под тем же именем — другой repo, wire этого не различает.
-Не мирите квитанцию через delete/recreate; после наблюдения откройте новый
-snapshot.
+Rust `client.execute_with_receipts(db, batch, visibility_wait)` возвращает ответ и `Vec<AliasReceipt>` с полями `alias`, `transaction`, `visibility` и `repo`. Репозиторий определяется по ссылке на таблицу. Для вложенной операции он может быть неизвестен (`repo: None`). Аналог в TS — `client.executeWithReceipts(db, batch, visibilityWait?)`.
+
+`reconcile_receipts` и `reconcileReceipts` пропускают видимые записи. Для `pending` без репозитория или `transaction.commit_version` сверка завершается ошибкой. Для каждого репозитория проверяется только максимальная ожидающая позиция, без повторной записи. Не сверяйте квитанции после пересоздания репозитория под тем же именем. После подтверждения видимости откройте новый снимок.
+
+В том же батче чтение, зависящее от записи с `pending`, пропускается (`skipped: true`, метка `visibility_dependency_pending`). Это касается и чтения того же репозитория без явной зависимости. Независимые операции продолжаются. Перед повторным чтением сверьте квитанцию записи.
 
 <!-- ts-declare batch: object -->
 ```ts
@@ -796,55 +604,41 @@ const observations = await reconcileReceipts(receipts, (repo, version) =>
 );
 ```
 
-`changes_since` теперь типизирован: Rust `client.changes_since(db, repo,
-cursor, limit)` (запрос строит query-builder) и TS
-`client.changesSince(db, repo, cursor, limit?)` возвращают
-`{ changes_since, events, gap_at, visible_through }`. Изменение называет
-таблицу по имени; чтобы заметить, что под тем же именем создана другая, нужна
-инкарнация: Rust `client.changes_since_with_incarnations`, TS пятый аргумент
-`true`, shell `changes REPO FROM --incarnations` (сервер прежней сборки такой
-запрос отклоняет). Позиции `changes_since` — `u64` в Rust DTO; legacy-сериализация может
-передавать их десятичными строками, а TypeScript декодирует их в `bigint`.
-Используйте в TS `bigint` уже начиная с `2^53`. Курсор `u64::MAX` сервер
-отвергает из-за переполнения при вычислении следующей позиции. Default limit —
-1000; для quarantined repo ответ — `resync_required`. `visible_through` —
-settled-префикс W, снятый до чтения журнала, не подтверждение покрытия.
-Пустые события не доказывают abort pending-записи; журнал может отставать от W.
-Не продвигайте event cursor только по `visible_through`; `WaitForVisibility` —
-основной API reconciliation, а `gap_at` и retention требуют resync.
+Rust `client.changes_since(db, repo, cursor, limit)` и TS `client.changesSince(db, repo, cursor, limit?)` возвращают `{ changes_since, events, gap_at, visible_through }`. Чтобы отличить пересозданную таблицу от прежней, используйте `client.changes_since_with_incarnations`, пятый аргумент `true` в TS или `changes REPO FROM --incarnations` в оболочке. Сервер без поддержки этого поля отклонит запрос. В TS начиная с `2^53` передавайте `bigint`. Курсор `u64::MAX` отклоняется: следующая позиция не представима. Лимит по умолчанию — 1000. Для репозитория в карантине возвращается `resync_required`. Граница `visible_through` измеряется до чтения журнала, который может отставать. Пустая выдача не доказывает отмену записи. Не продвигайте курсор по одной этой границе: сверяйте видимость через `WaitForVisibility`. При разрыве `gap_at` или утрате нужной истории выполните повторную синхронизацию.
 
 ### Серверная durability и диагностика replication lag (PR1)
 
-Блок `durability` задаёт серверный default (см. [Этаж 2](./02-durability.md)):
-`wal_commit: buffered`, `wal_retention_max_bytes: 1073741824`,
-`on_wal_retention_exceeded: refuse_writes`, `replication_serve: durable`.
-`wal_commit: synced` ждёт coalesced WAL fsync; клиентский `buffered` его
-не ослабляет. Для файлового WAL `buffered` ack — локальный WAL write:
-падение процесса не равно потере питания. Фоновый таймер 250 мс номинальный,
-**не hard maximum**; проверяйте storage errors и задержки scheduler/I/O.
-In-memory/hybrid WAL не persistent; tier игнорируется с одним warn при open.
+Блок `durability` задаёт серверные значения по умолчанию: `wal_commit: buffered`,
+`wal_retention_max_bytes: 1073741824`, `on_wal_retention_exceeded: refuse_writes`
+и `replication_serve: durable`. Настройка репозитория может переопределить
+политику репликации и WAL. При `wal_commit: synced` подтверждение ждёт общий WAL
+fsync; клиентский режим `buffered` не отменяет это ожидание. Для файлового WAL
+подтверждение `buffered` означает только локальную запись WAL, а не защиту от
+потери питания. Фоновая синхронизация запускается с номинальным интервалом
+250 мс, но это не верхняя граница задержки: учитывайте ошибки накопителя,
+планировщика и ввода-вывода. Для хранилищ в памяти и гибридных хранилищ WAL
+непостоянен, параметр уровня durability игнорируется, а при открытии выводится
+одно предупреждение.
 
-Boot проверяет enum и неизвестные вложенные ключи, а retention budget должен
-быть не меньше `2 × effective segment bytes`; проверка проходит до открытия
-базы. `SHAMIR_WAL_SEGMENT_MAX_BYTES` задаёт размер сегмента, если значение
-парсится как `u64`; иначе берётся tunable default (8 MiB). Ниже floor boot
-отказывает. Неизвестные верхнеуровневые ключи тоже отвергаются. `resolve`
-принимает `completed_reseed` (см. ниже).
+При запуске сервер проверяет допустимость значений и запрещает неизвестные
+ключи, включая вложенные. Бюджет хранения должен быть не меньше удвоенного
+эффективного размера сегмента; проверка выполняется до открытия базы.
+`SHAMIR_WAL_SEGMENT_MAX_BYTES` задаёт размер сегмента, если значение разбирается
+как `u64`; иначе применяется значение по умолчанию 8 MiB. Значение ниже
+минимального порога приводит к отказу запуска.
 
-На каждом drain pass проверяется объём sealed retained bytes. При
-`refuse_writes` новые commits отклоняются до безопасного drain, после снижения
-retained bytes gate снимается. При `declare_gap` сервер пытается durably
-объявить GAP и recovery floor, затем удалить safe WAL; операция может отказать
-или завершиться ошибкой.
+Каждый проход сброса проверяет объём сохранённых закрытых сегментов. При `refuse_writes` сервер отклоняет новые фиксации, пока безопасная очистка не уменьшит объём до лимита или ниже; после этого запрет снимается. При `declare_gap` сервер пытается надёжно записать маркер GAP и нижнюю границу восстановления, затем удалить безопасные сегменты. Операция может отказать или завершиться ошибкой; сервер может продолжить отклонять записи.
 
-Durable Pull ограничен `min(confirmed, W, R)`, где R — непрерывный префикс
-recoverability (не max fsynced version). Для страницы, чья цель выше R, Pull
-запрашивает coalesced sync и ограниченно ждёт продвижения R (до 200 мс).
-После этого R семплируется заново, в том числе при ошибке sync или timeout;
-если страница всё ещё выше recoverable bound, она перечитывается с безопасной
-границей. `completed_reseed` обходит R clamp (см. ниже). Lag может включать
-journal confirmation, uncovered WAL prefix и скорость apply follower — это
-разные причины.
+В режиме `durable` Pull ограничивается минимумом из подтверждённой позиции,
+W и R, где W — завершённый префикс, а R — непрерывный префикс восстанавливаемых
+данных, не максимальная синхронизированная версия. Если запрошенная страница
+выше R, сервер запрашивает объединённую синхронизацию и ждёт продвижения R не
+дольше 200 мс. Затем сервер повторно считывает R, даже если синхронизация
+завершилась ошибкой или ожидание истекло; если страница всё ещё выше безопасной
+границы, её перечитывают с этой границей. Режим `completed_reseed` исключает
+ограничение по R; подробности приведены ниже. Наблюдаемый lag может быть вызван
+подтверждением журнала, непокрытым префиксом WAL или скоростью применения
+изменений ведомым узлом — проверяйте эти причины отдельно.
 
 ### replication_serve: durable и completed_reseed (S5c-X PR8)
 
