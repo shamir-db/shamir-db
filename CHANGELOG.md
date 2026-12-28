@@ -20,6 +20,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Administrative shell: a write whose connection was lost after it was sent ends
   with `outcome_unknown` and exit code 7, no longer with `connection_lost` and
   code 2, which a script could take for a connection that never opened.
+- Configuration validation now rejects unsupported listener pairs such as `ws` + `plain` and `tcp` + `tls_no_export` instead of starting without those listeners.
 - `TableManager::insert_many`, `insert_many_with_receipt` and the helpers behind
   them exist only under `cfg(test)` or the `test-util` feature: an index error or a
   cancelled writer could leave their rows visible without index entries, and no
@@ -227,6 +228,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   `query_version_incompatible` error before the first REST request.
 
 ### Fixed
+- `shamir_wal_effective_commit` now reports buffered for in-memory repositories even when configured as synced.
+- An index scrape no longer opens tables and survives a table it cannot read: `shamir_export_tables_skipped` counts the tables without samples, `shamir_export_tables_truncated` is 1 only when rows were folded into `(other)`.
+- `auth_attempts_total{result="admission"}` now starts at zero before the first admission refusal.
 - Exact HNSW prefilter and staged scoring run on the blocking pool (#2693).
 - Dictionary snapshots copy only names above the requested cursor (#2694).
 - Clarified that field resolution can allocate and return build-local ids. Repeated probes borrow the repository key (#2746, #2747).

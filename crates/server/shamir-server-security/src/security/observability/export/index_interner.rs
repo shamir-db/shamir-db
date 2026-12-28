@@ -69,12 +69,17 @@ pub(crate) fn register_index_interner_metrics() {
     metrics::describe_gauge!(
         "shamir_export_tables_truncated",
         metrics::Unit::Count,
-        "1 when the per-table cardinality cap is applied to this repository's export"
+        "1 when index rows were folded into the (other) row"
+    );
+    metrics::describe_gauge!(
+        "shamir_export_tables_skipped",
+        metrics::Unit::Count,
+        "Tables without index samples: not opened yet, or sampling failed"
     );
     metrics::describe_gauge!(
         "shamir_export_tables_known",
         metrics::Unit::Count,
-        "Number of open tables known at scrape (before the cardinality cap)"
+        "Number of catalogue tables known at scrape (before sampling)"
     );
     metrics::describe_gauge!(
         "shamir_interner_process_names",
@@ -237,6 +242,8 @@ pub(crate) fn record_index_interner_metrics(db: &str, repo: &str, snapshot: &Ind
     .set(u8::from(snapshot.tables_truncated) as f64);
     metrics::gauge!("shamir_export_tables_known", "db" => db.to_owned(), "repo" => repo.to_owned())
         .set(snapshot.tables_known as f64);
+    metrics::gauge!("shamir_export_tables_skipped", "db" => db.to_owned(), "repo" => repo.to_owned())
+        .set(snapshot.tables_skipped as f64);
 }
 
 /// Values are read atomically from the process-global budgets at scrape time.
