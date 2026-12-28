@@ -75,6 +75,8 @@ pub enum CopyError {
         #[source]
         source: std::io::Error,
     },
+    #[error("source file kept changing during backup copy: {path}")]
+    SourceChanged { path: PathBuf },
     #[error("seal re-copy cap exceeded: {0}")]
     RecopyCap(String),
     #[error("audit chain files kept changing during the copy pass ({rounds} rounds)")]

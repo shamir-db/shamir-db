@@ -343,18 +343,41 @@ fn source_deleted_after_its_own_copy_leaves_a_stale_destination_refused_at_verif
     assert_source_untouched(&before, &source);
 }
 
-/// Persistent re-pass hash mismatch, forced at the SOURCE (no
-/// destination tamper): `hash_file` for alpha's store file is
-/// overridden to return a fixed, always-different digest, so the copy
-/// hash, both bounded re-copies' hashes and the re-pass hashes never
-/// agree. DOCUMENTED ACTUAL RESULT: `run_copy_pass` does NOT fail the
-/// pass on a persistent mismatch (its doc text says it does) — it
-/// records the final re-pass hash, and the divergence surfaces at the
-/// step-F self-verification as `Verify("checksum mismatch for <path>: ..")`,
-/// failing the run at Verifying with full R4 cleanup. The
-/// doc-versus-behaviour divergence is reported to the orchestrator.
+/// A busy file that does not settle in the live pass is no failure: the sealed
+/// pass, with writers held, copies it again and the backup completes.
 #[test]
-fn persistent_re_pass_hash_mismatch_surfaces_at_self_verification() {
+fn a_file_unsettled_in_the_live_pass_is_settled_by_the_sealed_one() {
+    let (_fixture, source, to) = Fixture::new();
+    let busy = source.join("repos/alpha/store.bin");
+    let forced = Arc::new(AtomicUsize::new(0));
+    let (busy_in_hook, forced_in_hook) = (busy.clone(), Arc::clone(&forced));
+    // The live pass hashes the source once after its copy and once after each
+    // of the two corrective copies.
+    let seam: SeamGuard = test_seams::set_hash_file(Box::new(move |path| {
+        (path == busy_in_hook && forced_in_hook.fetch_add(1, Ordering::SeqCst) < 3)
+            .then(|| Ok(("ff".repeat(32), 11)))
+    }));
+    let port = InjectPort::two_repos(&source);
+    let (result, progress) = run(&port, &source, &to, &CancelFlag::default());
+    drop(seam);
+
+    let report = result.expect("the sealed pass settles the file");
+    assert!(
+        forced.load(Ordering::SeqCst) > 3,
+        "the file was hashed again"
+    );
+    assert_eq!(progress.failed_stage, None);
+    assert_eq!(
+        fs::read(report.dest_dir.join("repos/alpha/store.bin")).expect("copied store"),
+        fs::read(&busy).expect("source store")
+    );
+}
+
+/// Persistent source-side re-pass mismatch is refused at Sealing with a
+/// typed `SourceChanged` carrying the exact source path; scheduled reason
+/// stays a fixed, path-free token.
+#[test]
+fn persistent_re_pass_hash_mismatch_is_typed_and_scheduled_path_free() {
     let (_fixture, source, to) = Fixture::new();
     let before = snapshot_dir(&source);
     let source_for_hook = source.clone();
@@ -383,21 +406,19 @@ fn persistent_re_pass_hash_mismatch_surfaces_at_self_verification() {
     else {
         panic!("expected Failed, got {error:?}");
     };
-    assert_eq!(*stage, BackupStage::Verifying);
-    let OnlineBackupFailure::Verify(message) = failure else {
-        panic!("the failure must be a typed self-verification error, got {failure:?}");
+    assert_eq!(*stage, BackupStage::Sealing);
+    let OnlineBackupFailure::Copy(CopyError::SourceChanged { path }) = failure else {
+        panic!("the failure must be typed SourceChanged, got {failure:?}");
     };
-    assert!(
-        // The verifier's ChecksumMismatch display carries the file path
-        // with platform separators; normalise before matching.
-        message.replace('\\', "/").contains("repos/alpha/store.bin")
-            && message.contains("checksum mismatch"),
-        "the verify failure must name the mismatching file, got: {message}"
-    );
+    assert_eq!(path, &source.join("repos/alpha/store.bin"));
+    let reason = error.stage_and_reason();
+    assert_eq!(reason, "sealing: copy-source-changed");
+    assert!(!reason.contains(&path.display().to_string()));
+    assert!(!reason.contains('/') && !reason.contains('\\'));
     assert_eq!(fs::read_dir(&to).expect("to dir").count(), 0);
     assert_eq!(port.pins_currently_held(), 0);
     assert_eq!(port.pins_released.load(Ordering::SeqCst), 1);
-    assert_eq!(progress.failed_stage, Some(BackupStage::Verifying));
+    assert_eq!(progress.failed_stage, Some(BackupStage::Sealing));
     assert_source_untouched(&before, &source);
 }
 

@@ -120,7 +120,7 @@ struct BackupMetricsState {
     last_success: ArcSwapOption<SuccessfulBackup>,
     scheduled_runs: [AtomicU64; 5],
     scheduled_failure_streak: AtomicU64,
-    schedule_started_timestamp_seconds: AtomicU64,
+    schedule_started_timestamp_seconds: ArcSwapOption<u64>,
     /// THE exported last-success stamp (epoch seconds, `0` = none), with
     /// clamp-once semantics: boot seeds it with the newest of the durable
     /// `backup_armed_at_unix_secs_v1` and `backup_last_success_unix_secs_v1`
@@ -154,7 +154,7 @@ impl BackupMetricsState {
             last_success: ArcSwapOption::empty(),
             scheduled_runs: std::array::from_fn(|_| AtomicU64::new(0)),
             scheduled_failure_streak: AtomicU64::new(0),
-            schedule_started_timestamp_seconds: AtomicU64::new(0),
+            schedule_started_timestamp_seconds: ArcSwapOption::empty(),
             export_last_success_seconds: AtomicU64::new(0),
             retention_deleted: AtomicU64::new(0),
             retention_failed: AtomicU64::new(0),
@@ -226,9 +226,11 @@ pub fn backup_metrics_snapshot() -> BackupMetricsSnapshot {
         .fetch_min(now, Ordering::AcqRel)
         .min(now);
     let scheduled_failure_streak = state.scheduled_failure_streak.load(Ordering::Acquire);
-    let schedule_started_timestamp_seconds = state
-        .schedule_started_timestamp_seconds
-        .load(Ordering::Relaxed);
+    let schedule_started_timestamp_seconds = state.schedule_started_timestamp_seconds.load_full();
+    let schedule_started_timestamp_seconds = schedule_started_timestamp_seconds
+        .as_deref()
+        .copied()
+        .unwrap_or(0);
     let (capture_window, seal_window) = RepoInstance::online_backup_writer_block_seconds();
     BackupMetricsSnapshot {
         started_total: state.started.load(Ordering::Relaxed),
@@ -493,9 +495,7 @@ fn disarm_schedule_clock(store: &ServerMetaStore) -> u64 {
     if store.remove_backup_armed_at_unix_secs().is_err() {
         warn_armed_at_not_persisted();
     }
-    STATE
-        .schedule_started_timestamp_seconds
-        .store(0, Ordering::Relaxed);
+    STATE.schedule_started_timestamp_seconds.store(None);
     0
 }
 
@@ -647,15 +647,41 @@ pub(super) fn note_success(bytes: u64, duration: Duration) {
     persist_last_success(timestamp_seconds);
 }
 
-pub(super) fn enable_schedule() {
-    // Reserve zero for disabled, even if the system clock is at or before the epoch.
+pub(super) fn enable_schedule() -> Arc<u64> {
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(1, |elapsed| elapsed.as_secs().max(1));
+    let generation = Arc::new(started);
     STATE
         .schedule_started_timestamp_seconds
-        .store(started, Ordering::Relaxed);
+        .store(Some(Arc::clone(&generation)));
     install_snapshot_source();
+    generation
+}
+
+pub(super) fn clear_schedule_if(
+    started: &ArcSwapOption<u64>,
+    expected: &Arc<u64>,
+    after_observation: impl FnOnce(),
+) {
+    let mut after_observation = Some(after_observation);
+    started.rcu(|current| {
+        let should_clear = current
+            .as_ref()
+            .is_some_and(|installed| Arc::ptr_eq(installed, expected));
+        if let Some(inject) = after_observation.take() {
+            inject();
+        }
+        if should_clear {
+            None
+        } else {
+            current.clone()
+        }
+    });
+}
+
+pub(super) fn disable_schedule_if(generation: &Arc<u64>) {
+    clear_schedule_if(&STATE.schedule_started_timestamp_seconds, generation, || {});
 }
 
 pub(super) fn note_scheduled(result: ScheduledResult) {

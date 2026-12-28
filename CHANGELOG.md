@@ -43,6 +43,13 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   exhaustively constructible (≈190 in-tree literals).
 
 ### Fixed
+- Backup: a file that does not settle in the sealed pass is refused there, by name in a
+  manual run and as `copy-source-changed` in a scheduled one, not later by the
+  self-check. `shamir_backup_schedule_enabled` returns to 0 when the scheduler ends. A
+  failed last read of the catalogue is logged (`catalogue-read-failed`), and a manual
+  failure also names the partial snapshot it could not remove.
+- Backup on Windows: the snapshot and the destination directories the server creates
+  admit only their owner, as on Unix; directories that already exist keep their rights.
 - Node binding: a batch reply with a skipped result carrying the
   `visibility_dependency_pending` marker on an unplanned slot failed with an
   encoding error instead of reaching the caller.
