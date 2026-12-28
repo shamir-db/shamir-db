@@ -525,7 +525,15 @@ listeners: [
 | `max_page_size` | 100000 | 100000 |
 | `max_offset` | 1000000 | 1000000 |
 
-`max_in_flight_requests_per_session` ограничивает одновременно выполняемые запросы одной сессии (default 32, минимум 1); это отдельный лимит от глобального byte budget.
+`max_in_flight_requests_per_session` ограничивает одновременно выполняемые
+запросы аутентифицированной сессии по всем соединениям и при повторной
+авторизации тем же bearer (default 32, минимум 1; 0 отвергается при старте).
+Исчерпание возвращает `server_busy` до execution и byte-budget ожидания.
+
+Если задан `security.query_limits.max_inflight_response_bytes`, startup
+validation требует не менее `2 * max_result_size_bytes`; явное `null`
+оставляет глобальный byte budget без ограничения. При насыщении budget запрос
+ждёт до 30 секунд, затем получает `server_busy`.
 
 Defaults и startup validation: `crates/server/shamir-server/src/boot/config.rs`;
 engine caps: `crates/query/shamir-query-types/src/ops/batch/req/batch_limits.rs`.
@@ -548,11 +556,10 @@ stays far below it (~228 headroom), while the recursive `QueryValue` echoed as
 один root counter, предварительный `check_work` не резервирует работу.
 Это счётчик dispatch, не строк, CPU-инструкций или времени сканирования
 (`crates/engine/shamir-engine/src/query/batch/exec/exec_scope.rs`, `batch_execute.rs`,
-`query_runner.rs`). `max_page_size` и
-`max_offset` ограничивают пагинацию query, отдельно от `security.cursors`.
-Превышение запрошенной страницы/offset возвращает `pagination_too_large`,
-работы — `work_budget_exceeded`, вложенности — `nesting_too_deep`,
-итераций — `too_many_iterations`.
+`query_runner.rs`). `max_page_size` и `max_offset` ограничивают пагинацию query,
+отдельно от `security.cursors`. Превышение запрошенной страницы/offset возвращает
+`pagination_too_large`, работы — `work_budget_exceeded`, вложенности —
+`nesting_too_deep`, итераций — `too_many_iterations`.
 
 Все поля выше валидируются при старте. Ноль допустим только для
 `max_nesting_depth` (без вложенности), `max_dependency_depth` (только
@@ -578,21 +585,22 @@ Embedded `ExecPolicy::EMBEDDED` и WASM `FacadeDbGateway` → `execute_as`
 `crates/query/shamir-query-types/src/ops/batch/plan/exec_policy.rs`,
 `crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`).
 
-Embedded direct CRUD: `TableManager::{insert, insert_many, delete, set}_with_receipt`
-принимает explicit `VisibilityWait` и возвращает must-use `WriteOutcome<T>`:
-value + `commit_version: Option<u64>` + visibility. `set` сохраняет `bool`
-(created), не unit. Missing delete / empty insert-many / non-MVCC не выдают
-позицию 0: version = `None`, без таймера. Bounded Pending — committed, **не retry**;
-reconcile на той же incarnation repo, затем открыть новый snapshot. Старые
-value-only методы — explicit Strict adapters, даже при bounded repo policy;
-reopen-before-visible возвращает `WriteCommittedVisibilityPending`
-(`write_committed_visibility_pending`) с committed version, sampled W и reason,
-не обычный retryable write failure. Direct CRUD остаётся best-effort/no-WAL,
-не transactional atomicity / crash-durability и unsafe to cancel mid-sequence;
-отмена только observer освобождает waiter, не отменяет write/recovery. Guards
-освобождаются до observation. Аналогичные MVCC receipt APIs используют local
-storage/tx visibility types. Implicit batch propagation — VIS-4b; bounded server
-default / SDK rollout всё ещё gated. Полный контракт:
+Embedded direct CRUD: `TableManager::{insert, delete, set}_with_receipt` — плюс
+test/test-util-only `insert_many_with_receipt` — принимают explicit `VisibilityWait`
+и возвращают must-use `WriteOutcome<T>`: value + `commit_version: Option<u64>` +
+visibility. `set` сохраняет `bool` (created), не unit. Missing delete / empty
+insert-many / non-MVCC не выдают позицию 0: version = `None`, без таймера.
+Bounded Pending — committed, **не retry**; reconcile на той же incarnation repo,
+затем открыть новый snapshot. Старые value-only методы — explicit Strict
+adapters, даже при bounded repo policy; reopen-before-visible возвращает
+`WriteCommittedVisibilityPending` (`write_committed_visibility_pending`) с
+committed version, sampled W и reason, не обычный retryable write failure.
+Direct CRUD остаётся best-effort/no-WAL, не transactional atomicity /
+crash-durability и unsafe to cancel mid-sequence; отмена только observer
+освобождает waiter, не отменяет write/recovery. Guards освобождаются до
+observation. Аналогичные MVCC receipt APIs используют local storage/tx
+visibility types. Implicit batch propagation — VIS-4b; bounded server default /
+SDK rollout всё ещё gated. Полный контракт:
 [Transaction outcomes](../client-server-protocol-spec/TRANSACTION_OUTCOMES.md).
 
 При включённом enforcement (`ExecPolicy { enforce_result_size: true, … }`) общий root
@@ -609,11 +617,15 @@ MessagePack, allocator capacity или live RSS. `ResultSize` детермини
 
 ### Пишущие батчи: обрыв соединения, отзыв сессии, пределы
 
-Пишущий батч выполняется на задаче сервера, а не на соединении. Обрыв
-соединения, отменённое ожидание ответа, `logout`, `kick` и отзыв сессии не
-прерывают начатую операцию: она доходит до конца, а следующие операции батча не
-начинаются. То же в интерактивной транзакции. Применённое остаётся и попадает в
-аудит как есть; остановка сервера дожидается этих задач.
+Пишущий батч выполняется на задаче сервера. Если server-side waiter future
+отменён (например, соединение оборвалось), `DisconnectCancel` помечает запрос
+abandoned и пытается отменить его до commit-claim. Отмена cooperative:
+checkpoint останавливает дальнейшие операции, но не прерывает уже начатую
+операцию. Простая отмена ожидания на клиенте сама по себе не означает, что
+server waiter future dropped. Logout, kick и revocation отдельно помечают
+сессию завершённой; batch проверяет liveness на checkpoints. Применённое
+остаётся и попадает в аудит; shutdown дожидается worker. У `TxExecute` тоже
+есть `DisconnectCancel`, но отзыв сессии сам по себе его не активирует.
 
 Построение индекса, начатое таким батчем, отменить нечем: `cancel_request`
 действует только до первой записи. `DROP TABLE` с `cascade` во время онлайн-копии
@@ -684,8 +696,8 @@ WAL is not proof that writes are absent and is reported as
 (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`),
 and commit-time classifications also populate `abort_code` now — `tx_conflict`,
 `unique_violation`, `version_conflict`, `table_rename_in_progress`,
-`wal_retention_exceeded`, `commit_admission_refused`, `wal_requires_reopen`,
-`cancelled`
+`tx_rollback_only`, `wal_retention_exceeded`, `commit_admission_refused`,
+`wal_requires_reopen`, `cancelled`, plus classified storage errors
 (`crates/engine/shamir-engine-tx/src/commit/pipeline/phase/commit/entry.rs`).
 Inside `for_each`, a transactional body's `indeterminate` outcome stops the
 loop with `wal_requires_reopen` (the iteration may have committed, so the
@@ -739,8 +751,12 @@ Transaction version fields accept a documented lossless wire dual (`number |
 bigint`); SDK decoding normalizes present versions to bigint. MessagePack
 preserves 2^53+1 and u64::MAX without JSON or Number conversion. Transport
 timeouts/disconnects mean UNKNOWN acknowledgement, not pending/abort proof.
-Never rollback or replay after a commit attempt; reconcile externally without
-assuming settlement proves an unknown transaction committed.
+After an ordinary commit attempt, never rollback or replay uncertain outcomes;
+TS `db.tx()` has one explicit `tx_rollback_only` refusal exception: it resets
+its attempt flag and tries rollback because the server refused the commit
+(`crates/client/shamir-client-ts/src/core/visibility/transaction.ts`). Never
+replay an uncertain outcome; reconcile externally without assuming settlement
+proves an unknown transaction committed.
 
 Current wire limitation: only `as_of_visibility_timeout` carries structured
 `requested`, `visible_through`, `blocking_version`. Other visibility codes
@@ -749,33 +765,35 @@ invent missing positions.
 
 ### Клиентские квитанции неявных батчей и changes_since (VIS-5b)
 
-Не-транзакционный батч с записями возвращает квитанцию на КАЖДЫЙ write-алиас
-в `QueryResult.receipt`. Квитанция — это ИЗВЕСТНОЕ committed-решение:
-`pending` — не ошибка и не команда на повторную отправку. Rust:
-`client.execute_with_receipts(db, batch, visibility_wait)` возвращает ответ и
-`Vec<AliasReceipt>` (alias, transaction, visibility, repo); репозиторий
-выводится из table-ref запроса. Если репозиторий вывести однозначно нельзя
-(алиас внутри вложенного sub-batch/for-each) — `repo: None`, и
-`reconcile_receipts` ОТКАЗЫВАЕТСЯ угадывать типизированной ошибкой.
-TS: `client.executeWithReceipts(db, batch, visibilityWait?)` — то же самое;
-подавленный алиас (`return_result: false`) приходит «оболочкой» без строк, но
-с квитанцией — читайте её из оболочки, а не из строк.
+Не-транзакционный батч: квитанция прикрепляется к каждому успешно исполненному
+write-алиасу с commit outcome; skipped/failed операции квитанции не имеют.
+Если результат не выбран (`return_only` имеет приоритет над `return_all` и `return_result`), квитанция остаётся в «оболочке» без строк. Квитанция —
+известное committed-решение: `pending` не ошибка и не команда на повторную
+отправку. Rust: `client.execute_with_receipts(db, batch, visibility_wait)`
+возвращает ответ и `Vec<AliasReceipt>` (alias, transaction, visibility, repo);
+репозиторий выводится из table-ref запроса. Если его нельзя вывести однозначно
+(вложенный sub-batch/for-each), `repo: None`, и `reconcile_receipts`
+отказывается угадывать.
+TS: `client.executeWithReceipts(db, batch, visibilityWait?)` извлекает те же
+квитанции из успешных write-результатов.
 
-Reconciliation группирует pending-квитанции по репозиторию и делает ОДНО
-наблюдение на репозиторий на максимальном pending-позиции; ни одной записи
-не отправляется повторно, циклов нет. Позиции привязаны к ТЕКУЩЕЙ инкарнации
-репозитория: удаление и повторное создание под тем же именем — это другой
-репозиторий, wire этого не различает — не мирите квитанцию через
-delete/recreate. После наблюдения открывайте НОВЫЙ снапшот.
+`reconcileReceipts` принимает квитанции и callback наблюдения; он пропускает
+visible, а для pending отказывается продолжать без repo ИЛИ
+`transaction.commit_version`. Остальные группирует по repo и вызывает
+наблюдение один раз на максимальной pending-позиции; записи не переотправляются
+и цикла повторов нет. Позиции относятся к текущей инкарнации repo: удаление и
+повторное создание под тем же именем — другой repo, wire этого не различает.
+Не мирите квитанцию через delete/recreate; после наблюдения откройте новый
+snapshot.
 
 <!-- ts-declare batch: object -->
 ```ts
+import { reconcileReceipts } from '@shamir/client';
+
 const { receipts } = await client.executeWithReceipts('db', batch, { mode: 'bounded', timeout_ms: 0 });
-const pending = receipts.filter((r) => r.visibility.state === 'pending');
-// один вызов waitForVisibility на репозиторий, на максимальном позиции:
-for (const r of pending) {
-  if (r.repo === null) throw new Error('cannot derive repository; refusing to guess');
-}
+const observations = await reconcileReceipts(receipts, (repo, version) =>
+  client.waitForVisibility('db', repo, version, { mode: 'bounded', timeout_ms: 0 }),
+);
 ```
 
 `changes_since` теперь типизирован: Rust `client.changes_since(db, repo,
@@ -785,19 +803,15 @@ cursor, limit)` (запрос строит query-builder) и TS
 таблицу по имени; чтобы заметить, что под тем же именем создана другая, нужна
 инкарнация: Rust `client.changes_since_with_incarnations`, TS пятый аргумент
 `true`, shell `changes REPO FROM --incarnations` (сервер прежней сборки такой
-запрос отклоняет). Клиент декодирует u64
-точно (`u64` в Rust DTO — включая десятично-строковую форму
-`QueryValue::Big`; `bigint` в TS; курсор принимает `number | bigint`,
-значения выше 2^53 — только `bigint`). ОГОВОРКА: сервер сегодня семплирует
-и кастирует эти позиции через `i64`, поэтому значения выше `i64::MAX` он
-сейчас не производит — lossless-декодирование это клиентская гарантия, а не
-свойство текущего wire. `visible_through` — выборка settled-префикса W ДО чтения
-журнала: это образец settlement, а НЕ сертификат покрытия. Пустой `events` —
-не доказательство abort/vanish pending-записи; подтверждение журнала может
-отставать от W; события по-прежнему ограничены cursor/limit/gaps/retention.
-НЕ двигайте курсор событий до `visible_through` только на основании этого
-поля; `WaitForVisibility` остаётся основным reconciliation-API, `gap_at` и
-retention требуют ресинхронизации.
+запрос отклоняет). Позиции `changes_since` — `u64` в Rust DTO; legacy-сериализация может
+передавать их десятичными строками, а TypeScript декодирует их в `bigint`.
+Используйте в TS `bigint` уже начиная с `2^53`. Курсор `u64::MAX` сервер
+отвергает из-за переполнения при вычислении следующей позиции. Default limit —
+1000; для quarantined repo ответ — `resync_required`. `visible_through` —
+settled-префикс W, снятый до чтения журнала, не подтверждение покрытия.
+Пустые события не доказывают abort pending-записи; журнал может отставать от W.
+Не продвигайте event cursor только по `visible_through`; `WaitForVisibility` —
+основной API reconciliation, а `gap_at` и retention требуют resync.
 
 ### Серверная durability и диагностика replication lag (PR1)
 
@@ -810,19 +824,27 @@ retention требуют ресинхронизации.
 **не hard maximum**; проверяйте storage errors и задержки scheduler/I/O.
 In-memory/hybrid WAL не persistent; tier игнорируется с одним warn при open.
 
-Boot проверяет enum/неизвестные вложенные ключи и retention floor
-`>= 2 × effective segment bytes` через общий resolver, включая env override
-`SHAMIR_WAL_SEGMENT_MAX_BYTES`, до init базы. Верхнеуровневый детектор
-похожих на durability опечаток не добавлен. `resolve` принимает и
-`completed_reseed` (см. ниже).
-Retention budget проверяется на каждом проходе drainer: `refuse_writes`
-отклоняет новые записи, `declare_gap` записывает durable GAP.
+Boot проверяет enum и неизвестные вложенные ключи, а retention budget должен
+быть не меньше `2 × effective segment bytes`; проверка проходит до открытия
+базы. `SHAMIR_WAL_SEGMENT_MAX_BYTES` задаёт размер сегмента, если значение
+парсится как `u64`; иначе берётся tunable default (8 MiB). Ниже floor boot
+отказывает. Неизвестные верхнеуровневые ключи тоже отвергаются. `resolve`
+принимает `completed_reseed` (см. ниже).
+
+На каждом drain pass проверяется объём sealed retained bytes. При
+`refuse_writes` новые commits отклоняются до безопасного drain, после снижения
+retained bytes gate снимается. При `declare_gap` сервер пытается durably
+объявить GAP и recovery floor, затем удалить safe WAL; операция может отказать
+или завершиться ошибкой.
 
 Durable Pull ограничен `min(confirmed, W, R)`, где R — непрерывный префикс
-recoverability (не max fsynced version). Pull запрашивает coalesced sync
-по требованию и ограниченно ждёт продвижения R; ошибки/таймауты сохраняют
-старый safe bound. Lag может включать journal confirmation, uncovered WAL
-prefix и собственно скорость apply follower; это разные причины.
+recoverability (не max fsynced version). Для страницы, чья цель выше R, Pull
+запрашивает coalesced sync и ограниченно ждёт продвижения R (до 200 мс).
+После этого R семплируется заново, в том числе при ошибке sync или timeout;
+если страница всё ещё выше recoverable bound, она перечитывается с безопасной
+границей. `completed_reseed` обходит R clamp (см. ниже). Lag может включать
+journal confirmation, uncovered WAL prefix и скорость apply follower — это
+разные причины.
 
 ### replication_serve: durable и completed_reseed (S5c-X PR8)
 
