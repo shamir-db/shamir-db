@@ -4090,7 +4090,7 @@ fence. Прежде чем продолжать, убедитесь, что fenc
 
 ### Старый сервер / новый клиент
 
-Числовой `InvalidRequest` клиент преобразует в `MigrationError::Server`: сообщение составляется локально. Для `UnsupportedServer` нужны `invalid_request` и точный текст `Unknown operation type`, которого в числовом ответе нет. Если сервер не поддерживает операцию, обновите его.
+Сервер, который не знает операцию миграции, отвечает кодом `unsupported_operation`; клиент сообщает `MigrationError::UnsupportedServer` — обновите сервер. Код `invalid_request` означает другое (запрос отвергнут как неверный) и приходит как `MigrationError::Server`. Клиент решает по коду, текст сообщения он составляет сам.
 При непустой голове журнала пустой `applied` или нулевой `fence_generation` в типизированном ответе дают `PrefixCoverage::Unverified`. Для такого префикса `apply_next` возвращает `ShapeMismatch`, если поколение нулевое или `checksum_validation` равно `Valid`, иначе — `JournalUnverified`. Перехода на DDL без журнала нет.
 
 ### Контекст: шелл R5
