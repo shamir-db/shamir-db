@@ -17,6 +17,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 ## [Unreleased]
 
 ### Breaking
+- Administrative shell: a write whose connection was lost after it was sent ends
+  with `outcome_unknown` and exit code 7, no longer with `connection_lost` and
+  code 2, which a script could take for a connection that never opened.
 - `TableManager::insert_many`, `insert_many_with_receipt` and the helpers behind
   them exist only under `cfg(test)` or the `test-util` feature: an index error or a
   cancelled writer could leave their rows visible without index entries, and no
