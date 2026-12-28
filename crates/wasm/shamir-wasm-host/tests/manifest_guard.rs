@@ -1,12 +1,12 @@
-//! Manifest guard (lane #2657): no production crate may depend on this
-//! test-only compiler. Asserts `shamir-wasm-host`'s `[dependencies]` table
+//! Manifest guard (lane #2657): no production crate may depend on the
+//! test-only compiler. Asserts that the `[dependencies]` table of this crate
 //! does not name `shamir-wasm-test-compiler` — it must remain a
 //! `[dev-dependencies]`-only edge (a normal dependency would put a `cargo`
 //! process launcher in the server build).
 
 #[test]
 fn host_has_no_normal_test_compiler_dependency() {
-    let manifest = include_str!("../../../wasm/shamir-wasm-host/Cargo.toml");
+    let manifest = include_str!("../Cargo.toml");
 
     // Slice out the `[dependencies]` table (up to the next table header).
     let deps = manifest
