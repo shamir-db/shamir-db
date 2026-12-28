@@ -118,6 +118,25 @@ fn an_unconfirmed_run_changes_nothing() {
 }
 
 #[test]
+fn newer_format_refuses_key_replacement_without_changes() {
+    let temp = data_dir();
+    crate::tests::boot::format_stamp::support::write_newer_stamp(temp.path());
+    let before = crate::tests::boot::format_stamp::support::DirSnapshot::take(temp.path());
+    let refused = replace(&temp, true);
+
+    assert!(
+        matches!(
+            refused,
+            Err(ReplaceKeyError::Format(
+                shamir_sync::format_stamp::StampError::NewerEpoch { .. }
+            ))
+        ),
+        "{refused:?}"
+    );
+    before.assert_unchanged(temp.path());
+}
+
+#[test]
 fn a_held_data_directory_is_refused() {
     let temp = data_dir();
     let before = keys(&temp);

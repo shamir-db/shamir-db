@@ -43,6 +43,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   exhaustively constructible (≈190 in-tree literals).
 
 ### Fixed
+- A directory with an unfinished migration to a newer format is refused by an older
+  binary, on start, by the offline commands and by restore; before, its migration
+  journal was deleted and the half-converted data was opened. `release-quarantine`
+  and the repeat of a finished logical import check the format too, and `doctor`,
+  `access-tree` and that repeat hold the maintenance lock while they work.
 - Node binding: a batch reply with a skipped result carrying the
   `visibility_dependency_pending` marker on an unplanned slot failed with an
   encoding error instead of reaching the caller.

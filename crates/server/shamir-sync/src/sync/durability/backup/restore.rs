@@ -290,17 +290,33 @@ where
     restore_impl(from, data_dir, force, probe, || {})
 }
 
-/// The exact [`restore_with_probe`] body, with one private test seam:
-/// `before_copy` runs after verification and the format-stamp gate and
-/// before the step-3 source walk. Production callers pass a no-op (the
-/// delegating public wrapper above); the staged-listing regression test
-/// uses it to delete a manifest-listed file from the snapshot between
-/// verification and enumeration, deterministically reproducing a reader
-/// racing a deleter. The seam inserts NO behavior of its own.
 fn restore_impl<F, B>(
     from: &Path,
     data_dir: &Path,
     force: bool,
+    probe: F,
+    before_copy: B,
+) -> Result<RestoreReport, RestoreError>
+where
+    F: FnOnce(&Path) -> Result<(), RestoreError>,
+    B: FnOnce(),
+{
+    restore_impl_with_policy(
+        from,
+        data_dir,
+        force,
+        &EpochPolicy::compiled(),
+        probe,
+        before_copy,
+    )
+}
+
+/// [`restore_impl`] under an explicit epoch policy; tests pass a newer one.
+pub(crate) fn restore_impl_with_policy<F, B>(
+    from: &Path,
+    data_dir: &Path,
+    force: bool,
+    policy: &EpochPolicy,
     probe: F,
     before_copy: B,
 ) -> Result<RestoreReport, RestoreError>
@@ -422,10 +438,9 @@ where
     // Newer, corrupt or newer-layout refuses; absent or older is allowed
     // (rollback must work). The copy brings its own stamp; nothing is
     // written here. ----
-    restore_snapshot_gate(&source, &EpochPolicy::compiled())?;
+    restore_snapshot_gate(&source, policy)?;
 
-    // ---- Test seam: runs after verification and the stamp gate, before the
-    // step-3 source walk. Production no-op (see `restore_impl`'s doc). ----
+    // ---- Test seam between the gates and the step-3 walk; no-op in production. ----
     before_copy();
 
     // ---- Step 3: copy to a temporary sibling directory ----

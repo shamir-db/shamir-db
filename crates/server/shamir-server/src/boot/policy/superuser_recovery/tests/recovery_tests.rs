@@ -112,6 +112,26 @@ fn an_unprivileged_process_is_refused_and_nothing_changes() {
 }
 
 #[test]
+fn newer_format_refuses_recovery_without_changes() {
+    let temp = data_dir();
+    crate::tests::boot::format_stamp::support::write_newer_stamp(temp.path());
+    let before = crate::tests::boot::format_stamp::support::DirSnapshot::take(temp.path());
+
+    let refused = run(temp.path(), &args("root"), &kdf_config(), || true);
+
+    assert!(
+        matches!(
+            refused,
+            Err(RecoveryError::Format(
+                shamir_sync::format_stamp::StampError::NewerEpoch { .. }
+            ))
+        ),
+        "{refused:?}"
+    );
+    before.assert_unchanged(temp.path());
+}
+
+#[test]
 fn a_privileged_run_resets_the_named_superuser_only() {
     let temp = data_dir();
     let second = record(temp.path(), "second");
