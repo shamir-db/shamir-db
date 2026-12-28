@@ -207,5 +207,31 @@ describe('Applied-tail release retry', () => {
       await refused;
     }
     expect(f.requests).toHaveLength(3);
+    const resolved = client.resolveUnknownApply(attempt).catch((error: unknown) => error);
+    await answer(f, STATUS, status);
+    expect(await resolved).toMatchObject({ code: 'schema_migration_in_progress', attempt });
+    // What is applied stays proven while the run holds the fence.
+    const reported = client.status('db');
+    await answer(f, STATUS, status);
+    expect(await reported).toMatchObject({
+      coverage: { kind: 'verified' }, server_error: 'schema_migration_in_progress',
+    });
+  });
+
+  it('a finished set reports a held fence', async () => {
+    const { f, client, entries } = await open([HEAD]);
+    const doubtful = { ...journal(entries), error: 'schema_migration_in_doubt' };
+    const foreign = {
+      ...doubtful,
+      in_flight: { migration_id: NEXT, ordinal: 2n, fence_generation: 13, status: 'in_doubt' },
+    };
+    for (const status of [doubtful, foreign]) {
+      const refused = expect(client.applyNext('db')).rejects.toMatchObject({
+        code: 'schema_migration_in_doubt',
+      });
+      await answer(f, STATUS, status);
+      await refused;
+    }
+    expect(f.requests).toHaveLength(2);
   });
 });

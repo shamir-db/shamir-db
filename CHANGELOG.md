@@ -63,7 +63,12 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   failure also says that the partial snapshot could not be removed.
 - Backup on Windows: the snapshot and the destination directories the server creates
   admit only their owner, as on Unix; directories that already exist keep their rights.
-- Rust and TypeScript schema-migration clients retry the verified applied head once per explicit apply call while durable fence release is pending. Planning and matching unknown-outcome resolution remain read-only and report the pending release.
+- `apply_next` (Rust, TypeScript) releases the fence of a migration that is applied but
+  still in flight after a server stop: it repeats that migration, which only releases
+  the fence, before anything else. A finished set whose fence is still held is reported
+  as in doubt, no longer as nothing to apply. `plan` and `resolve_unknown_apply` stay
+  read-only and point to `apply_next`. `MigrationError::UnknownOutcome` carries the
+  fault code when the server did answer, and the shell then keeps its session.
 - Replies of requests inside an interactive transaction count towards
   `max_inflight_response_bytes` and the caller's `max_result_size`, as those of
   `Execute` do. A request whose session ended before it started no longer runs.

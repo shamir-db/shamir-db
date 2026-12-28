@@ -214,10 +214,13 @@ function appliedHead(raw: SchemaMigrationStatusResult, attempt?: UnknownApply) {
     );
   }
   if (raw.error !== undefined && raw.error !== 'schema_migration_in_doubt') {
-    throw mapMigrationServerError(
+    const refused = mapMigrationServerError(
       raw.error,
       'the server reported a journal error for the applied head',
     );
+    throw attempt === undefined
+      ? refused
+      : new MigrationError(refused.code, refused.message, { serverCode: raw.error, attempt });
   }
   return flight;
 }
@@ -589,12 +592,9 @@ export class ApplicationMigrationClient {
         `the server answered for identity ${raw.target.database_identity}, not ${this.target.database_identity}`,
       );
     }
-    // 2. Whole-prefix verification first, for every path. Only an identity
-    //    mismatch (refused above) hides coverage: a journal error leaves the
-    //    reported prefix as it is and keeps its own type below. Otherwise a
-    //    live run would read as a contradictory report, and an in-doubt
-    //    journal could never be resumed over a NONEMPTY prefix.
-    prefixCheck({ ...raw, error: undefined }, this.set);
+    // 2. Whole-prefix verification first, for every path. A journal error
+    //    leaves the reported prefix as it is and keeps its own type below.
+    prefixCheck(raw, this.set);
     // 3. Any OTHER server-reported journal error before NothingToApply.
     if (raw.error !== undefined && raw.error !== 'schema_migration_in_doubt') {
       throw mapMigrationServerError(
@@ -608,6 +608,15 @@ export class ApplicationMigrationClient {
     const retry = appliedHead(raw);
     const next = this.atNextOrdinal(retry === undefined ? headOrdinal : headOrdinal - 1n);
     if (next === undefined) {
+      // A fence that is still held is not "nothing to do": writes stay refused
+      // although every local migration is applied.
+      if (flight !== undefined) throw inFlightError(flight);
+      if (raw.error !== undefined) {
+        throw mapMigrationServerError(
+          raw.error,
+          'the set is applied, but the fence is not proven released; reopen the server to reconcile it',
+        );
+      }
       throw new MigrationError(
         'nothing_to_apply',
         'nothing to apply: every migration in the set is already applied',

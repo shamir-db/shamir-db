@@ -496,9 +496,15 @@ async fn rust_migration_apply_faults_split_unknown_from_definitive() {
             .await
             .expect_err("the scripted apply fault surfaces as a migration error");
         if expect_unknown {
-            let MigrationError::UnknownOutcome { attempt, .. } = error else {
+            let MigrationError::UnknownOutcome {
+                attempt,
+                server_code: Some(code),
+                ..
+            } = error
+            else {
                 panic!("{fault:?} on an already-sent apply is unknown, got {error:?}")
             };
+            assert_eq!(WireFaultCode::from_label(&code), Some(fault));
             assert_eq!(attempt.migration_id(), "mig_items");
         } else {
             let MigrationError::DeferredOperation { message } = error else {
@@ -614,7 +620,10 @@ async fn rust_migration_result_too_large_after_apply_is_unknown_outcome_without_
     let error = bound(client.apply_next(DB, target, &set))
         .await
         .expect_err("a replaced post-apply response leaves the outcome UNKNOWN");
-    let MigrationError::UnknownOutcome { attempt, detail } = error else {
+    let MigrationError::UnknownOutcome {
+        attempt, detail, ..
+    } = error
+    else {
         panic!("typed unknown outcome, got {error:?}")
     };
     assert_eq!(attempt.migration_id(), "mig_items");

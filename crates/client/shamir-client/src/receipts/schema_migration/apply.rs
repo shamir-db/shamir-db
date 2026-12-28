@@ -107,8 +107,28 @@ impl Client {
                     ordinal: flight.ordinal,
                 })?
         } else {
-            set.next_unapplied(raw.last_applied_ordinal)
-                .ok_or(MigrationError::NothingToApply)?
+            match set.next_unapplied(raw.last_applied_ordinal) {
+                Some(next) => next,
+                // A fence that is still held is not "nothing to do": writes stay
+                // refused although every local migration is applied.
+                None => {
+                    return Err(match (&raw.in_flight, raw.error) {
+                        (Some(flight), _) => in_flight_error(
+                            flight.status.as_str(),
+                            flight.operation_index,
+                            decoded.in_doubt_reason.as_deref(),
+                        ),
+                        (None, Some(code)) => MigrationError::from_result_code(
+                            code,
+                            String::from(
+                                "the set is applied, but the fence is not proven released; \
+                                 reopen the server to reconcile it",
+                            ),
+                        ),
+                        (None, None) => MigrationError::NothingToApply,
+                    });
+                }
+            }
         };
         // 4. Resolve the send path with the in-flight guard: matching
         //    resume, fresh baseline, or typed refusal.
@@ -255,6 +275,7 @@ impl Client {
                     result.migration_id, result.ordinal, result.protocol_version
                 ),
                 attempt: Box::new(attempt),
+                server_code: None,
             });
         }
         // A result-record error on the CONFIRMED echo is a stable server
@@ -274,6 +295,7 @@ impl Client {
             return Err(MigrationError::UnknownOutcome {
                 detail: format!("apply result status is {:?}, not applied", result.status),
                 attempt: Box::new(attempt),
+                server_code: None,
             });
         }
         Ok(result)

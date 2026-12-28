@@ -151,6 +151,8 @@ pub enum MigrationError {
     UnknownOutcome {
         attempt: Box<UnknownApply>,
         detail: String,
+        /// The fault code, when the server did answer: the connection is alive.
+        server_code: Option<String>,
     },
 }
 
@@ -203,6 +205,7 @@ impl MigrationError {
         match &e {
             ClientError::Db { code, .. } if may_follow_an_applied_step(code) => {
                 Self::UnknownOutcome {
+                    server_code: Some(code.clone()),
                     attempt: Box::new(attempt),
                     detail: e.to_string(),
                 }
@@ -211,6 +214,7 @@ impl MigrationError {
             _ => Self::UnknownOutcome {
                 attempt: Box::new(attempt),
                 detail: e.to_string(),
+                server_code: None,
             },
         }
     }

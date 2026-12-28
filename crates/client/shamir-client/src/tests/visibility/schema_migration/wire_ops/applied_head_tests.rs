@@ -201,3 +201,29 @@ async fn plan_and_resolution_refuse_a_live_run_and_a_contradictory_head() {
     }
     bound(peer).await.expect("read-only peer");
 }
+
+/// A set that is applied to its end is not "nothing to do" while the fence is
+/// held: by a release that was not proven, or by a migration of a longer set.
+#[tokio::test]
+async fn a_finished_set_reports_a_held_fence() {
+    let set = migration_set(&["mig_items"]);
+    let head = || {
+        with_error(
+            head_value("mig_items", 1, set.checksums()[0]),
+            "schema_migration_in_doubt",
+        )
+    };
+    let foreign = in_flight_value("mig_audit", 2, None, 9, "in_doubt", None);
+    for status in [head(), with_in_flight(head(), foreign)] {
+        let (tx, reader) = duplex(64 * 1024);
+        let (writer, rx) = duplex(64 * 1024);
+        let client = client_on(rx, tx);
+        let peer = script_peer!(writer, reader, ApplicationSchemaStatus(_) => status);
+        let refused = bound(client.apply_next(DB, target(), &set)).await;
+        assert!(
+            matches!(refused, Err(MigrationError::InDoubt { .. })),
+            "{refused:?}"
+        );
+        bound(peer).await.expect("status peer");
+    }
+}
