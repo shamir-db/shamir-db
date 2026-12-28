@@ -118,7 +118,7 @@ fn record(
             .to_string_lossy()
             .into_owned(),
         files_restored: report.files_restored,
-        users_quarantined: report.users_invalidated as u64,
+        users_quarantined: report.users_quarantined as u64,
     };
     match append(data_dir, &entry, policy) {
         Err(RestoreRecordError::Format(

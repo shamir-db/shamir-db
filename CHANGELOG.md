@@ -46,6 +46,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   exhaustively constructible (≈190 in-tree literals).
 
 ### Fixed
+- The `restore` audit entry gives the number of accounts put into quarantine; it gave
+  the number of accounts whose sessions the restore ended, which can be smaller. The
+  command prints both.
 - A directory with an unfinished migration to a newer format is refused by an older
   binary, on start, by the offline commands and by restore; before, its migration
   journal was deleted and the half-converted data was opened. `release-quarantine`

@@ -235,6 +235,8 @@ pub struct RestoreReport {
     pub bytes_restored: u64,
     /// Number of user accounts whose `tickets_invalid_before_ns` was bumped.
     pub users_invalidated: usize,
+    /// Number of user accounts this restore put into quarantine.
+    pub users_quarantined: usize,
     /// The `.pre_restore_backup_<timestamp>` sibling directory holding the
     /// PRE-restore `data_dir` contents (`None` if there was no pre-existing
     /// `data_dir` to preserve — e.g. restoring into a fresh target).
@@ -675,8 +677,9 @@ where
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let users_invalidated = match open_and_invalidate_users(&temp_dir, now_ns) {
-        Ok(n) => n,
+    let (users_invalidated, users_quarantined) = match open_and_invalidate_users(&temp_dir, now_ns)
+    {
+        Ok(counts) => counts,
         Err(e) => {
             // N-6: same rationale as the step-3 copy failure above — this
             // error's message has no reference to `temp_dir` either, so it
@@ -790,6 +793,7 @@ where
         files_restored: files,
         bytes_restored: bytes,
         users_invalidated,
+        users_quarantined,
         pre_restore_backup,
         excluded_repositories,
     };
@@ -877,19 +881,15 @@ fn sync_restore_directory(_dir: &Path) -> std::io::Result<()> {
 /// Step 4 body: open the staged copy's `users` store, invalidate every
 /// session issued before the restore and quarantine every credential, so a key
 /// or password revoked after the snapshot cannot come back with it. The
-/// operator releases accounts one by one (`release-quarantine`). Split out of [`restore`] so both callers (the real step and the
-/// N-6 cleanup-on-failure path around it) share one `?`-propagating body.
-///
-/// N-9/N-6 note: `FjallUserDirectory::open` materializes an empty `users`
-/// store when the snapshot lacks one — cosmetic (a restored server needs
-/// SOME `users` store to open regardless), not a bug; documented here since
-/// it's otherwise an undocumented side effect of this call.
-fn open_and_invalidate_users(temp_dir: &Path, now_ns: u64) -> Result<usize, RestoreError> {
-    let users = FjallUserDirectory::open(temp_dir.join("users"))?;
-    let n = users.invalidate_all_tickets(now_ns)?;
-    users.quarantine_all_credentials("restore", now_ns)?;
+/// operator releases accounts one by one (`release-quarantine`). Returns both
+/// counts: sessions invalidated, accounts quarantined. A snapshot without a
+/// `users` store gets an empty one: the restored server needs it to open.
+fn open_and_invalidate_users(temp: &Path, now_ns: u64) -> Result<(usize, usize), RestoreError> {
+    let users = FjallUserDirectory::open(temp.join("users"))?;
+    let invalidated = users.invalidate_all_tickets(now_ns)?;
+    let quarantined = users.quarantine_all_credentials("restore", now_ns)?;
     drop(users); // release fjall's lock before the swap renames this tree
-    Ok(n)
+    Ok((invalidated, quarantined))
 }
 
 /// N-6: best-effort removal of the staged `*.restore_tmp_*` directory after
