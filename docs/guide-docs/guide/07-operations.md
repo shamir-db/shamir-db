@@ -2633,27 +2633,27 @@ CI копирует эту фикстуру, проверяет штамп, за
 он хранит логическую схему и выбранное состояние одной базы в каноническом
 named-MessagePack стриме с контрольными суммами. Это плоскость для переноса
 между машинами и для fallback «старый бинарник export → новый бинарник import»,
-когда in-place format migration невозможна. История, удалённые записи,
+когда in-place format migration невозможна и новый импортёр поддерживает
+формат и содержимое дампа. История, удалённые записи,
 replication-конфигурация (`profiles`/`publications`/`subscriptions`) и
-секреты в дамп не попадают никогда; импортированная база получает новую,
-независимую lineage.
+учётные данные сервера не переносятся. Сами записи могут содержать секреты.
+Импортированная база получает новую, независимую lineage.
 
 **Stored shapes, не исходные типы.** Целое больше `i64::MAX` (до `u64::MAX`)
 хранится числом и выгружается с тегом `big`. `Dec` и прочие `Big` Storage codec
 сохраняет как строки, а `Set` как список, поэтому дамп фиксирует то, что реально
 хранится: сохранённая строка возвращается как `str`, сохранённый список — как
-`list` (рекурсивно внутри вложенных map/list). Round trip байт-в-байт
-воспроизводит сохранённые байты; `Dec` приходит обратно как `str`, `Set` — как
-`list`.
-Импорт принимает все теги value envelope (`dec`, `big`, `set` включительно),
-поэтому будущий экспортёр с явной типизацией не потребует изменений импорта.
+`list` (рекурсивно внутри вложенных map/list).
+Импорт заново кодирует записи, не копирует байты хранилища.
+Декодер понимает и `dec`, `big`, `set`, но если при сохранении тип меняется,
+проверка после загрузки может отклонить результат.
 
 **Конфигурация буфера.** Сохранённая конфигурация буфера таблицы переносится
 с полями `ttl_ms`, `max_bytes` и `max_entries`; у таблицы без неё на цели
 конфигурации тоже нет. Содержимое буфера пересоздаётся при импорте. `ttl_ms` — настройка буфера, а не срок жизни
 записи: per-record expiry в системе нет, сроки не переводятся и записи как
 «истёкшие» не отбрасываются. Поле `buffer_settings` появляется в дампе, только
-когда одного `ttl_ms` недостаточно; дамп без него читают и прежние версии.
+когда одного `ttl_ms` недостаточно; без него сохраняется прежнее кодирование буфера.
 
 **Retention.** Политика хранения истории таблицы переносится в её конфигурации и
 задаётся на цели до загрузки записей; у таблицы без заданной политики поля в
@@ -2685,10 +2685,10 @@ shamir-server --config db.ktav logical-export --db app --schema-only --output /b
 
 Экспорт выполняется под maintenance-freeze: после холодной инициализации и
 проверки каталога/движка захватывается snapshot-читатель, страницы пишутся через
-ограниченный внешний merge sort (raw key bytes упорядочиваются на диске, не в
-памяти), затем файл sync'ается, закрывается, полностью верифицируется и только
+ограниченный внешний merge sort (порции сортируются в памяти по raw key bytes и сливаются
+через временные файлы), затем файл sync'ается, закрывается, полностью верифицируется и только
 потом атомарно публикуется (same-volume no-replace commit). Незавершённые
-этапные файлы при ошибке/отмене удаляются. Если после успешной публикации
+этапные файлы при ошибке/отмене удаляются по возможности. Если после успешной публикации
 Unix directory fsync упал с ошибкой, команда сообщает «published a verified
 artifact … final file retained» — это durability-ошибка с готовым файлом, не
 неизданная попытка: не удаляй и не blindly повторяй.
@@ -2721,8 +2721,8 @@ shamir-server --config new.ktav logical-import --input /backup/app-schema.dump -
 | `--as-db <name>` | Переименовать импортируемую базу во всех ссылках: имя `DatabaseItem`, scope записей, ACL resource refs и строки владения в каталоге. |
 
 Отмена — через процессный сигнал (Ctrl-C), отдельного флага нет: операция
-join'ится, а не отсоединяется; до публикации этап отбрасывается, после
-успешной публикации сообщается успех. Прогресс — на stderr, итог — на stdout.
+join'ится, а не отсоединяется; отмена не гарантирует удаления этапа и не
+откатывает публикацию (см. ниже). Прогресс — на stderr, итог — на stdout.
 Итоговая строка пишется с проверкой записи и flush; при неудачной доставке
 (закрытый канал, заполненный том) команда завершается с кодом **1** и
 сообщает на stderr (best-effort), что импорт уже завершён, а результат
@@ -2745,8 +2745,7 @@ grant. Уже существующие chown/chgrp работают с импо�
 
 ### Настройки доступа: что переносится
 
-Переносятся, восстанавливаются, проверяются после загрузки и перечисляются в
-итоговой строке `logical-import` (`access settings [...]`):
+Переносятся, восстанавливаются и проверяются после загрузки:
 
 * владелец и mode базы, каждого repository и каждой таблицы из области дампа;
 * записи `root://`, `fn://` и `compiler://`, изменённые через
@@ -2755,9 +2754,13 @@ grant. Уже существующие chown/chgrp работают с импо�
   числе суженный `--repo`/`--table`; нетронутые записи не переносятся, действуют
   значения по умолчанию.
 
+В итоговой строке `logical-import` список `access settings [...]` показывает
+только перенесённые `root://`, `fn://` и `compiler://`. Пустой список не означает,
+что владельцы и mode базы, репозиториев и таблиц не восстановлены.
+
 Настройка, которую нельзя восстановить как есть (группа, `root://` с владельцем
 без бита execute, mode больше `7777`, повтор записи), — отказ импорта в preflight,
-до любой записи на диск. Экспорт отказывает на сохранённой записи `activity://`
+до создания этапа, но уже под lock. Экспорт отказывает на сохранённой записи `activity://`
 и на любой другой настройке доступа, для которой нет переноса.
 
 Не переносится намеренно (каждый экспорт перечисляет это в своём логе строкой
@@ -2767,10 +2770,12 @@ superuser-флаги (владельцы идут как disabled identity, ос
 время создания и identity базы, счётчик id групп. Журнал миграций схемы:
 live-экспорт отказывает, офлайн-экспорт не переносит его и пишет об этом в лог.
 
-Импортируйте той же или более новой версией: более ранняя не восстанавливает
-`root://` и mode (всё создаётся как `0700`) и отклоняет дамп с `fn://`,
-`compiler://`, политикой retention таблицы или `buffer_settings`. Повторный `logical-import` в каталог, опубликованный такой
-версией, отклоняется как не совпадающий с артефактом.
+Импортируйте той же или более новой совместимой версией. Старый импортёр
+до поддержки настроек доступа не восстанавливает `root://` и mode (создаёт
+объекты с `0700`) и отклоняет дамп с `fn://` или `compiler://`. Импортёры без
+поддержки retention или `buffer_settings` отклоняют дампы с этими полями.
+При повторе современный импортёр откажет, если настройки цели отличаются
+от артефакта.
 
 ### Шифрование дампа и онлайн-экспорта своими средствами
 
@@ -2789,14 +2794,14 @@ age -d -i <файл-ключа> -o app.dump app.dump.age
   `export_root` после терминальной фазы `done` задания.
 * Этапные файлы и каталоги (`.shamir-export-` + 6 символов в `export_root`,
   этапные файлы рядом с `--output`) не шифруйте и не копируйте: это
-  незавершённая работа сервера, он удаляет их сам.
-* Не правьте байты артефакта и не перепаковывайте его: любая правка ломает
-  контрольные суммы.
+  незавершённая работа сервера, очистка может не завершиться.
+* Не правьте байты артефакта и не перепаковывайте его: контрольные суммы выявляют
+  повреждение, но не подтверждают происхождение файла.
 * Перед `logical-import` расшифруйте файл в приватный каталог (права только
   владельца) и укажите его в `--input`; после импорта удалите расшифрованную
   копию.
-* Изменённый, усечённый или неверно расшифрованный артефакт импорт отклоняет в
-  preflight, до любого изменения диска: цель не публикуется. Отдельной
+* Усечённый файл или файл с неверной контрольной суммой импорт отклоняет
+  в preflight, уже под lock: цель не публикуется. Отдельной
   CLI-проверки дампа нет (см. «Verify-only workflow»), проверкой служит сам
   импорт.
 
@@ -2827,24 +2832,25 @@ Fail-closed: неподдерживаемое содержимое вызыва�
 
 ### Ограничения и бюджеты
 
-Это бюджеты (format limits), а не измеренные результаты — больших датасетов
-acceptance не прогонялся. Фрейм ≤ 16 MiB, агрегированные метаданные ≤ 64 MiB,
+Это ограничения формата, не результаты измерений. Фрейм ≤ 16 MiB, агрегированные метаданные ≤ 64 MiB,
 артефакт ≤ 1 TiB (файловый preflight отвергает превышение до чтения), глубина
 вложенности 64, до 65 536 элементов на контейнер (один `List`/`Set`/`Map` или
-инвентарь секции). Дополнительные scope-лимиты: 8 MiB на кодирование выбранного
-определения, до 4096 ACL и identity, до 1024 байт на логическое имя,
+инвентарь секции). Дополнительные scope-лимиты: 8 MiB суммарно на кодирование выбранных
+определений базы, репозиториев и таблиц, до 4096 ACL и identity, до 1024 байт на логическое имя,
 2048 узлов / 512 KiB на запись (ключ/бинарные байты), 1 MiB на сортировочную
-запись. Целевые бюджеты CI (не measurements): 64 MiB датасет — export/import/verify
-≤ 60 s, index build/validation ≤ 180 s; 1 GiB — ≤ 600 s; incremental RSS
-≤ 256 MiB над baseline открытой базы.
+запись. Бюджеты проверок CI для 64 MiB: export и verify — по 60 с,
+import вместе с валидацией — 240 с. Для 1 GiB — по 600 с на операцию
+(при `SHAMIR_LOGICAL_DUMP_LARGE=1`). Это не гарантия времени или RSS.
 
 ### Lock, stage и восстановление после сбоя (import)
 
 Всё держится **рядом с целью**, не внутри неё — публикация это один same-volume
 rename на отсутствующее имя:
 
-* `<target>.import.lock` — эксклюзивный create-new lock, берётся **до** осмотра
-  цели и держится весь запуск. Существующий lock (конкурентный или от
+* `<target>.import.lock` — эксклюзивный create-new lock. Драйвер берёт его
+  до своих проверок цели и держит до возврата. На Unix CLI под root ещё
+  до этого осматривает путь и содержимое цели для выбора учётной записи.
+  Существующий lock (конкурентный или от
   сбойнувшей попытки) — типизированный отказ. Снимай его только убедившись,
   что процесс-владелец мёртв; не обходи проверку.
 * `<parent>/.logical-import-<target-digest>-<random>/` — этапный каталог
@@ -2852,12 +2858,22 @@ rename на отсутствующее имя:
   суффикс). Устаревший этап удаляется только под удерживаемым lock, перед
   созданием нового этапа; sidecar `.owner` связывает этап с целью.
 
-После сбоя/отмены до публикации этап удаляется целиком; записи не
-резюмируются — повтор всегда начинает свежий этап. Загрузка, flush всех
-buffer'ов (включая TTL), закрытие движка, повторное открытие и валидация из
-свежего open'а, запись receipt'а и только затем — rename. Переименование на
-Windows ограниченно повторяется для transient sharing-ошибок (straggler
-handles), при этом появившаяся между попытками цель немедленно отменяет retry.
+При ошибке или отмене до публикации этап может остаться: например, если
+хранилище не закрылось, очистка не удалась или rename не прошёл. Перед новым
+этапом импорт убирает каталоги с подходящей меткой и пустые без метки.
+Чужие или нечитаемые метки и непустые каталоги без метки оставляет оператору.
+Загрузка начинается заново, не с последней записи.
+
+Порядок: загрузка, flush всех буферов (включая TTL), закрытие движка,
+повторное открытие и проверка, запись receipt, затем rename. На Windows
+transient sharing-ошибки допускают ограниченный повтор rename; появление
+цели прекращает повторы.
+
+Если после rename не удался sync родительского каталога
+(`PublishedButNotDurable`), цель уже опубликована. Не удаляйте её.
+Повторите импорт с тем же файлом и параметрами: после проверки цели на Unix
+импорт снова пробует sync родителя. Ошибка может повториться; вне Unix
+этот шаг пропускается. Само наличие цели не гарантирует сохранности после сбоя.
 
 ### Idempotent retry и receipts
 
@@ -2867,8 +2883,9 @@ handles), при этом появившаяся между попытками �
 Повторный запуск против уже импортированной цели принимается идемпотентно
 **только** при совпадении digest и всех effective options **и** при
 прохождении integrity check (читаемый format stamp, движок переоткрывается,
-содержимое по-прежнему равно артефакту). Любое несовпадение — типизированный
-отказ; перезаписи нет. Цель без receipt'а или с повреждённым receipt'ом —
+проверяются определения, права, число и сводный digest записей по таблицам).
+Любое несовпадение — типизированный отказ; перезаписи нет.
+Непустая цель без receipt'а или с повреждённым receipt'ом —
 отказ, а не «переимпорт». Обычная цель для повторной попытки — crash/power-loss
 после публикации, но до того, как успех был сообщён оператору.
 
@@ -2879,7 +2896,7 @@ handles), при этом появившаяся между попытками �
 проверяет magic, версию, required features, каноничность кодирования, лимиты,
 контрольные суммы фреймов/секций, счётчики, trailer prefix digest и EOF **без
 открытия базы**. Экспорт всегда верифицирует артефакт до публикации; импорт
-прогоняет полный verify pass в preflight до любого изменения диска. Для
+прогоняет полный verify pass в preflight под lock до создания этапа. Для
 операторской проверки артефакта используй это API (или дождись CLI-обёртки):
 коррупция, усечение, trailing bytes, несовпадение инвентаря — отказ до
 какой-либо публикации.
@@ -2936,9 +2953,11 @@ owner-private каталогу артефактов:
 
 **Maintenance gate.** Runner заранее прогревает
 выбранную область, затем общий gate дожидается уже допущенных изменений и
-ставит в очередь новые записи, DDL, изменения идентичностей и ACL, применение
-репликации и обслуживание, меняющее состояние. Чтения продолжаются, но
-холодное открытие, требующее допуска на запись, ждёт освобождения gate.
+задерживает записи, DDL, изменения идентичностей и ACL и применение репликации.
+Очередь записей ограничена: при перегрузке возможен `server_busy`. Фоновое
+обслуживание может пропустить запуск, а запуск backup — получить отказ.
+Чтения продолжаются, но холодное открытие, требующее допуска на запись,
+ждёт освобождения gate.
 На drain и работу writer действует общий дедлайн **590 с** внутри потолка
 **600 с**. При исчерпании бюджета задание сворачивается с `timed_out`,
 если артефакт ещё не опубликован. Синхронный системный вызов нельзя прервать:
@@ -2954,9 +2973,9 @@ owner-private каталогу артефактов:
 Неверная форма даёт атомарный отказ `online_export_invalid_form`. Требуется
 SCRAM-сессия суперюзера. Runner сверяет полномочия суперюзера с текущим
 каталогом и проверяет `Read` и `Manage` обычного `Actor` на включённых базе,
-репозиториях и таблицах — до freeze и повторно под freeze. Для сохранённых
-метаданных `Root` и пространства имён функций проверяется только `Read`,
-не `Manage`; неявные настройки по умолчанию в дамп не записываются.
+репозиториях и таблицах — до freeze и повторно под freeze. Для `root://`, `fn://` и `compiler://`
+достаточно проверки суперюзера; отдельных проверок Read/Manage нет.
+Неявные настройки по умолчанию в дамп не записываются.
 
 **Квитанции и отмена.** `ExportStartReceipt`
 возвращает `export_id`. `ExportStatusReceipt` содержит тот же идентификатор,
@@ -2966,13 +2985,13 @@ SCRAM-сессия суперюзера. Runner сверяет полномоч�
 сессии-владельцу на той же базе. Реестр хранит одно текущее или последнее
 задание до следующего принятого старта. Разрыв соединения, вытеснение сессии
 из реестра сессий (eviction) и остановка сервера сигнализируют отмену.
-Остановка сервера ждёт ОБЕ очереди задания: и фазу подготовки старта
+Остановка сервера ограниченно ждёт обе очереди задания: и фазу подготовки старта
 (слот подготовки занят с момента приёма запроса до резервации в реестре —
 авторизация и прогрев идут под ним), и работающий worker, прежде чем
 сбрасывать репозитории.
 `ExportCancelReceipt` с `cancelled = true` подтверждает сигнал, а не завершение:
-терминальную фазу проверяют через `ExportStatus`. До публикации отмена
-сворачивает задание, освобождает gate и удаляет этап; опубликованный файл
+терминальную фазу проверяют через `ExportStatus`. До входа в окно публикации отмена
+сворачивает задание, освобождает gate и по возможности удаляет этап; опубликованный файл
 не отзывается. При потерянном ответе на старт проверяйте `ExportStatus` в той же
 сессии, не повторяйте `StartExport` вслепую. Устаревший или пустой ответ
 (`Done` прежнего задания, `online_export_not_found`) ничего не решает: старт
@@ -3012,6 +3031,9 @@ export online cancel --yes
 shamir-server shell --profile prod --secret-prompt -- export online start billing --yes
 ```
 
+Коды сервера: на проводе `online_export_invalid_form` и `online_export_invalid_scope`
+становятся `Validation`, `online_export_unsupported` — `UnsupportedOperation`.
+
 | Код | Когда |
 |---|---|
 | `permission_denied` | Не SCRAM-сессия или не суперюзер (проверяется до всего остального). |
@@ -3025,7 +3047,6 @@ shamir-server shell --profile prod --secret-prompt -- export online start billin
 | `online_export_not_found` | У этой сессии на этой базе нет видимого задания (status/cancel). |
 | `online_export_unavailable` | Запуск отключён при настроенном корне либо транспорт не позволяет привязать отмену к соединению. |
 | `server_shutting_down` | Сервер выключается; задание не принимается. |
-| `internal_error` | Невозможная ошибка кодирования ответа; деталей не несёт. |
 
 Для запущенного задания терминальные причины в статусе — замкнутый набор:
 `timed_out` (исчерпан бюджет времени), `unsupported_content`, `io` (ошибка I/O),
@@ -3051,28 +3072,19 @@ shamir-server shell --profile prod --secret-prompt -- export online start billin
 
 ## 9. Capacity planning
 
-Оценки ниже выведены из структур в коде, а не измерены — сверяй с `/metrics` своей инсталляции (источник: `docs/dev-artifacts/ops/CAPACITY_PLANNING.md`, частично устарел). Кратко:
+Измеряйте память процесса, сессий и соединений и задержки на своей нагрузке.
+Фиксированной оценки на сессию или соединение нет (см.
+`docs/dev-artifacts/ops/CAPACITY_PLANNING.md`).
 
 | Подсистема | Память |
 |---|---|
-| Idle процесс | ~50 MB |
-| Активная сессия | ~2 KB |
-| Активное соединение | ~8 KB |
 | Argon2id KDF working set (гейт создания пользователей, сервер) | `argon2_concurrent_max × kdf_defaults.memory_kb` КиБ до накладных расходов. Без явного лимита при параметрах базового профиля это 6 × 128 МиБ = 768 МиБ при `MemoryMax=4G` в поставляемом unit. Явное значение сохраняется. Это не гарантия, что RSS уложится в лимит службы. Пароли и task state ожидающих допущенных задач, стеки потоков-ожидателей, память процесса, bootstrap и bootstrap-token rotation, outbound SCRAM фолловера и SQL `argon2id` учитываются отдельно. |
-| Steady-state | `50 MB + sessions × 2 KB + connections × 8 KB` |
 
-10 000 сессий → ~134 MB.
-
-| Операция | CPU |
-|---|---|
-| Argon2id KDF (сервер, только создание пользователей) | Зависит от `kdf_defaults` и оборудования |
-| TLS handshake | ~5 ms |
-| Post-auth request | ~20 µs |
-| Batch query (cold) | ~1 ms / query |
+Время Argon2id при создании пользователя зависит от `kdf_defaults` и оборудования.
 
 ## 10. Prometheus + Grafana
 
-`deploy/README.md` содержит готовую конфигурацию Prometheus:
+Пример из `deploy/README.md` для локального Prometheus (адрес заменён):
 
 ```yaml
 scrape_configs:
@@ -3100,7 +3112,7 @@ scrape_configs:
 | ShamirVisibilityReopenRequired | `shamir_gate_requires_reopen == 1` | 1m | critical | Состояние держится до повторного открытия репозитория, всё это время записи отклоняются. |
 | ShamirVisibilityReadWaitTimeouts | любое увеличение за 15m | 1m | warning | Таймауты чтения видимости не ожидаются в штатном режиме. |
 | ShamirVisibilityReconciliationLoop | `>5` pending_timeout за 15m | 10m | warning | Порог отделяет повторяющиеся ошибки reconciliation от одиночного сбоя. |
-| ShamirAuthenticationAnomaly | `>1` отказа/с за 5m | 5m | warning | Выявляет устойчивый поток ошибок, не единичную ошибку пользователя. |
+| ShamirAuthenticationAnomaly | `>1` отказа/с за 5m (`bad_proof` или `locked_out` по отдельности) | 5m | warning | Выявляет устойчивый поток ошибок, не единичную ошибку пользователя. |
 | ShamirReplicationIdentityMismatch | счётчик `>0` с запуска сервера | 1m | critical | После первого несовпадения подписка останавливается, второго прироста не будет. |
 | ShamirArgon2Refusals | rate `>0`/с | 5m | warning | Устойчивые отказы admission заметны без тревоги на краткий отказ. |
 | ShamirConnectionSaturation | любое увеличение за 5m | 2m | warning | Фактический отказ подключения подтверждает насыщение лимита; короткий for помогает быстро реагировать. |
@@ -3108,13 +3120,13 @@ scrape_configs:
 | ShamirResponseBudgetWaiters | waiters `>0` | 5m | warning | Ожидание должно быть устойчивым, чтобы исключить краткий contention. |
 | ShamirResponseBudgetNearCap | used/cap `>90%` | 5m | warning | Запас менее 10% — ранний сигнал давления до явного ожидания. |
 | ShamirActiveRequestsGrowth | `>100` запросов и рост `>0.1`/с | 10m | warning | Сочетает существенный абсолютный уровень и длительный рост, исключая небольшой всплеск. |
-| ShamirDown | `up{job="shamir-db"} == 0` | 2m | critical | Сервер не отвечает. Имя job должно совпадать с вашей конфигурацией scrape. |
+| ShamirDown | `up{job="shamir-db"} == 0` | 2m | critical | Scrape не удался. Имя job должно совпадать с вашей конфигурацией scrape. |
 | ShamirWalSyncErrors | любое увеличение за 15m | 1m | critical | Ошибка fsync журнала ставит под угрозу подтверждённые записи. |
 | ShamirJournalRetentionRefusals | любое увеличение за 15m | 1m | critical | Записи уже отклоняются. |
 | ShamirJournalCheckpointFailures | любое увеличение за 30m | 1m | warning | Сегменты журнала остаются на диске. |
 | ShamirDegradedIndexes | `>0` | 10m | warning | Запросы идут просмотром таблицы. |
 | ShamirReplicationStreamDown | состояние `backing_off` или `stopped` | 5m | warning | При обрыве связи отставание не растёт, поэтому виден только поток. |
-| ShamirReplicationResyncRequired | счётчик `>0` с запуска сервера | 1m | critical | Подписка в карантине до повторной загрузки. |
+| ShamirReplicationResyncRequired | счётчик `>0` с запуска сервера | 1m | critical | Счётчик не показывает, снят ли карантин. Проверьте подписку. |
 | ShamirAuditEventsLost | любое увеличение за 15m | 1m | critical | После отказа хранилища audit-log не пишется до перезапуска; проверить место и ошибки append. |
 | ShamirPerAddressConnectionLimit | любое увеличение за 5m | 2m | warning | Прокси/NAT делят адрес; проверить `max_active_connections_per_ip`. |
 
@@ -3149,23 +3161,24 @@ replication: {
   до перезапуска.
 - Пароль лежит в файле открытым текстом: ограничьте права на файл.
 
-## Настройки вне файла и постоянные значения
+## Дополнительные настройки и постоянные значения
 
 - `security.tx.max_tx_bytes` — предел данных одной интерактивной транзакции,
   по умолчанию 64 МиБ.
 - `listeners[].kdf_override` — параметры KDF одного listener'а вместо
   `kdf_defaults`.
 - Переменные окружения: `SHAMIR_PASSWORD` (пароль `access-tree --connect`),
-  `SHAMIR_WASM_NO_POOL=1` (без пула памяти WASM),
+  `SHAMIR_WASM_NO_POOL` (любое значение отключает пул памяти WASM),
   `SHAMIR_VECTOR_SNAPSHOT_DELTA_THRESHOLD` (порог снимка векторного индекса;
-  по умолчанию большее из 10000 изменений и 5 % живых векторов, заданное
-  значение берётся как есть).
+  по умолчанию большее из 10000 изменений и 5 % живых векторов, положительное
+  значение u64 заменяет порог, ноль и неверные значения игнорируются).
 - Не настраивается: простой интерактивной транзакции 30 секунд.
 
 ## Что важно знать уже сейчас (дозированно)
 
-* **Один бинарник — все платформы.** `service install` генерирует
-  платформенный юнит автоматически. Не нужен отдельный пакет.
+* **Установка службы.** `service install` использует текущий бинарник:
+  systemd на Linux, launchd на macOS, rc.d на FreeBSD, NetBSD, OpenBSD и
+  DragonFly, служба на Windows. На остальных платформах команда отказывает.
 * **Observability включена по умолчанию** на `127.0.0.1:9090` (loopback).
   Отключается только явным `addr: ""`; публичный адрес требует
   `allow_public_metrics: true` и внешней аутентификации.
@@ -3176,26 +3189,26 @@ replication: {
   drain, W = allocation high-water и сохранённого J. При следующем старте
   cold reconciliation восстанавливает выводимые v3 journal events из
   сохранившегося WAL; совпадающие события остаются без изменений,
-  несовпадающие bytes и любые I/O/decode ошибки запрещают open. v3 entries
+  для старого события без идентификаторов инкарнаций таблиц сравнение идёт
+  без них. Несовпадение или ошибка чтения/декодирования запрещает open. v3 entries
   с event header, из которых не выводится событие, gap не создают. Для
   неизвестных legacy entries или версий с отсутствующими evidence может
   остаться минимальный консервативный gap; уже существующие gap не
   очищаются. Journal и recovery floor flush'ятся до продвижения J к H, а J
   сохраняется до serving. Поэтому сам unclean shutdown не означает
-  replication gap или reseed; OS reclaim'ает сокеты.
-  «Graceful shutdown — bounded» не следует понимать как исчерпывающее доказательство гонок остановки: конкретное поведенческое тестовое покрытие не доказывает все варианты гонок с уже выполняющимися задачами или все случаи сбоя обнаружения освобождения ресурсов.
+  replication gap или reseed. Дедлайн не гарантирует завершения всех задач
+  или немедленного освобождения сокетов.
 * **Single-instance guard.** Файловая блокировка (`fs4`) на `data_dir`.
   Два процесса на одних данных → второй не стартует.
-* **Logging — non-blocking.** Никогда не блокирует горячий путь. Overflow
+* **Logging — non-blocking.** Для stdout переполнение очереди
   — lossy (лучше потерять лог, чем запрос).
 
 ## Schema rules: what is stored
 
-A rule is stored as it was sent, or refused with `bad_schema` before anything
-changes. This holds for `set_table_schema`, `add_schema_rule`, the `schema` of
-`create_table`, every client and the shell. What the server accepts, it
-enforces; a rule it could not enforce is refused. The message names the field
-and the constraint; over the network only the `Validation` fault code arrives.
+For `set_table_schema`, `add_schema_rule` and the `schema` of `create_table`,
+the server checks new rules before applying them. A constraint that does not
+fit the field type gives `bad_schema` with the field and constraint (on the
+wire: `Validation`). Clients and the shell can reject invalid input earlier.
 
 A constraint is accepted on these types only (`required`, `nullable` and
 `default` on every type):
@@ -3203,7 +3216,7 @@ A constraint is accepted on these types only (`required`, `nullable` and
 | Constraint | Types |
 |---|---|
 | `min`, `max` | `int`, `f64`, `any` |
-| `len`, `min_len`, `max_len` | `string`, `list`, `map`, `set`, `any` |
+| `len`, `min_len`, `max_len` | `string`, `list`, `map`, `any` |
 | `unsigned`, `auto_now`, `auto_now_add` | `int`, `any` |
 | `array_of` | `list` |
 | `format` (`email`, `url`, `uuid`, `date`) | `string`, `any` |
@@ -3213,19 +3226,22 @@ A constraint is accepted on these types only (`required`, `nullable` and
 * A path, nested ones too, takes the constraints of its `type`. A union of types
   has no form: use `any`. Under `any` a constraint judges the values of its kind:
   `min` / `max` numbers (big integers included), lengths strings and containers,
-  `unsigned` integers. `format` refuses every value that is not a string.
+  `unsigned` integers. Missing fields are checked for `required`, nulls for
+  `nullable`. Only present, non-null values reach `format` and `scalar`.
+  `format` refuses non-strings.
 * A string has `min_len` / `max_len`; `min` / `max` on it are refused.
-* `scalar` calls a registered function per write; an unknown name refuses every
-  value.
-* `compare` refuses a value it cannot order against the other field: another
-  kind, a list or a map. An absent field is not compared.
+* `scalar` calls a registered function on the value. An unknown name or a
+  result other than `true` fails validation.
+* `compare` refuses a value it cannot order against the other field: an incompatible
+  kind, a list or a map. Integers and floats can be compared. An absent field
+  is not compared.
 * The types `dec` and `set`, also as `array_of`, are refused: a record holds
   neither (a decimal is stored as a string, a set as a list), so such a rule
   could only refuse every value but null. Keep a decimal as a string or as a
   scaled `int`, a set as a `list`.
 
 * `one_of` takes literals: null, booleans, integers up to `u64`, floats,
-  strings, binary, lists and maps, nested freely. A map member is compared key
+  strings, binary, lists and maps (shell literal depth up to 32). A map member is compared key
   by key, and its keys are field names: on the wire their field ids, in
   `shamir-client-ts` (`oneOf([{ kind: 'a' }])`) and the shell
   (`"one_of": [{"kind": "a"}]`) names. `shamir-client-ts` refuses a `Date`,
@@ -3235,7 +3251,9 @@ A constraint is accepted on these types only (`required`, `nullable` and
   its number of arguments, over scalar literals or other such calls. `$param`
   (a parameter lives in one request), `$expr` (not evaluated on a write),
   `$ref`, `$query`, `$cond` and a list holding an expression are refused.
-  A default applies to a top-level field.
+  A default fills a missing top-level field on insert, not an explicit null;
+  an insert with `on_conflict` stores the record as sent, without defaults.
+  If a computed default fails, the server logs a warning and skips it.
 * `min` and `max` are signed 64-bit integers or floats, not NaN. A bound holds
   whether the value is an integer or a float.
 * `compare.other` and `foreign_key.ref_field` name fields of the repository.
@@ -3245,20 +3263,24 @@ null, and a `default` without a stored form was dropped. The server does not
 change stored rules. At start it logs a warning naming the table and the field
 for every rule whose `one_of` holds null, and for every rule with a constraint,
 `one_of` or `default` it would refuse now, with the reason. Such a rule keeps
-working as before: a constraint that did not fit its type stays without effect,
-an empty `one_of` allows any value, a `$param` or `$expr` default is not applied.
+working as before: bounds and lengths that did not fit the type stay without
+effect, while `one_of` is compared whatever the type is, and a `format` on a
+field that is not a string refuses every value that is present; an empty
+`one_of` allows any value, a `$param` or `$expr` default is not applied.
 Two things are judged now that were skipped before: bounds on a big integer in
 an `any` field, and `compare` where either value is a big integer, a list or a
 map (except on a `list`, `map` or `set` field). Read the rule with
-`get_table_schema` and set it again. A null in `one_of` refuses every map now:
+`get_table_schema` and set it again. A null in `one_of` matches no map:
 set the rule again if a map was meant; a resumed migration that names the maps
 stores them.
 
 * A migration journaled before the upgrade resumes with such rules. A new one is
   refused before anything is journaled; so is an old migration file applied to a
   database that has not run it.
-* A replica takes the schema of its source as it is and names such rules when it
-  restarts. A restored copy behaves as the upgraded server does.
+* A replication seed carries the source schema, but its export refuses rules with
+  `foreign_key`, `references`, `default`, `transform`, `scalar`, `auto_now` or
+  `auto_now_add`. At restart the replica reports the rules of an earlier version,
+  as does a physically restored copy.
 * A logical import refuses an artifact that carries any schema.
 
 A stored `dec` or `set` rule is reported the same way and keeps refusing every
@@ -3272,13 +3294,16 @@ result, stored procedure writes, cascades, logical import and replication.
 Filters, `ORDER BY`, indexes and `unique` read it as that number. A schema type
 `int` means a signed 64-bit integer and refuses it; use `any`.
 
-A literal in an operand position (a filter, a `for_each` list, a `$fn`
-argument, a `$cond` branch, a schema `default`) has no unsigned form: the
-builders send it as a decimal string (`lit_u64`, `litU64`), and a shell filter
-takes it as a string. A filter compares that string with a stored number by
-value. A write that takes such a literal stores a string. TypeScript `litU64`
-in a written value stores the number; outside filters and written values it is
-refused.
+An operand literal has no unsigned form. Rust `lit_u64` sends decimal text;
+quote the digits in shell filters (an unquoted integer this large is refused).
+A comparison with a stored large integer uses the numeric value of the text.
+Writing the text stores a string.
+
+In TypeScript pass a `bigint`, not an unsafe `number`. A direct record write
+stores `litU64` as a number. Inside a comparison it becomes decimal text,
+even in a nested `$fn` argument or `$cond` branch. Outside comparisons an
+oversized operand literal is refused, for example in a `for_each` list or a
+schema `default`.
 
 A filter whose bound is such a string can use a sorted index; it answers what a
 scan would.
@@ -3293,8 +3318,10 @@ scan would.
   the string and the number for two different values, so a unique column may
   already hold both.
 * To find the strings, filter the field by the pattern `^[0-9]{19,20}$`
-  (`regex` in the builders and the shell). Numbers match no pattern. Then write
-  each value back as a number with `update`.
+  (`regex` in the builders and the shell). Numbers match no pattern.
+  Check each match: keep intentional strings and values
+  outside 9223372036854775808–18446744073709551615. Check for an existing
+  numeric key, then use `update` by row id with a numeric value.
 * A sorted index built before the upgrade has no entry for the numbers it
   skipped. If a column holds integers above `i64::MAX`, drop its sorted index
   and create it again.
@@ -3304,7 +3331,7 @@ parameter or schema value is a scalar, a `Uint8Array`, an array or a plain
 object. A `Date`, `Map`, `Set`, another built-in, an object with `toJSON` or a
 class instance without own members is refused before anything is sent; convert
 it first (`date.toISOString()`, `Object.fromEntries(map)`, `[...set]`,
-`value.toJSON()`). A class instance with own members is sent as those members.
+`value.toJSON()`). A class instance with enumerable own string keys is sent as those members.
 The Rust client takes typed values, and the shell takes JSON.
 
 ## Application schema migrations (Rust client)
