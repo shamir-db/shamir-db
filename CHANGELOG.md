@@ -63,6 +63,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   failure also names the partial snapshot it could not remove.
 - Backup on Windows: the snapshot and the destination directories the server creates
   admit only their owner, as on Unix; directories that already exist keep their rights.
+- Rust and TypeScript schema-migration clients retry the verified applied head once per explicit apply call while durable fence release is pending. Planning and matching unknown-outcome resolution remain read-only and report the pending release.
 - Node binding: a batch reply with a skipped result carrying the
   `visibility_dependency_pending` marker on an unplanned slot failed with an
   encoding error instead of reaching the caller.

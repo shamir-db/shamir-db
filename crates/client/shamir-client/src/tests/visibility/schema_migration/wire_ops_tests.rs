@@ -49,6 +49,8 @@ macro_rules! script_peer {
     }};
 }
 
+mod applied_head_tests;
+
 /// Happy path: explicit status, status then plan (predecessor guard),
 /// status then apply — each call's typed request is decoded from the real
 /// frame and each typed outcome decoded from the real response record.
