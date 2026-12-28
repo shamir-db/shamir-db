@@ -133,3 +133,14 @@ async fn a_child_and_its_parent_may_come_in_one_transaction() {
     commit_interactive_tx(&core, tx).await.unwrap();
     assert_eq!(tables.column("child", "ref").await, [Some(20)]);
 }
+
+/// With the task's budget spent, tokio resources answer "later" until the task
+/// yields: a fixture that blocks the only worker on one of them never returns.
+#[tokio::test]
+async fn a_fixture_builds_when_the_task_budget_is_spent() {
+    while tokio::task::coop::has_budget_remaining() {
+        tokio::task::consume_budget().await;
+    }
+    let tables = parent_and_child_tables(false).await;
+    assert_eq!(tables.column("parent", "k").await, [Some(10)]);
+}
