@@ -3569,10 +3569,11 @@ remains.
 
 ### Lost response: resolve, never resend
 
-The server maps its internal `limits` refusal to `validation`. The client
-returns `MigrationError::Server`, not `UnknownOutcome`. Transport errors,
-timeouts, `result_too_large`, or a mismatched echo after an apply was sent
-return `MigrationError::UnknownOutcome`; a local `AttemptDoesNotMatchSet` is
+After an apply was sent, a transport error, a timeout, a mismatched echo and
+every fault that may follow the run return `MigrationError::UnknownOutcome`:
+`internal`, `timeout`, `result_too_large`, `validation` (it also carries limits
+met during the run), `wal_durability`, `wal_outcome_unknown`,
+`wal_requires_reopen` and a code the client does not know. A local `AttemptDoesNotMatchSet` is
 returned when resolving an attempt that does not match the set. The opaque
 `UnknownApply` token binds the database, target identity and exact id / ordinal /
 canonical checksum of the in-flight body. `InDoubt` matches id and ordinal only;
