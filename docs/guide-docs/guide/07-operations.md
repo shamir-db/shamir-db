@@ -780,9 +780,8 @@ resync-required counters).
 
 В текущем exporter все durability series имеют **только labels `db` и `repo`**.
 Источники принадлежат конкретному repo и его WAL; clones разделяют одно
-состояние. `shamir_wal_effective_commit` сохраняет configured tier
-(0 buffered, 1 synced), несмотря на историческое имя: Mem WAL игнорирует
-configured Synced и использует effective Buffered без sync demands.
+состояние. `shamir_wal_effective_commit` показывает действующий режим
+(0 buffered, 1 synced): у Mem WAL он всегда 0, даже если настроен `synced`.
 `shamir_replication_serve` (0 durable, 1 completed_reseed — effective mode
 репозитория) и
 `shamir_wal_backend_mem` (1 для initialized Mem WAL, 0 для
@@ -941,7 +940,7 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime_seconds, bound_addrs
 | `shamir_active_transactions` | gauge | нет | Открытые интерактивные транзакции | кратковременно ненулевое | Проверить незавершённые транзакции |
 | `shamir_active_cursors` | gauge | нет | Открытые курсоры | по числу активных чтений | Проверить закрытие курсоров |
 | `shamir_log_lines_lost_total` | counter | нет | Строки журнала, отброшенные из-за переполнения или сбоя приёмника | прирост 0 | Проверить диск и скорость приёмника, понизить уровень логирования |
-| `shutdown_unclean_total` | counter | нет | Нештатные отчёты об остановке сервера (при `serve` счётчик обновляется уже после остановки локального `/metrics`) | прирост 0 | Проверить ошибки shutdown, flush и deadline |
+| `shutdown_unclean_total` | counter | нет | Нештатные отчёты об остановке сервера (при `serve` счётчик растёт уже после остановки `/metrics`, поэтому Prometheus его не увидит) | прирост 0 | Следить за кодом выхода процесса и ошибкой остановки в журнале |
 
 #### Аутентификация
 
@@ -1023,7 +1022,7 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime_seconds, bound_addrs
 | `shamir_wal_fsync_seconds_bucket{db,repo,le}` | gauge, кумулятивный bucket | `db,repo,le` | Раунды sync-worker в секундах | обычно субмиллисекундные | Проверить storage latency |
 | `shamir_wal_fsync_seconds_count{db,repo}` | counter | `db,repo` | Число раундов sync-worker | по активности WAL | Сверить с write rate |
 | `shamir_wal_fsync_seconds_sum{db,repo}` | gauge | `db,repo` | Сумма длительностей fsync, секунды | соразмерно count | Проверить среднее и storage |
-| `shamir_wal_effective_commit{db,repo}` | gauge | `db,repo` | Настроенный режим: 0 buffered, 1 synced. Для Mem фактически buffered даже при 1 | заданная конфигурация | Проверить режим commit |
+| `shamir_wal_effective_commit{db,repo}` | gauge | `db,repo` | Действующий режим: 0 buffered, 1 synced; для Mem всегда 0 | заданная конфигурация | Проверить режим commit |
 | `shamir_replication_serve{db,repo}` | gauge | `db,repo` | Режим выдачи репликации: 1 — CompletedReseed | 0 — durable | Сверить режим репликации |
 | `shamir_wal_backend_mem{db,repo}` | gauge | `db,repo` | WAL in-memory: 1 да, 0 нет/не инициализирован | ожидаемый backend | Проверить backend |
 | `shamir_wal_synced_lag_versions{db,repo}` | gauge | `db,repo` | Непокрытый span W−R | 0 | Проверить sync/recoverability |
@@ -1110,7 +1109,8 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime_seconds, bound_addrs
 | `shamir_interner_process_max_names` | gauge | нет | Настроенный процессный лимит на число имён | константа конфигурации | При приближении `_names` к лимиту расширять квоту |
 | `shamir_interner_process_max_bytes` | gauge | нет | Настроенный процессный лимит на логические байты имён | константа конфигурации | При приближении `_logical_bytes` к лимиту расширять квоту |
 | `shamir_interner_process_rejected_total` | counter | нет | Отказы добавления имён по процессному бюджету | 0 | Рост — исчерпание словаря; проверить `_max_*` и генерацию имён |
-| `shamir_export_tables_truncated{db,repo}` | gauge | `db,repo`, значение 0/1 | В конфигурации больше 64 таблиц; не показывает отсечение индексов | 0 | Проверять `(other)` и при 0 |
+| `shamir_export_tables_truncated{db,repo}` | gauge | `db,repo`, значение 0/1 | 1, если индексов больше 32 и остальные сложены в `(other)` | 0 | При 1 смотреть агрегат `(other)` |
+| `shamir_export_tables_skipped{db,repo}` | gauge | `db,repo` | Таблицы без замеров индексов: ещё не открыты после запуска или их не удалось прочитать | уменьшается по мере обращений к таблицам | Не убывает у используемых таблиц — проверить их `doctor` |
 | `shamir_export_tables_known{db,repo}` | gauge | `db,repo` | Число таблиц в конфигурации репозитория | по конфигурации | Сверить с каталогом и проверить свежесть снимка |
 
 При каждом scrape сервер перебирает все таблицы из конфигурации открытого репозитория и может открыть ещё не загруженные. Это требует времени, памяти и дискового ввода-вывода. Лимит в 32 именованных индекса ограничивает число рядов в снимке, но не объём обхода. Если хотя бы одну таблицу не удалось открыть, сервер пропускает весь снимок индексов и интернера этого репозитория; прежние значения могут остаться в `/metrics`.
@@ -1232,7 +1232,7 @@ backlog на truncate, проверить фоновую очистку сегм
 `shamir_interner_high_water{db,repo}` — gauge персистентного high-water mark
 интернера; значение монотонно почти не убывает.
 
-`shamir_export_tables_known{db,repo}` — число настроенных таблиц. `shamir_export_tables_truncated{db,repo}` равно 1, если их больше 64, иначе 0. По этим gauge нельзя определить, сколько индексов попало в `(other)`.
+`shamir_export_tables_known{db,repo}` — число таблиц репозитория. Замер не открывает таблицы: те, к которым после запуска ещё не обращались, и те, что не удалось прочитать, считает `shamir_export_tables_skipped{db,repo}`, остальные показываются как обычно. `shamir_export_tables_truncated{db,repo}` равно 1, когда индексов больше 32 и лишние сложены в строку `(other)`; сколько их, она не говорит.
 
 Семейство `shamir_interner_process_*` — немаркированные процессные gauge,
 читаемые при каждом scrape отдельными атомарными чтениями из `process_interner_budget().usage()`

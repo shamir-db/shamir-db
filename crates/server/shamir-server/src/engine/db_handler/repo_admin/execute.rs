@@ -704,15 +704,6 @@ impl ShamirDbHandler {
 
         // Fixed cancellation error remains a fixed-limit exception, but its
         // bytes are covered by the pre-execution allowance above.
-        //
-        // OWNER DECISION PENDING (FK-PROD-FOLLOWUP): the 14-code `WireFault`
-        // namespace has no `Cancelled` code, so `db_fault_label` can never
-        // yield the legacy "cancelled" string — this guard is currently
-        // dead and the abort path below is unreachable until the owner
-        // picks a mapping (an existing code such as
-        // `WireFaultCode::UnsupportedOperation`, or a new namespace entry).
-        // The surrounding structure is kept so the mapping is a one-line
-        // change when decided; do not fold this arm into another branch.
         if matches!(
             &final_response,
             DbResponse::Error { ref fault } if crate::db_handler::db_fault_label(fault) == shamir_query_types::wire::error_code::CANCELLED
