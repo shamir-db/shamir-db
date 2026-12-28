@@ -43,6 +43,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   exhaustively constructible (≈190 in-tree literals).
 
 ### Fixed
+- Execute and TxExecute share response-byte reservations and wire-size accounting; registration rejects ended sessions, and fatal TxExecute errors invalidate staged transaction state under lock (#2778).
 - Node binding: a batch reply with a skipped result carrying the
   `visibility_dependency_pending` marker on an unplanned slot failed with an
   encoding error instead of reaching the caller.

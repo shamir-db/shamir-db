@@ -32,7 +32,13 @@ use shamir_query_builder::query::Query;
 use shamir_query_builder::write::{delete, insert, update};
 use shamir_query_types::batch::{BatchLimits, BatchRequest};
 use shamir_query_types::read::{FieldId, ScopeTable};
+use shamir_query_types::wire::WireFaultCode;
 
+use crate::byte_budget::{
+    run_with_guard_slot, take_stashed_guard, ByteBudget, ByteBudgetGuard, RESPONSE_BUDGET_WAIT,
+    RESULT_BUDGET_FLOOR,
+};
+use crate::db_handler::config::QueryLimitsCap;
 use crate::db_handler::declare_live_scopes;
 use crate::db_handler::handler::TxBudgetSeams;
 use crate::db_handler::handler::{DbResponse, ShamirDbHandler};
@@ -69,6 +75,13 @@ async fn open_db() -> (ShamirDb, Actor) {
 }
 
 async fn fixture(lifetime: Duration) -> (ShamirDbHandler, Session, u64) {
+    fixture_with_budget(lifetime, ByteBudget::unbounded()).await
+}
+
+async fn fixture_with_budget(
+    lifetime: Duration,
+    budget: ByteBudget,
+) -> (ShamirDbHandler, Session, u64) {
     let session = alice_session();
     let (db, owner) = open_db().await;
     let (tx, snapshot, _) = db
@@ -78,7 +91,7 @@ async fn fixture(lifetime: Duration) -> (ShamirDbHandler, Session, u64) {
     let handle = tx.tx_id.0;
     // Freeze before constructing the handle, not after a wall-clock gap.
     tokio::time::pause();
-    let handler = ShamirDbHandler::new(Arc::new(db));
+    let handler = ShamirDbHandler::new(Arc::new(db)).with_byte_budget(budget);
     handler
         .tx_registry
         .register(
@@ -235,10 +248,7 @@ async fn assert_removed(handler: &ShamirDbHandler, session: &Session, handle: u6
     ));
     match execute(handler, session, handle, read(BatchLimits::default())).await {
         DbResponse::Error { fault } => {
-            assert_eq!(
-                fault.code,
-                shamir_query_types::wire::WireFaultCode::TxNotFound
-            )
+            assert_eq!(fault.code, WireFaultCode::TxNotFound)
         }
         other => panic!("removed handle remained executable: {other:?}"),
     }
@@ -303,18 +313,213 @@ where
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-/// Inferred red before this seam: the pre-lock rounded budget allows the read.
+const CAP: usize = 32 * 1024 * 1024;
+const METERED_READS: QueryLimitsCap = QueryLimitsCap {
+    enforce_result_size: true,
+    ..QueryLimitsCap::UNLIMITED
+};
+
+async fn guarded_execute(
+    handler: &ShamirDbHandler,
+    session: &Session,
+    handle: u64,
+    batch: BatchRequest,
+) -> (DbResponse, Option<ByteBudgetGuard>) {
+    run_with_guard_slot(async {
+        let response = execute(handler, session, handle, batch).await;
+        (response, take_stashed_guard())
+    })
+    .await
+}
+
+fn assert_fault(response: DbResponse, expected: WireFaultCode) {
+    match response {
+        DbResponse::Error { fault } => assert_eq!(fault.code, expected),
+        other => panic!("expected {expected:?}, got {other:?}"),
+    }
+}
+
 #[test]
-fn tiny_remaining_lifetime_expires_while_waiting_for_context() {
+fn saturated_response_budget_refuses_tx_read_and_write_without_consuming_tx() {
     on_big_stack(|| async {
-        let lifetime = Duration::from_nanos(123_456_789);
-        let (handler, session, handle) = fixture(lifetime).await;
+        let budget = ByteBudget::new(Some(CAP));
+        let (handler, session, handle) =
+            fixture_with_budget(Duration::from_secs(300), budget.clone()).await;
+        let handler = handler.with_query_limits(METERED_READS);
+        let held = budget.acquire(CAP).await;
+
+        for batch in [read(BatchLimits::default()), write_one(&handler).await] {
+            let mut call = Box::pin(guarded_execute(&handler, &session, handle, batch));
+            poll_fn(|cx| {
+                assert!(call.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            tokio::time::advance(RESPONSE_BUDGET_WAIT).await;
+            let (response, guard) = call.await;
+            assert_fault(response, WireFaultCode::ServerBusy);
+            assert!(guard.is_none());
+            assert_eq!(budget.used(), CAP);
+        }
+        drop(held);
+        assert!(
+            matches!(
+                execute(&handler, &session, handle, read(BatchLimits::default())).await,
+                DbResponse::TxBatch { .. }
+            ),
+            "the transaction remains usable after budget refusal"
+        );
+    });
+}
+
+async fn write_one(handler: &ShamirDbHandler) -> BatchRequest {
+    let (resolver, scope) = repo_scope(handler.db(), "main", &["id", "v"]).await;
+    let mut batch = Batch::new();
+    batch.scopes([scope]);
+    batch
+        .try_insert(
+            "i",
+            insert("items").row(doc! { "id" => 1_i64, "v" => 1_i64 }),
+            resolver.as_ref(),
+        )
+        .expect("insert builds");
+    batch.build()
+}
+
+#[test]
+fn tx_reply_reservation_is_released_on_success_and_encoded_limit_error() {
+    on_big_stack(|| async {
+        let budget = ByteBudget::new(Some(CAP));
+        let (handler, session, handle) =
+            fixture_with_budget(Duration::from_secs(300), budget.clone()).await;
+        let handler = handler.with_query_limits(METERED_READS);
+        let (response, guard) =
+            guarded_execute(&handler, &session, handle, read(BatchLimits::default())).await;
+        assert!(matches!(response, DbResponse::TxBatch { .. }));
+        let guard = guard.expect("successful TxExecute must retain reply reservation");
+        assert!(budget.used() > 0);
+        drop(guard);
+        assert_eq!(budget.used(), 0, "writer completion releases bytes");
+
+        // Bypass engine accounting so only the encoded envelope trips the cap.
+        let handler = handler.with_query_limits(QueryLimitsCap::UNLIMITED);
+        let limited = BatchLimits {
+            max_result_size: 1,
+            ..BatchLimits::default()
+        };
+        let (response, guard) = guarded_execute(&handler, &session, handle, read(limited)).await;
+        assert_fault(response, WireFaultCode::ResultTooLarge);
+        assert!(guard.is_none());
+        assert_eq!(budget.used(), 0);
+        assert_removed(&handler, &session, handle).await;
+    });
+}
+
+#[test]
+fn tx_write_hands_reply_guard_back_from_mutation_worker() {
+    on_big_stack(|| async {
+        let budget = ByteBudget::new(Some(CAP));
+        let (handler, session, handle) =
+            fixture_with_budget(Duration::from_secs(300), budget.clone()).await;
+        let handler = handler.with_query_limits(METERED_READS);
+        let batch = write_one(&handler).await;
+        let (response, guard) = guarded_execute(&handler, &session, handle, batch).await;
+        assert!(
+            matches!(response, DbResponse::TxBatch { .. }),
+            "{response:?}"
+        );
+        let guard = guard.expect("mutation worker must hand off the reply reservation");
+        assert!(guard.bytes_reserved() > 0);
+        assert_eq!(budget.used(), guard.bytes_reserved());
+        drop(guard);
+        assert_eq!(budget.used(), 0);
+    });
+}
+
+#[test]
+fn competing_budget_refuses_tx_read_growth_without_consuming_tx() {
+    on_big_stack(|| async {
+        let budget = ByteBudget::new(Some(CAP));
+        let (handler, session, handle, _, _) =
+            seeded_fixture(Duration::from_secs(300), 8192, StatementPause::new()).await;
+        let handler = handler
+            .with_query_limits(METERED_READS)
+            .with_byte_budget(budget.clone());
+        let mut batch = Batch::new();
+        batch
+            .try_query("large", Query::from("items").limit(8192))
+            .expect("large read registers");
+        let batch = batch.build();
+
+        // Leave exactly the upfront read reservation available, but no growth.
+        let held = budget.acquire(CAP - RESULT_BUDGET_FLOOR).await;
+        let (response, guard) = guarded_execute(&handler, &session, handle, batch.clone()).await;
+        assert_fault(response, WireFaultCode::ServerBusy);
+        assert!(guard.is_none());
+        assert_eq!(budget.used(), CAP - RESULT_BUDGET_FLOOR);
+        drop(held);
+
+        // The same read must actually need growth and succeed without contention.
+        let (response, guard) = guarded_execute(&handler, &session, handle, batch).await;
+        assert!(matches!(response, DbResponse::TxBatch { .. }));
+        let guard = guard.expect("large reply reservation");
+        assert!(guard.bytes_reserved() > RESULT_BUDGET_FLOOR);
+        drop(guard);
+        assert_eq!(budget.used(), 0);
+    });
+}
+
+#[test]
+fn dropped_tx_execute_waiter_releases_reservation_and_preserves_transaction() {
+    on_big_stack(|| async {
+        let budget = ByteBudget::new(Some(CAP));
+        let (handler, session, handle) =
+            fixture_with_budget(Duration::from_secs(300), budget.clone()).await;
+        let handler = handler.with_query_limits(METERED_READS);
         let it = handler
             .tx_registry
             .get_owned(handle, &session.session_id)
             .expect("registered handle");
         let guard = it.ctx().lock().await;
-        let mut call = Box::pin(execute(
+        let mut call = Box::pin(guarded_execute(
+            &handler,
+            &session,
+            handle,
+            read(BatchLimits::default()),
+        ));
+        poll_fn(|cx| {
+            assert!(call.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(budget.used(), RESULT_BUDGET_FLOOR);
+        drop(call);
+        assert_eq!(budget.used(), 0);
+        drop(guard);
+        drop(it);
+        assert!(
+            matches!(
+                execute(&handler, &session, handle, read(BatchLimits::default())).await,
+                DbResponse::TxBatch { .. }
+            ),
+            "disconnect while waiting preserves the transaction"
+        );
+    });
+}
+
+#[test]
+fn tiny_remaining_lifetime_expires_while_waiting_for_context() {
+    on_big_stack(|| async {
+        let lifetime = Duration::from_nanos(123_456_789);
+        let budget = ByteBudget::new(Some(CAP));
+        let (handler, session, handle) = fixture_with_budget(lifetime, budget.clone()).await;
+        let handler = handler.with_query_limits(METERED_READS);
+        let it = handler
+            .tx_registry
+            .get_owned(handle, &session.session_id)
+            .expect("registered handle");
+        let guard = it.ctx().lock().await;
+        let mut call = Box::pin(guarded_execute(
             &handler,
             &session,
             handle,
@@ -326,11 +531,15 @@ fn tiny_remaining_lifetime_expires_while_waiting_for_context() {
             Poll::Ready(())
         })
         .await;
+        assert_eq!(budget.used(), RESULT_BUDGET_FLOOR);
         tokio::time::advance(lifetime).await;
         assert!(it.remaining_lifetime().is_zero());
         drop(guard);
         drop(it);
-        match call.await {
+        let (response, reservation) = call.await;
+        assert!(reservation.is_none());
+        assert_eq!(budget.used(), 0);
+        match response {
             DbResponse::Error { fault } => {
                 let (code, _) = crate::db_handler::db_fault_parts(&fault);
                 assert_eq!(code, "timeout")

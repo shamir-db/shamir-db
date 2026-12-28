@@ -1,10 +1,15 @@
 use shamir_connect::server::session::Session;
 use shamir_db::query::batch::{BatchError, BatchOp, BatchRequest};
 use shamir_query_types::batch::{BatchTreeVisitor, IsolationLevel, VisibilityWait};
+use shamir_query_types::wire::WireFaultCode;
 use shamir_types::access::{Action, ResourcePath};
 use shamir_types::core::own_frame::on_heap;
 use std::sync::Arc;
 
+use crate::byte_budget::{
+    run_with_guard_slot, stash_guard, stash_serialized_response, take_stashed_guard,
+    take_stashed_serialized_response,
+};
 use crate::tx_registry::{InteractiveTx, TxAbortRelease, TxRegistryError};
 
 use super::activity::server_busy_response;
@@ -13,7 +18,7 @@ use super::handler::{
     abandon_with_session, DbResponse, DisconnectCancel, ParkedCommitCleanup, ShamirDbHandler,
     INTERACTIVE_TX_MAX_LIFETIME,
 };
-use super::scope_fence;
+use super::{scope_fence, subscribe_handler};
 
 use crate::db_handler::config::NodeMode;
 
@@ -405,21 +410,6 @@ impl ShamirDbHandler {
         }
         let batch = scope_fence::with_control_fences(&batch, None).unwrap_or(batch);
 
-        // Take admission after preflight and before acquiring the tx context.
-        // Share the leaf classification with stateless Execute, not its
-        // backup-control exemption: TxExecute previously enrolled CancelBackup.
-        // Commit takes its own admission when staged writes land.
-        let writes = BatchTreeVisitor::new(&batch.queries)
-            .any(|visit| super::execute::op_needs_maintenance_admission(&visit.entry.op));
-        let admission = if writes {
-            match self.admit_write().await {
-                Ok(admission) => Some(admission),
-                Err(()) => return server_busy_response(),
-            }
-        } else {
-            None
-        };
-
         // R4b-1 — in-flight registration, one insert + one RAII removal
         // (the guard owns the entry AND the per-session request slot),
         // after every cheap gate (visibility, admin/auth, HMAC) and
@@ -437,6 +427,32 @@ impl ShamirDbHandler {
         ) {
             Ok(guard) => guard,
             Err(()) => return server_busy_response(),
+        };
+
+        let cancel = Arc::clone(_in_flight.cancel_handle());
+        abandon_with_session(&cancel, self.session_store.as_ref(), session);
+        // Never wait for reply capacity while holding admission or a tx lease.
+        let (mut budget, growth) = match self.reserve_batch_reply(session, &batch, &cancel).await {
+            Ok(reservation) => reservation,
+            Err(refusal) => return refusal,
+        };
+        let size_cap = batch
+            .limits
+            .max_result_size
+            .min(self.query_limits.max_result_size_bytes);
+
+        // Share the leaf classification with stateless Execute, not its
+        // backup-control exemption: TxExecute previously enrolled CancelBackup.
+        // Commit takes its own admission when staged writes land.
+        let writes = BatchTreeVisitor::new(&batch.queries)
+            .any(|visit| super::execute::op_needs_maintenance_admission(&visit.entry.op));
+        let admission = if writes {
+            match self.admit_write().await {
+                Ok(admission) => Some(admission),
+                Err(()) => return server_busy_response(),
+            }
+        } else {
+            None
         };
 
         // Identity-checked stale-failure removals below: `remove_owned`
@@ -510,8 +526,6 @@ impl ShamirDbHandler {
             return crate::db_handler::db_error_response("tx_wrong_repo", reason);
         }
 
-        let cancel = Arc::clone(_in_flight.cancel_handle());
-        abandon_with_session(&cancel, self.session_store.as_ref(), session);
         let engine_cancel = Arc::clone(&cancel);
         let repo_observer = self
             .audit
@@ -523,71 +537,86 @@ impl ShamirDbHandler {
         let max_tx_bytes = self.tx_limits.max_tx_bytes;
         let execute = async move {
             let (_admission, _in_flight, _lease) = (admission, _in_flight, _lease);
-            let exec = {
-                let mut guard = it.ctx().lock().await;
-                match guard.as_mut() {
-                    Some(tx) => {
-                        // Writes by condition stop collecting rows at this size.
-                        tx.set_staged_limit(max_tx_bytes);
-                        let r = on_heap(|| {
-                            db.tx_execute_with_options(
-                                actor,
-                                it.db(),
-                                &batch,
-                                tx,
-                                shamir_db::TxExecOptions {
-                                    policy,
-                                    deadline_cap: Some(it.remaining_lifetime()),
-                                    repo_admin_observer: repo_observer,
-                                    cancel: Some(engine_cancel),
-                                },
-                            )
-                        })
-                        .await;
-                        // Measure staged size INSIDE the same lock as the engine call.
-                        r.map(|resp| (resp, guard.as_ref().map_or(0, |tx| tx.staged_bytes())))
-                    }
-                    None => {
-                        return crate::db_handler::db_error_response(
-                            "tx_not_found",
-                            format!("no open transaction for handle {}", tx_handle),
-                        );
-                    }
-                }
+            let mut guard = it.ctx().lock().await;
+            let Some(tx) = guard.as_mut() else {
+                return crate::db_handler::db_error_response(
+                    "tx_not_found",
+                    format!("no open transaction for handle {}", tx_handle),
+                );
             };
-            match exec {
-                Ok((response, staged_bytes)) => {
+            let remaining = it.remaining_lifetime();
+            let exec = if engine_cancel.is_abandoned() {
+                Err(BatchError::Cancelled)
+            } else if remaining.is_zero() {
+                Err(BatchError::ExecutionTimedOut { budget_secs: 0 })
+            } else {
+                tx.set_staged_limit(max_tx_bytes);
+                on_heap(|| {
+                    db.tx_execute_with_options(
+                        actor,
+                        it.db(),
+                        &batch,
+                        tx,
+                        shamir_db::TxExecOptions {
+                            policy,
+                            deadline_cap: Some(remaining),
+                            repo_admin_observer: repo_observer,
+                            cancel: Some(engine_cancel),
+                        },
+                    )
+                })
+                .await
+            };
+            if let (Some(held), Some(growth)) = (budget.as_mut(), growth.as_ref()) {
+                held.absorb(growth);
+            }
+
+            // A queued commit may already own a lease. Clear the context before
+            // releasing its lock if this batch cannot safely be committed.
+            let refusal = match exec {
+                Ok(response) => {
+                    let staged_bytes = guard.as_ref().map_or(0, |tx| tx.staged_bytes());
                     if staged_bytes > max_tx_bytes {
-                        // Abort: drop the handle (RAII rollback of TxContext +
-                        // SnapshotGuard via the Arc) and surface the cap to the
-                        // client.
-                        tx_registry.remove_owned(tx_handle, &it);
-                        drop(it);
-                        return crate::db_handler::db_error_response(
+                        crate::db_handler::db_error_response(
                             "tx_too_large",
                             format!(
                                 "interactive transaction exceeded max_tx_bytes ({} > {})",
                                 staged_bytes, max_tx_bytes
                             ),
-                        );
+                        )
+                    } else {
+                        let reply = DbResponse::TxBatch { response };
+                        let Some(refusal) = subscribe_handler::finalize_reply(
+                            &reply, None, false, size_cap, budget,
+                        ) else {
+                            return reply;
+                        };
+                        if !writes
+                            && matches!(&refusal, DbResponse::Error { fault } if fault.code == WireFaultCode::ServerBusy)
+                        {
+                            return refusal;
+                        }
+                        refusal
                     }
-                    DbResponse::TxBatch { response }
                 }
                 Err(e) => {
-                    // Cancelled: the caller is gone, and a half-staged batch
-                    // must not be committed by a resumed connection.
-                    if matches!(
-                        &e,
+                    let response = super::cursor_handlers::error_response(&e);
+                    if !matches!(
+                        e,
                         BatchError::ExecutionTimedOut { .. }
                             | BatchError::LimitExceeded { .. }
                             | BatchError::Cancelled
                     ) {
-                        tx_registry.remove_owned(tx_handle, &it);
-                        drop(it);
+                        return response;
                     }
-                    super::cursor_handlers::error_response(&e)
+                    response
                 }
-            }
+            };
+            let cleanup = ParkedCommitCleanup::new(guard.take(), Arc::clone(it.abort_release()));
+            tx_registry.remove_owned(tx_handle, &it);
+            drop(guard);
+            drop(cleanup);
+            refusal
         };
 
         // #2596 (test-only): a write batch runs on a DETACHED mutation
@@ -603,27 +632,35 @@ impl ShamirDbHandler {
         };
 
         if writes {
-            // A write runs on a task shutdown waits for: the connection's
-            // request task is aborted. Admin writes directly, not just stages.
-            // The task owns admission through execution.
-            // fire-and-forget: detached by design if the reply waiter is dropped,
-            // which asks it to start no further operation.
-            match self.owned_mutation_tasks().spawn(execute) {
-                Some(worker) => {
-                    let disconnect_cancel = DisconnectCancel::new(cancel);
-                    let joined = worker.await;
-                    disconnect_cancel.disarm();
-                    joined.unwrap_or_else(|_| {
-                        crate::db_handler::db_error_response(
-                            "internal_error",
-                            "cannot complete database request",
-                        )
-                    })
-                }
-                // Shutdown closed worker admission; refuse instead of starting
-                // work the flush cannot wait for.
-                None => server_busy_response(),
+            // The response budget and serialized bytes must cross the detached
+            // worker boundary explicitly; task-locals do not cross tokio::spawn.
+            let worker = run_with_guard_slot(async move {
+                let response = execute.await;
+                (
+                    response,
+                    take_stashed_guard(),
+                    take_stashed_serialized_response(),
+                )
+            });
+            let Some(worker) = self.owned_mutation_tasks().spawn(worker) else {
+                return server_busy_response();
+            };
+            let disconnect_cancel = DisconnectCancel::new(cancel);
+            let joined = worker.await;
+            disconnect_cancel.disarm();
+            let Ok((response, guard, bytes)) = joined else {
+                return crate::db_handler::db_error_response(
+                    "internal_error",
+                    "cannot complete database request",
+                );
+            };
+            if let Some(guard) = guard {
+                stash_guard(guard);
             }
+            if let Some(bytes) = bytes {
+                stash_serialized_response(bytes);
+            }
+            response
         } else {
             execute.await
         }

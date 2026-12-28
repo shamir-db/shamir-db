@@ -438,6 +438,44 @@ fn stateless_handle_zero_session_skips_the_cap() {
 }
 
 #[test]
+fn removed_session_abandons_but_never_stored_fallback_remains_usable() {
+    on_big_stack(|| async {
+        let (_handler, alice, store) = write_fixture().await;
+        let cancel = shamir_tx::CancelHandle::default();
+        store.remove(&alice.session_id);
+
+        crate::engine::db_handler::handler::abandon_with_session(&cancel, Some(&store), &alice);
+        assert!(
+            cancel.is_abandoned(),
+            "removed sessions are abandoned before engine work"
+        );
+
+        let never_stored = stateless_session();
+        let fallback_cancel = shamir_tx::CancelHandle::default();
+        crate::engine::db_handler::handler::abandon_with_session(
+            &fallback_cancel,
+            Some(&store),
+            &never_stored,
+        );
+        assert!(
+            !fallback_cancel.is_abandoned(),
+            "a never-stored fallback remains usable"
+        );
+
+        let no_store_cancel = shamir_tx::CancelHandle::default();
+        crate::engine::db_handler::handler::abandon_with_session(
+            &no_store_cancel,
+            None,
+            &never_stored,
+        );
+        assert!(
+            !no_store_cancel.is_abandoned(),
+            "a session with no store remains usable"
+        );
+    });
+}
+
+#[test]
 fn real_write_is_refused_before_side_effect_when_session_is_saturated() {
     on_big_stack(|| async {
         let (handler, alice, _store) = write_fixture().await;
