@@ -25,6 +25,9 @@ pub fn create_dir_all_synced_with(path: &Path, builder: &DirBuilder) -> io::Resu
         .ancestors()
         .take_while(|dir| !dir.as_os_str().is_empty() && !dir.is_dir())
         .collect();
+    if let Some(first_missing) = missing.last() {
+        sync_existing_parent(parent_of(parent_of(first_missing)))?;
+    }
     for dir in missing.iter().rev() {
         let created = match builder.create(dir) {
             Ok(()) => true,
@@ -56,7 +59,11 @@ pub fn open_dir_synced_with(path: &Path, builder: &DirBuilder) -> io::Result<()>
     if create_dir_all_synced_with(path, builder)? {
         return Ok(());
     }
-    match sync_dir(parent_of(path)) {
+    sync_existing_parent(parent_of(path))
+}
+
+fn sync_existing_parent(parent: &Path) -> io::Result<()> {
+    match sync_dir(parent) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             log::warn!("{e}");
             Ok(())

@@ -63,6 +63,32 @@ fn a_failed_sync_is_returned_and_the_retry_syncs_again() {
 }
 
 #[test]
+fn opening_data_after_an_interrupted_parent_mkdir_syncs_each_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let a = root.join("a");
+    let data = a.join("data");
+    std::fs::create_dir(&a).unwrap();
+    fail_next_sync_of(root);
+
+    assert!(open_dir_synced(&data).is_err());
+    assert!(!data.exists());
+    assert!(synced_under(root).is_empty());
+
+    open_dir_synced(&data).unwrap();
+    assert_eq!(
+        synced_under(root),
+        vec![
+            SyncedDir {
+                dir: root.to_path_buf(),
+                new_entry: None,
+            },
+            entry(a, data),
+        ]
+    );
+}
+
+#[test]
 fn a_file_in_the_way_is_an_error() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("file");

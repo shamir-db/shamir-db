@@ -12,7 +12,7 @@
 //! mirrors the same interface for in-memory repos / tests.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -266,6 +266,8 @@ pub struct WalSegment {
     /// (`set_len` back to the last good boundary).
     #[cfg(test)]
     fail_next_rollback: AtomicBool,
+    /// Rollback could not be established after a partial write.
+    rollback_unproven: Arc<AtomicBool>,
     #[cfg(test)]
     fail_next_sync: AtomicBool,
     #[cfg(test)]
@@ -337,6 +339,7 @@ impl WalSegment {
             fail_startup_open_deny: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             fail_next_rollback: AtomicBool::new(false),
+            rollback_unproven: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             fail_next_sync: AtomicBool::new(false),
             #[cfg(test)]
@@ -420,6 +423,7 @@ impl WalSegment {
         let file = Arc::clone(&self.file);
         let bytes_written = Arc::clone(&self.bytes_written);
         let poisoned = Arc::clone(&self.poisoned);
+        let rollback_unproven = Arc::clone(&self.rollback_unproven);
         let path = self.path.clone();
         #[cfg(test)]
         let delay = self.append_delay.lock().unwrap().take();
@@ -494,6 +498,7 @@ impl WalSegment {
                     #[cfg(not(test))]
                     let trunc_res = do_trunc();
                     if let Err(trunc_err) = trunc_res {
+                        rollback_unproven.store(true, Ordering::Release);
                         log::error!(
                             "WalSegment {path:?}: write_all failed ({e}) AND rollback \
                              set_len({pre_batch_offset}) failed ({trunc_err}) — segment is \
@@ -558,10 +563,16 @@ impl WalSegment {
     pub async fn sync(&self) -> DbResult<()> {
         let file = Arc::clone(&self.file);
         let poisoned = Arc::clone(&self.poisoned);
+        let rollback_unproven = Arc::clone(&self.rollback_unproven);
         #[cfg(test)]
         let fail_sync = self.fail_next_sync.swap(false, Ordering::AcqRel);
         let res = spawn_blocking(move || -> DbResult<()> {
             let f = file.lock().expect("WalSegment file mutex poisoned");
+            if rollback_unproven.load(Ordering::Acquire) {
+                return Err(DbError::Storage(
+                    "WalSegment has an unproven rollback; reopen required".into(),
+                ));
+            }
             #[cfg(test)]
             let result = if fail_sync {
                 Err(std::io::Error::new(
@@ -650,6 +661,55 @@ impl WalSegment {
         self.fail_next_rollback.store(true, Ordering::Release);
     }
 
+    /// Whether the last, broken frame at `offset` hides a valid later one: the
+    /// checksum does not cover the length, so a damaged length looks like a torn
+    /// tail. Bounded: one frame is read, and checksums cost at most one more.
+    fn hides_valid_frame(path: &std::path::Path, offset: u64, file_len: u64) -> DbResult<bool> {
+        const SCAN_LIMIT: u64 = (MAX_FRAME_BYTES + 8) as u64;
+        const CRC_BUDGET: usize = MAX_FRAME_BYTES;
+        let suffix_len = file_len.saturating_sub(offset);
+        if suffix_len > SCAN_LIMIT {
+            // A broken frame is shorter than its limit: only a tail that the
+            // reader found to be all zeros is longer.
+            return Ok(false);
+        }
+        let mut file = File::open(path)
+            .map_err(|e| wal_io_error(format!("WalSegment repair scan {path:?}"), e))?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| wal_io_error(format!("WalSegment repair scan {path:?}"), e))?;
+        let mut bytes = vec![0; suffix_len as usize];
+        file.read_exact(&mut bytes)
+            .map_err(|e| wal_io_error(format!("WalSegment repair scan {path:?}"), e))?;
+        let mut crc_bytes = 0usize;
+        for magic in bytes
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, win)| (win == b"WAL2").then_some(i))
+        {
+            if magic < 4 {
+                continue;
+            }
+            let start = magic - 4;
+            let len = u32::from_le_bytes(bytes[start..magic].try_into().unwrap()) as usize;
+            if !(4..=MAX_FRAME_BYTES).contains(&len) || start + len + 8 > bytes.len() {
+                continue;
+            }
+            crc_bytes = crc_bytes.saturating_add(len);
+            if crc_bytes > CRC_BUDGET {
+                return Err(DbError::Storage(format!(
+                    "WalSegment repair checksum budget exceeded in {path:?} at byte offset {}",
+                    offset + magic as u64
+                )));
+            }
+            let end = start + len + 8;
+            let expected = u32::from_le_bytes(bytes[start + 4 + len..end].try_into().unwrap());
+            if crc32fast::hash(&bytes[start + 4..start + 4 + len]) == expected {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Repair incomplete trailing bytes left by a partial write. A CRC-bad final
     /// frame is also treated as a crash tail; CRC failure before any suffix is
     /// corruption and returns an error without truncating data.
@@ -685,12 +745,19 @@ impl WalSegment {
                     FrameRead::Frame { .. } => {}
                 }
             };
+            if Self::hides_valid_frame(&path, pos, len)? {
+                return Err(DbError::Storage(format!(
+                    "WalSegment repair found a valid frame behind the broken one at byte \
+                     offset {pos} in {path:?}; refusing to truncate"
+                )));
+            }
             // Truncate back to the last good frame boundary. Open a fresh
             // write-mode handle: the segment's own handle is append-only,
             // which on Windows lacks GENERIC_WRITE so `set_len` is denied.
             let trunc_res = (|| -> std::io::Result<()> {
                 let g = OpenOptions::new().write(true).open(&path)?;
-                g.set_len(pos)
+                g.set_len(pos)?;
+                g.sync_all()
             })();
             if let Err(e) = trunc_res {
                 return Err(wal_io_error(format!("WalSegment repair set_len {path:?}"), e));
