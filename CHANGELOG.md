@@ -73,6 +73,23 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   one its transaction began in (`tx_wrong_repo`), also one re-created under the same
   name. Before, such a write could land in the wrong repository or leave record locks
   behind. The server always refused it.
+- `min` and `max` over a binary field give the smallest and the largest value; they gave
+  the value of the first row.
+- Library aggregates over a field (`avg`, `sum`, `range`, `variance`, `stddev` and the
+  others) end with an error such as `out_of_range` when a value or the result does not
+  fit; before, they silently answered from a part of the rows or with null. A value of
+  a wrong type is still skipped. Integers above 2^63 are taken exactly.
+- `contains_any` finds an integer above 2^63 given as text, as `contains` and
+  `contains_all` did; a write whose condition negates it no longer selects such rows.
+  `in` and `not in` over a column of another query match a stored text integer with a
+  large integer of that column and no longer walk the whole column for every row.
+- Rust and Node clients: a subscription whose `closed` frame arrived before its
+  registration, with the buffer of early events full, waited for ever; it now ends. A
+  connection with more than 1024 such frames without a subscription is closed.
+- Release archives: the server archives contain the README written for them, all resource
+  profiles and, on Linux, the systemd unit. The client attachments have their
+  `.release-meta` files, and `VERIFY.md` covers all six archives. A release is created
+  only with exactly these archives and with matching checksums and signatures.
 - Vector index: records inserted at the same time into an empty graph (the first batch,
   the rebuild at start, the switch to SQ8, compaction) could stay without links, and a search did
   not find them. A saved snapshot keeps such a graph over a restart; dropping and

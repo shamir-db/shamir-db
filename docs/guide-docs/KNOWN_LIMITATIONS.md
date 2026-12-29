@@ -1040,6 +1040,10 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   and remain unaffected; `Big`↔`F64` remains a deliberate, accepted
   approximation (see the FG-6/CR-C5 entry above) since `F64` is itself an
   inherently imprecise column type there.
+- **`variance` and `stddev` refuse widely spread values.** They count in decimals of
+  28 digits, so squares above about 7.9e28 end with `out_of_range`; timestamps in
+  nanoseconds reach that when they lie a few days apart. Convert them to a larger unit
+  in the aggregated expression.
 
 ## 8. `ttl_ms`
 
