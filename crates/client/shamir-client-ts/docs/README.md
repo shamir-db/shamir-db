@@ -10,7 +10,15 @@ For authoring and applying application schema migrations (`ApplicationMigrationS
 
 ## Install
 
-The package is not published to npm yet. Build it from the repository and install it by path:
+The package is not published to npm yet. A release carries it as
+`shamir-client-ts-<tag>.tgz`: check the checksum and the signature first, as
+[deploy/VERIFY.md](../../../../deploy/VERIFY.md) of the release tag says, then
+
+```bash
+npm i ./shamir-client-ts-<tag>.tgz
+```
+
+Or build it from the repository and install it by path:
 
 ```bash
 cd crates/client/shamir-client-ts && npm ci && npm run build

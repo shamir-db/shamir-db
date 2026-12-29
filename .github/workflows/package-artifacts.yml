@@ -86,7 +86,12 @@ jobs:
       - name: Checksum (zip)
         if: matrix.archive == 'zip'
         shell: bash
-        run: sha256sum 'shamir-server-${{ env.PACKAGE_TAG }}-${{ matrix.target }}.zip' > 'shamir-server-${{ env.PACKAGE_TAG }}-${{ matrix.target }}.zip.sha256'
+        # Git Bash marks a named file as binary (` *name`); the format is `  name`.
+        run: |
+          set -euo pipefail
+          archive='shamir-server-${{ env.PACKAGE_TAG }}-${{ matrix.target }}.zip'
+          digest="$(sha256sum < "$archive" | cut -d' ' -f1)"
+          printf '%s  %s\n' "$digest" "$archive" > "$archive.sha256"
       # Verify exact archive contents and smoke the extracted binary on every native runner.
       - name: Verify and smoke packaged server archive
         shell: bash

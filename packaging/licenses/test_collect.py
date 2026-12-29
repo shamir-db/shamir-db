@@ -367,6 +367,19 @@ class CollectorFixtures(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server_archive.verify(windows, "zip", stage, windows=True)
 
+    def test_server_archive_checksum_has_the_documented_form(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            archive = pathlib.Path(directory) / "server.zip"
+            archive.write_bytes(b"archive")
+            digest = server_archive.hashlib.sha256(b"archive").hexdigest()
+            sidecar = archive.with_name("server.zip.sha256")
+            sidecar.write_bytes(f"{digest}  server.zip\n".encode())
+            server_archive.verify_checksum(archive)
+            for wrong in (f"{digest} *server.zip\n", f"{digest}  other.zip\n", f"{'0' * 64}  server.zip\n"):
+                sidecar.write_bytes(wrong.encode())
+                with self.assertRaises(ValueError):
+                    server_archive.verify_checksum(archive)
+
     def test_mit_disclaimer_alone_is_not_a_complete_text(self) -> None:
         disclaimer = b'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.'
         self.assertTrue(collector.complete_text("MIT", MIT_ONE))

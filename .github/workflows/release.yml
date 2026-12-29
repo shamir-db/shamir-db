@@ -117,6 +117,9 @@ jobs:
   test:
     name: cargo test lib (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # One after another: GitHub rarely gives two macOS machines at once. Each of
+    # clippy, test, integration and build still needs one, and a job that gets none
+    # in time stops the release; rerun the failed jobs then.
     needs: [clippy]
     strategy:
       fail-fast: false
@@ -562,7 +565,7 @@ jobs:
           path: artifacts
       - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6  # v4.1.2
       - name: Validate release archives and verify signatures
-        run: python3 -I scripts/ci/gates/release_publication_check.py --root artifacts --tag "${GITHUB_REF_NAME}" --revision "$(git rev-parse HEAD)"
+        run: python3 -I packaging/clients/release_publication_check.py --root artifacts --tag "${GITHUB_REF_NAME}" --revision "$(git rev-parse HEAD)"
         shell: bash
       - name: Extract release notes from CHANGELOG
         # Heading-grep for `## [<version>]` (tag with leading `v` stripped).

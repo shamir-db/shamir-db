@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gates"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_publication_check as gate  # noqa: E402
 
 
@@ -16,6 +16,7 @@ class PublicationGateTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name) / "artifacts"
         self.root.mkdir()
+        self.signatures = self.root / "signatures"
         self.tag = "v1.2.3-rc.1"
         self.revision = "0123456789abcdef"
         self.archives = {}
@@ -27,7 +28,9 @@ class PublicationGateTests(unittest.TestCase):
             path.write_bytes((name + " fixture").encode())
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             path.with_name(name + ".sha256").write_text(digest + "  " + name + "\n", encoding="ascii")
-            path.with_name(name + ".bundle").write_text("sigstore fixture", encoding="ascii")
+            # One artifact holds all signatures, apart from the archives.
+            self.signatures.mkdir(exist_ok=True)
+            (self.signatures / (name + ".bundle")).write_text("sigstore fixture", encoding="ascii")
             if name.startswith(("shamir-client-bundle-", "shamir-client-ts-", "shamir-client-node-")):
                 path.with_name(name + ".release-meta").write_text(
                     "tag={}\nrevision={}\n".format(self.tag, self.revision), encoding="utf-8")
@@ -68,15 +71,12 @@ class PublicationGateTests(unittest.TestCase):
     @mock.patch.object(gate.subprocess, "run")
     def test_missing_and_duplicate_bundle_in_signature_directory_fail(self, run):
         name = next(n for n in self.archives if n.startswith("shamir-client-ts-"))
-        bundle = self.archives[name].with_name(name + ".bundle")
-        signature_dir = self.root / "signatures"
-        signature_dir.mkdir()
+        bundle = self.signatures / (name + ".bundle")
         bundle.unlink()
         with self.assertRaisesRegex(ValueError, "sidecar set mismatch"):
             gate.validate(self.root, self.tag, self.revision)
         bundle.write_text("fixture", encoding="ascii")
-        signature_dir.mkdir(exist_ok=True)
-        (signature_dir / bundle.name).write_text("duplicate", encoding="ascii")
+        self.archives[name].with_name(bundle.name).write_text("duplicate", encoding="ascii")
         with self.assertRaisesRegex(ValueError, "sidecar set mismatch"):
             gate.validate(self.root, self.tag, self.revision)
         self.assertEqual(run.call_count, 0)

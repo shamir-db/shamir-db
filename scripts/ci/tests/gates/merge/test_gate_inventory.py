@@ -676,6 +676,18 @@ class PackageArtifactsInventoryTests(unittest.TestCase):
         self.assertIn("if [ '${{ runner.os }}' = Linux ]; then cp deploy/shamir-db.service stage/shamir-db.service; fi", build)
         self.assertIn(".tar.gz' tar stage --smoke", build)
 
+    def test_every_staged_file_selects_the_packaging_of_a_pull_request(self):
+        build = job_block(
+            read_workflow(os.path.join(ROOT, ".github", "workflows", "package-artifacts.yml")),
+            "build",
+        )
+        pattern = re.search(r"paths='(\^\(Cargo[^']+)'", read_ci()).group(1)
+        staged = set(re.findall(r"deploy/[\w.-]+", build))
+        self.assertGreaterEqual(len(staged), 7)
+        for path in sorted(staged):
+            self.assertTrue(os.path.isfile(os.path.join(ROOT, path)), path)
+            self.assertRegex(path, pattern)
+
     def test_validated_linux_notice_is_staged_and_consumed(self):
         text = read_workflow(os.path.join(ROOT, ".github", "workflows", "package-artifacts.yml"))
         notice = job_block(text, "linux-notice")

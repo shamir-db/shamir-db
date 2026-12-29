@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import pathlib
 import signal
 import subprocess
@@ -66,6 +67,14 @@ def verify(archive: pathlib.Path, kind: str, stage: pathlib.Path, windows: bool,
     return pathlib.Path(binary)
 
 
+def verify_checksum(archive: pathlib.Path) -> None:
+    """`<hex>  <name>` in the file beside the archive, as VERIFY.md and the release read it."""
+    recorded = archive.with_name(archive.name + ".sha256").read_bytes().decode("ascii")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if recorded.replace("\r\n", "\n") != f"{digest}  {archive.name}\n":
+        raise ValueError(f"checksum file does not match the archive: {recorded!r}")
+
+
 def request_ready() -> bool:
     try:
         for endpoint in ("healthz", "readyz"):
@@ -102,7 +111,10 @@ def smoke(archive: pathlib.Path, kind: str, stage: pathlib.Path, windows: bool, 
                 raise OSError("SetConsoleCtrlHandler reset failed")
         process = subprocess.Popen([str(unpacked / binary), "--config", "server.ktav"], cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         if windows:
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            # The new console reset Python's own handler: ignore Ctrl+C here, after
+            # the server has inherited the normal handling.
+            if not kernel.SetConsoleCtrlHandler(None, True):
+                raise OSError("SetConsoleCtrlHandler ignore failed")
         deadline = time.monotonic() + 150
         while time.monotonic() < deadline and process.poll() is None and not request_ready():
             time.sleep(1)
@@ -136,6 +148,7 @@ def main() -> int:
     sys.stdout.reconfigure(errors="replace")
     if args.windows and args.linux:
         parser.error("--windows and --linux are mutually exclusive")
+    verify_checksum(args.archive)
     if args.smoke:
         smoke(args.archive, args.kind, args.stage, args.windows, args.linux)
     else:
