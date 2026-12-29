@@ -1971,10 +1971,11 @@ mod shamir_lock_order_tests {
     }
 
     // Every insert has stored its point and waits for the entry point, which the test keeps
-    // locked: all of them then find the index empty at once. Each point must still be found.
+    // locked: they then race for the empty entry point. Each point must still be found.
+    // 32 points: some are on higher levels, and no neighbour list is long enough to be pruned.
     #[test]
     fn concurrent_first_inserts_leave_no_point_unreachable() {
-        const POINTS: usize = 8;
+        const POINTS: usize = 32;
         for _ in 0..50 {
             let hnsw = Arc::new(Hnsw::<f32, dist::DistL2>::new(
                 16,
