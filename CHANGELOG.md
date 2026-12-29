@@ -86,6 +86,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Rust and Node clients: a subscription whose `closed` frame arrived before its
   registration, with the buffer of early events full, waited for ever; it now ends. A
   connection with more than 1024 such frames without a subscription is closed.
+- `ctx.http_fetch`: a function can catch the timeout of its request. Both limits were
+  30 seconds and the one of the function came first, so the whole call ended. A request
+  now ends up to one second before the time limit of the call; an answer that arrives
+  within that last second is a timeout. A refusal no longer repeats the host of the url,
+  which could hold a piece of a password, and the log counts the system certificates
+  that could not be used.
+- Subscriptions: the server offers the reason of an end (`slow_consumer`, an error) and
+  `closed` until the client's queue takes them. With a full queue both were lost, and the
+  client waited for ever on a live connection.
 - Release archives: the server archives contain the README written for them, all resource
   profiles and, on Linux, the systemd unit. The client attachments have their
   `.release-meta` files, and `VERIFY.md` covers all six archives. A release is created
