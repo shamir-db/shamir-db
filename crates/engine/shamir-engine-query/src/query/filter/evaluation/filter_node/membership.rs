@@ -291,13 +291,17 @@ pub(super) fn set_contains_coercing_qv(
             // Gated fast miss (#2724); a NaN probe already returned above.
             has_dec_big && exact_numeric_scan(set, qv)
         }
-        // Dec/Big probes: hashed probe first (exact same-variant), then the
-        // exact numeric fallback for cross-variant members (Int/F64 equal).
-        // The fallback is NOT gated on `has_dec_big` (#2724): that flag only
-        // covers Int/F64 probes, whose equal members in another variant are
-        // necessarily Dec/Big. A Dec/Big probe's equal member can equally be
-        // an Int/F64 one, so the exact scan always runs on a hashed miss.
-        QueryValue::Dec(_) | QueryValue::Big(_) => set.contains(qv) || exact_numeric_scan(set, qv),
+        QueryValue::Str(_) => {
+            set.contains(qv)
+                || (has_dec_big
+                    && set.iter().any(|member| {
+                        matches!(member, QueryValue::Big(_)) && numeric_eq_values(member, qv)
+                    }))
+        }
+        QueryValue::Dec(_) => set.contains(qv) || exact_numeric_scan(set, qv),
+        QueryValue::Big(_) => {
+            set.contains(qv) || set.iter().any(|member| numeric_eq_values(member, qv))
+        }
         // All other types: exact match (no coercion in scalar_ref_cmp_qv).
         _ => set.contains(qv),
     }
