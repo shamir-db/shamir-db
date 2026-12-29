@@ -586,6 +586,15 @@ pub fn handcrafted_bytes_for_database(
 }
 
 pub fn handcrafted_bytes_with(database: DatabaseItem, record_key: Option<Vec<u8>>) -> Vec<u8> {
+    handcrafted_bytes_with_schema(database, record_key, 0, None)
+}
+
+pub fn handcrafted_bytes_with_schema(
+    database: DatabaseItem,
+    record_key: Option<Vec<u8>>,
+    schema_version: u64,
+    schema_validator: Option<String>,
+) -> Vec<u8> {
     let sections = SectionKind::ORDERED
         .into_iter()
         .map(|section| SectionInventory {
@@ -648,9 +657,9 @@ pub fn handcrafted_bytes_with(database: DatabaseItem, record_key: Option<Vec<u8>
                 repository: "main".into(),
                 name: "rows".into(),
                 enable_indexes: false,
-                schema_version: 0,
+                schema_version,
                 schema: LogicalValue::Null,
-                schema_validator: None,
+                schema_validator,
                 buffer_ttl_ms: None,
                 buffer_settings: None,
                 retention: None,
