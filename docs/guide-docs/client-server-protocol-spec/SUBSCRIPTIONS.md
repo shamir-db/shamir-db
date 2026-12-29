@@ -29,9 +29,11 @@ Push frames are distinguished from request/response traffic by their positional 
 
 Subscriptions are scoped to one connection. They terminate on `UnsubscribeOp`,
 connection close, slow-consumer breach, or any bridge-side fatal error. On a live
-connection the end is always announced: the reason, when there is one, then `closed`.
+connection an end the client did not ask for is always announced: the reason, when
+there is one, then `closed`.
 While the writer queue or the byte budget has no room the server offers these two
-frames again every 5 ms; only the end of the connection or `UnsubscribeOp` stops it.
+frames again, after 5 ms at first and every 250 ms at last; only the end of the
+connection or `UnsubscribeOp` stops it.
 
 A subscription ends when something it delivers under goes away: one `Event`
 carrying a `ReactiveError`, then `Closed`, in every delivery mode, `records` and
@@ -165,9 +167,10 @@ Ordering rules:
 4. `seq` is monotonic per subscription. It is only advanced on **successful** push, so
    the client never observes a hole from transient push backpressure: the same frame
    is retried, or the subscription is terminated rather than silently skipping it.
-5. `closed` is emitted on bridge exit for any reason (server unsubscribe, slow consumer,
+5. `closed` is emitted on bridge exit for any reason of the server (slow consumer,
    stream end, internal error), after the reason (`slow_consumer` or an error event) if
-   there is one. It is missed only when the connection ends first.
+   there is one. It is missed only when the connection ends first,
+   and it does not follow an `UnsubscribeOp`, whose own reply is the end.
 
 ---
 

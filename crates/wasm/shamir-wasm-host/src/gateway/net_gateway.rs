@@ -29,7 +29,8 @@ pub enum NetGatewayError {
     #[error("{0}")]
     NotAllowed(String),
     /// DNS resolution failed.
-    #[error("egress: DNS resolution failed for {host}: {source}")]
+    /// The text leaves the host out, as a refusal does.
+    #[error("egress: DNS resolution failed: {source}")]
     Dns {
         host: String,
         #[source]

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use shamir_connect::server::conn_services::{PreparedPush, PushRejected, PushSink};
 use shamir_db::access::Actor;
+use shamir_db::engine::table::table_token_for;
 use shamir_query_builder::batch::subscribe::SourceBuilder;
 use shamir_query_types::batch::BatchLimits;
 use shamir_query_types::subscribe::DeliverMode;
@@ -47,20 +48,25 @@ async fn next<T>(channel: &mut mpsc::UnboundedReceiver<T>) -> T {
         .expect("sender alive")
 }
 
-// The snapshot of the first delivery is released before the wait, and a
-// repository that goes away during the wait does not take the reason with it.
+// The snapshot of the first delivery is released before the wait. A repository
+// that goes away during the wait does not take the reason with it, and the
+// wait does not keep its stores.
 #[tokio::test]
 async fn slow_consumer_end_outlives_the_repo_and_holds_no_snapshot() {
     let db = database().await;
     write(db.clone(), "seed", true).await;
-    let tx_gate = db
+    let repo = db
         .get_db("test_db")
         .expect("db")
         .get_repo("main")
-        .expect("repo")
-        .tx_gate()
-        .await
-        .expect("tx gate");
+        .expect("repo");
+    let tx_gate = repo.tx_gate().await.expect("tx gate");
+    let store = repo
+        .per_table_mvcc()
+        .get_sync(&table_token_for("users"))
+        .map(|store| Arc::downgrade(&store))
+        .expect("store of the table");
+    drop(repo);
     let registry = Arc::new(SubscriptionRegistry::new());
     registry.try_reserve().expect("reserve");
     registry.reserve_pending(1);
@@ -93,7 +99,15 @@ async fn slow_consumer_end_outlives_the_repo_and_holds_no_snapshot() {
     );
     assert_eq!(registry.count(), 1, "the subscription still exists");
 
+    drop(tx_gate);
     assert!(db.remove_repo("test_db", "main").await.expect("drop repo"));
+    tokio::time::timeout(WATCHDOG, async {
+        while store.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the wait must not keep the store of a dropped table");
     while refused.try_recv().is_ok() {}
     assert_eq!(
         next(&mut refused).await,

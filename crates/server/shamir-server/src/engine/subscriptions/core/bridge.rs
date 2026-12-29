@@ -904,12 +904,16 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
     // unknown subscription. Once activated, self-exits remain observable.
     if activated.load(Ordering::Acquire) {
         // `run` is gone here, and with it the snapshot, the receivers and the
-        // caches it held: the wait below keeps only the frame.
+        // caches it held.
         let reason = if slow.load(Ordering::Relaxed) {
             slow_consumer_frame(sub_id, &seq)
         } else {
             watch.reason_frame(&db, &db_name, sub_id, seq.load(Ordering::Relaxed))
         };
+        // The watch holds the stores of the tables: a dropped one could not
+        // leave the disk during the wait, which keeps only the frame.
+        drop(watch);
+        drop(db);
         push_end(&push, sub_id, &seq, reason).await;
     }
 }

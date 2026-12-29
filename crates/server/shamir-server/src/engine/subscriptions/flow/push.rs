@@ -112,6 +112,10 @@ pub(crate) async fn make_deliver_data(
 // required frame (executor scheduling can add latency). No commit-path wait.
 const PUSH_RETRY_DELAY: Duration = Duration::from_millis(5);
 
+/// The offer of an end slows down to this pace: a stalled connection can have
+/// many subscriptions, and all of them wait.
+const END_RETRY_DELAY_MAX: Duration = Duration::from_millis(250);
+
 /// Announce the end of a subscription: the reason, then `Closed`, each offered
 /// until the sink takes it. A client whose queue is full only for a while must
 /// not wait for ever on a live connection. The caller has released everything
@@ -139,6 +143,12 @@ pub(crate) fn slow_consumer_frame(sub_id: u64, seq: &AtomicU64) -> Option<Vec<u8
 }
 
 async fn push_terminal(push: &Arc<dyn PushSink>, seq: &AtomicU64, frame: Vec<u8>) {
+    let mut delay = PUSH_RETRY_DELAY;
+    let mut pause = || {
+        let now = delay;
+        delay = (delay * 2).min(END_RETRY_DELAY_MAX);
+        tokio::time::sleep(now)
+    };
     loop {
         if let Ok(mut prepared) = push.prepare_push(frame.clone()) {
             loop {
@@ -146,10 +156,10 @@ async fn push_terminal(push: &Arc<dyn PushSink>, seq: &AtomicU64, frame: Vec<u8>
                     seq.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                tokio::time::sleep(PUSH_RETRY_DELAY).await;
+                pause().await;
             }
         }
-        tokio::time::sleep(PUSH_RETRY_DELAY).await;
+        pause().await;
     }
 }
 
