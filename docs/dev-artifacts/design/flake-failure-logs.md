@@ -71,6 +71,7 @@ diagnostics stay because the class (timing, ports, OS differences) can recur.
 | `http_ws_native_group` | shamir-server `tests/e2e/http_ws/native.rs` | |
 | `incomplete_body_timeout_releases_declared_reservation` | shamir-transport-http `src/tests/transport_tests.rs` | macOS timing |
 | `in_doubt_rename_reopens_as_exactly_one_catalogued_incarnation` | shamir-db `.../tests/catalogue/rename_restart_tests.rs` | |
+| `adapter_with_an_outlier_stays_on_f32` | shamir-vector `src/tests/quant/sq8_tests.rs` | a search returned record 2 for the vector of record 1. INFERRED from the code, the log has no graph dump: concurrent first inserts into an empty graph returned without links (a product defect, fixed in `vendor/hnsw_rs`). The deterministic test `concurrent_first_inserts_leave_no_point_unreachable` replaces separate diagnostics |
 | `set_null_nulls_child_fk_transactional` | shamir-db `tests/schema_ddl/fk/declarative_schema_fk_ondelete_e2e.rs` | |
 | `boot_tolerates_native_validator_row` | shamir-db `tests/functions/facade/native_parity_e2e.rs` | |
 | `truncation_ceiling_blocks_segment_removal_when_a5_gate_unsafe` | shamir-engine `src/tx/tests/drain/truncation/truncation_tests.rs` | |

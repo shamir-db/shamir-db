@@ -47,6 +47,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   exhaustively constructible (≈190 in-tree literals).
 
 ### Fixed
+- Vector index: records written at the same time into an empty index, for example by its
+  first batch, could stay without links in the graph, and a search did not find them. An
+  index that was filled this way finds them after it is dropped and created again.
 - The `restore` audit entry gives the number of accounts put into quarantine; it gave
   the number of accounts whose sessions the restore ended, which can be smaller. The
   command prints both.
