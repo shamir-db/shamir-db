@@ -127,6 +127,7 @@ Fixed values of one engine; there is no server setting for them.
 
 | Limit | Value | When it is exceeded |
 |---|---|---|
+| Wall-clock deadline per call | 30 s by default | HTTP fetch returns a catchable timeout shortly before the deadline; reaching the deadline interrupts the call. |
 | Root calls running at once | 64 | the call waits within its deadline, then `server_busy` |
 | Nested calls running at once | 32 (free root places are used too) | `server_busy` at once |
 | Validators running at once | 32 | the write waits within the deadline, then `server_busy` |
