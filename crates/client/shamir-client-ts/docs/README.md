@@ -966,6 +966,20 @@ for await (const row of cursor) {
 A fetch whose reply was lost (timeout, abort, closed connection) is not sent
 again: the cursor keeps failing with that error, and `close()` releases it.
 
+## Live queries
+
+```ts
+const { subs } = await db.runLive(db.batch().subscribe('open', { table: 'orders' }));
+for await (const event of subs.open) {
+  if (done(event)) break;
+}
+await subs.open.unsubscribe();
+```
+
+`break`, `close()` and the function returned by `on()` only stop reading in this
+client; the server keeps the subscription until the connection closes or
+`unsubscribe()` ends it.
+
 ## Point read, operator calls, replication
 
 ```ts

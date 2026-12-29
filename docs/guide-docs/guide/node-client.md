@@ -271,6 +271,8 @@ for await (const event of subs.items) {
 await subs.items.unsubscribe();
 ```
 
+Выход из цикла по подписке `runLive` (`break`) только прекращает чтение в клиенте; на сервере её заканчивает `unsubscribe()`. Подписка самого `client`, описанная ниже, отписывается при выходе из цикла сама.
+
 В TypeScript типы даёт `client.db<import('@shamir/client').Db>('shop')`.
 
 ## Отмена вызова

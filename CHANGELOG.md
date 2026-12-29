@@ -18,7 +18,8 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ### Breaking
 - `ctx.http_fetch` uses a built-in HTTP/1.1 client; the system `curl` is no longer
-  needed. A function sees response header names in lower case. A request body gets no
+  needed. A function sees response header names in lower case, and the headers of an
+  interim response (103) no longer mix into those of the final one. A request body gets no
   implicit `Content-Type: application/x-www-form-urlencoded`; connection-level headers
   of the function (`Content-Length`, `Transfer-Encoding`, `Connection` and the like) are
   set by the client. The default `User-Agent` is `shamir-db`, trailers after a chunked
@@ -53,9 +54,25 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   paths such as hashing, ordering and byte accounting.
   `RestUnsupportedOperation` gained an `Unknown` variant so REST dispatch
   can refuse unknown `DbRequest` kinds. `ResourceMeta` is deliberately left
-  exhaustively constructible (≈190 in-tree literals).
+  exhaustively constructible (≈190 in-tree literals). In `shamir-sdk` build the
+  validation types with `ValidationError::new`, `Validation::accept`, `reject` and
+  `record_error`; a pattern on `ValidationError` needs `..`.
+- `WireFaultCode` lost `MigrationFrozen`, `MigrationRestartRequired`,
+  `MigrationStateChanged` and `MigrationResidualLag` and gained
+  `TableRenameInProgress`; an exhaustive `match` must follow.
+- Query builder: `start_migration`, `commit_migration`, `rollback_migration` and
+  `migration_status` and their `BatchOp` variants are removed together with the
+  table move operation.
+- `.source` of the create-function, check-function and create-validator builders
+  takes the language first: `.source("shamir", source)`.
+- Rust client: `MigrationError::UnknownOutcome` has a new field `server_code`, and
+  `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Embedded API: `ShamirDb::tx_execute*` refuses a batch for a repository other than the
+  one its transaction began in (`tx_wrong_repo`), also one re-created under the same
+  name. Before, such a write could land in the wrong repository or leave record locks
+  behind. The server always refused it.
 - Vector index: records inserted at the same time into an empty graph (the first batch,
   the rebuild at start, the switch to SQ8, compaction) could stay without links, and a search did
   not find them. A saved snapshot keeps such a graph over a restart; dropping and

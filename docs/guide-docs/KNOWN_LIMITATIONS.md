@@ -87,6 +87,9 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   `crates/engine/shamir-engine-table/src/read/planning/read_temporal.rs`,
   `crates/storage/shamir-tx/src/gate/repo_tx_gate.rs`,
   `crates/storage/shamir-storage/src/core/error.rs`.
+- **Embedded API: a read without a declared dictionary inside a transaction finds
+  its repository by name once more.** If the repository is replaced under the same
+  name between the check of `tx_execute*` and that lookup, the read sees the new one.
 - **A query outside a transaction may see a part of a commit.** It reads the newest
   published values, and the rows of one commit are published one after another.
   While a large commit is being published and a smaller one overtakes it, a query
