@@ -139,7 +139,8 @@ pub fn import_args_as_db(input: &Path, target: &Path, name: &str) -> LogicalImpo
 }
 
 /// Drive the offline export driver synchronously; the fixture database must
-/// already be closed.
+/// already be closed and its runtime dropped: the background tasks of a closed
+/// engine hold its locks until their own runtime runs or drops them.
 pub fn export_now(
     root: &Path,
     args: &LogicalExportArgs,

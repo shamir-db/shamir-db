@@ -88,8 +88,7 @@ fn schema_only_imports_definitions_without_records() {
 fn a_repeat_ignores_the_repositories_and_tables_of_another_database() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
-    let rt = runtime();
-    let fixture = rt.block_on(build_fixture(&root));
+    let fixture = runtime().block_on(build_fixture(&root));
     drop(fixture.home);
     let artifact = root.join("dump.mpack");
     export_now(&root, &export_args("app", &artifact, false));
@@ -100,6 +99,7 @@ fn a_repeat_ignores_the_repositories_and_tables_of_another_database() {
     assert_eq!(first.database, "other-db");
     assert!(first.published);
 
+    let rt = runtime();
     stage_timeout(&rt, "close existing target fixture", async {
         let home = ShamirDb::init(SystemStoreConfig::Fjall(target.join("shamir_db_meta.redb")))
             .await
