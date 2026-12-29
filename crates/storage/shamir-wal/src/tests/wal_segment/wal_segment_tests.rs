@@ -93,12 +93,20 @@ async fn repair_truncates_a_torn_tail_with_an_embedded_frame() {
     let mut bytes = std::fs::read(&path).unwrap();
     let good_len = bytes.len();
 
-    // The torn payload includes the WAL2 marker, or a whole valid frame that a
-    // client has stored. Recovery must not mistake either for a later record.
+    // The torn payload includes the WAL2 marker, a whole valid frame that a
+    // client has stored, or ends in a frame with a right checksum and no entry.
+    // Recovery must not mistake any of them for a later record.
     let stored_frame = bytes.clone();
+    let no_entry = [
+        &4u32.to_le_bytes()[..],
+        b"WAL2",
+        &crc32fast::hash(b"WAL2").to_le_bytes(),
+    ]
+    .concat();
     for torn in [
         b"prefix-WAL2-invalid".to_vec(),
         [&stored_frame[..], b"rest"].concat(),
+        no_entry.repeat(3),
     ] {
         bytes.truncate(good_len);
         bytes.extend_from_slice(&1000u32.to_le_bytes());

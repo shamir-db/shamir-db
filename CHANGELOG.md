@@ -83,8 +83,8 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   `contains_all` did; a write whose condition negates it no longer selects such rows.
   `in` and `not in` over a column of another query match a stored text integer with a
   large integer of that column. A row without a match no longer costs a walk over the
-  whole column, unless the row holds a number and the column an integer above 2^63 or a
-  decimal.
+  whole column, except with an integer above 2^63 or a decimal: in the row itself, or in
+  the column when the row holds a number.
 - Rust and Node clients: a subscription whose `closed` frame arrived before its
   registration, with the buffer of early events full, waited for ever; it now ends. A
   connection with more than 1024 such frames without a subscription is closed.
@@ -102,11 +102,12 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   the application. The TypeScript client delivers `slow_consumer` past a full queue; in
   the Rust and Node clients a full queue can still lose this reason, not the end. `close()` of a cursor waits for
   the calls before it, so a `next()` after it opens nothing.
-- Write-ahead log: a damaged frame length no longer costs the valid entries behind it.
-  The start refuses with the file and the offset and leaves the file as it is; a really
-  torn tail is still cut. After a failed write that could not be undone the repository
-  asks for a restart instead of going on in a new segment, after which it could not be
-  opened. The metric of the number of segments counts rotations.
+- Write-ahead log: a damaged frame length no longer costs the valid entries behind it
+  when the last of them is whole. The start refuses with the file and the offset and
+  leaves the file as it is; a really torn tail is still cut, and with it the entries
+  behind a damaged length if the file has both. After a failed write that could not be
+  undone the repository asks for a restart instead of going on in a new segment, after
+  which it could not be opened. The metric of the number of segments counts rotations.
 - Release archives: the server archives contain the README written for them, all resource
   profiles and, on Linux, the systemd unit. The client attachments have their
   `.release-meta` files, and `VERIFY.md` covers all six archives. A release is created

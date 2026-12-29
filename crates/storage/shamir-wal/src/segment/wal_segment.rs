@@ -596,13 +596,13 @@ impl WalSegment {
         res
     }
 
-    /// Has this segment seen a write or fsync failure? A poisoned segment
-    /// refuses further appends; the leader must rotate to a fresh file.
     /// The file may end in a torn frame that only the repair of an open removes.
     pub(crate) fn rollback_unproven(&self) -> bool {
         self.rollback_unproven.load(Ordering::Acquire)
     }
 
+    /// Has this segment seen a write or fsync failure? A poisoned segment
+    /// refuses further appends; the leader must rotate to a fresh file.
     /// Read-only probe (no lock) — used by the segment-set / group-commit
     /// leader to decide whether to keep appending or force a rotation.
     pub fn is_poisoned(&self) -> bool {
@@ -662,7 +662,7 @@ impl WalSegment {
 
     /// Whether the last, broken frame at `offset` hides a valid later one: the
     /// checksum does not cover the length, so a damaged length looks like a torn
-    /// tail. Only a frame that ends exactly with the file counts: a value may hold
+    /// tail. Only an entry that ends exactly with the file counts: a value may hold
     /// a copy of a frame, but the rest of that value follows it. Bounded: one
     /// frame is read, and checksums cost at most one more.
     fn hides_valid_frame(path: &std::path::Path, offset: u64, file_len: u64) -> DbResult<bool> {
@@ -703,7 +703,8 @@ impl WalSegment {
             }
             let end = start + len + 8;
             let expected = u32::from_le_bytes(bytes[start + 4 + len..end].try_into().unwrap());
-            if crc32fast::hash(&bytes[start + 4..start + 4 + len]) == expected {
+            let payload = &bytes[start + 4..start + 4 + len];
+            if crc32fast::hash(payload) == expected && WalEntryV2::decode(payload).is_ok() {
                 return Ok(true);
             }
         }

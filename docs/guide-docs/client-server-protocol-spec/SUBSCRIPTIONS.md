@@ -507,9 +507,10 @@ Semantics:
   latest 1,024 closed subscriptions are remembered, until the connection ends
   or the id is registered again (the server gives each subscription of a
   connection a new id).
-- **Terminal marker.** The definitive end of the subscription stream is the `closed`
-  push (which the bridge emits on its way out). Frames arriving *after* `closed` for
-  the same `sub` are protocol violations.
+- **Terminal marker.** The reply to `UnsubscribeOp` is the end of the subscription; no
+  `closed` follows it, so do not wait for one. The `closed` push ends a subscription
+  that the server ends. Frames arriving *after* `closed` for the same `sub` are
+  protocol violations.
 
 ---
 

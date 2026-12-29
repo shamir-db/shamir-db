@@ -1,7 +1,9 @@
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use crate::durable_dir::{
-    create_dir_all_synced, fail_next_sync_of, open_dir_synced, synced_under, SyncedDir,
+    create_dir_all_synced, fail_next_sync_of, fail_next_sync_with, open_dir_synced, synced_under,
+    SyncedDir,
 };
 
 fn entry(dir: PathBuf, new_entry: PathBuf) -> SyncedDir {
@@ -86,6 +88,34 @@ fn opening_data_after_an_interrupted_parent_mkdir_syncs_each_parent() {
             entry(a, data),
         ]
     );
+}
+
+// The data directory is a mount point, or the level above it is one.
+#[test]
+fn only_a_directory_that_was_there_may_lie_where_directories_cannot_be_synced() {
+    for kind in [ErrorKind::InvalidInput, ErrorKind::Unsupported] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mounted = root.join("mounted");
+        std::fs::create_dir(&mounted).unwrap();
+
+        fail_next_sync_with(root, kind);
+        open_dir_synced(&mounted).unwrap();
+        assert!(synced_under(root).is_empty(), "the failure was met");
+
+        let data = mounted.join("data");
+        fail_next_sync_with(root, kind);
+        open_dir_synced(&data).unwrap();
+        assert_eq!(
+            synced_under(root),
+            vec![entry(mounted.clone(), data.clone())]
+        );
+
+        let new = data.join("new");
+        fail_next_sync_with(&data, kind);
+        assert!(open_dir_synced(&new).is_err());
+        assert!(!new.exists());
+    }
 }
 
 #[test]

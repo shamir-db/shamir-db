@@ -12,6 +12,8 @@
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::symlink;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
@@ -106,6 +108,31 @@ fn backup_rejects_non_utf8_files_and_empty_directories() {
             "failed backup must not leave a manifest"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn backup_leaves_out_a_link_whatever_its_name() {
+    let root = TempDir::new().expect("temp root");
+    let (source, target) = (root.path().join("source"), root.path().join("target"));
+    fs::create_dir(&source).expect("create source");
+    fs::create_dir(&target).expect("create target");
+    fs::write(source.join("kept"), b"kept").expect("write a file");
+    for name in [b"link".as_slice(), b"link-\xff".as_slice()] {
+        let link = source.join(std::ffi::OsStr::from_bytes(name));
+        symlink("kept", link).expect("create a link");
+    }
+
+    let (mut bytes, mut files) = (0u64, 0u64);
+    copy_dir_recursive(&source, &target, &mut bytes, &mut files, true, true, None)
+        .expect("links are left out, not refused");
+
+    let copied: Vec<_> = fs::read_dir(&target)
+        .expect("read target")
+        .map(|entry| entry.expect("read entry").file_name())
+        .collect();
+    assert_eq!(copied, ["kept"]);
+    assert_eq!((bytes, files), (4, 1));
 }
 
 #[test]
