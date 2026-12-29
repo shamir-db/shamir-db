@@ -95,6 +95,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Subscriptions: the server offers the reason of an end (`slow_consumer`, an error) and
   `closed` until the client's queue takes them. With a full queue both were lost, and the
   client waited for ever on a live connection.
+- TypeScript and Node clients: a `closed` that arrives early is kept with full buffers,
+  `slow_consumer` ends the subscription and is delivered past a full queue, and after a
+  local stop no waiting event reaches the application. `close()` of a cursor waits for
+  the calls before it, so a `next()` after it opens nothing.
+- Write-ahead log: a damaged frame length no longer costs the valid entries behind it.
+  The start refuses with the file and the offset and leaves the file as it is; a really
+  torn tail is still cut. After a failed write that could not be undone the repository
+  asks for a restart instead of going on in a new segment, after which it could not be
+  opened. The metric of the number of segments counts rotations.
 - Release archives: the server archives contain the README written for them, all resource
   profiles and, on Linux, the systemd unit. The client attachments have their
   `.release-meta` files, and `VERIFY.md` covers all six archives. A release is created
