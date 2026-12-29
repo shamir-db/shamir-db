@@ -115,6 +115,17 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   the rebuild at start, the switch to SQ8, compaction) could stay without links, and a search did
   not find them. A saved snapshot keeps such a graph over a restart; dropping and
   creating the index again repairs it.
+- Vector index with SQ8: a snapshot taken while the quantizer was being trained could
+  leave the index without some or all records after a restart. No snapshot is taken
+  during the training any more. At the start every record must have its vector;
+  otherwise the index is rebuilt from the table, which also repairs snapshots that are
+  already damaged. The number of records no longer counts ids that no record has.
+- Backup: an offline backup refuses a file or directory name that is not UTF-8, with its
+  path. Before, the backup was reported as ready and no restore accepted it.
+- Logical import: a table with a schema version or a validator reference is refused, as
+  the import cannot restore them. The import holds at most four transactions open,
+  however many repositories the dump has. Repeating an import ignores the other databases
+  of the target, reports a cancellation as one, and always releases the target.
 - The `restore` audit entry gives the number of accounts put into quarantine; it gave
   the number of accounts whose sessions the restore ended, which can be smaller. The
   command prints both.
