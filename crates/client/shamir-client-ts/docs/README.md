@@ -976,7 +976,7 @@ for await (const event of subs.open) {
 await subs.open.unsubscribe();
 ```
 
-`break`, `close()` and the function returned by `on()` only stop reading in this
+`break`, `return()` and the function returned by `on()` only stop reading in this
 client; the server keeps the subscription until the connection closes or
 `unsubscribe()` ends it.
 
