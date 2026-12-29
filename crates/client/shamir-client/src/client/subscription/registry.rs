@@ -491,7 +491,7 @@ impl SubscriptionRegistry {
             if let Some(hook) = after_apply {
                 hook.fire().await;
             }
-            if let Some((slot, displaced)) = evicted {
+            if let Ok(Some((slot, displaced))) = evicted {
                 self.evict_displaced(slot, displaced);
             }
             self.route_cleanup(id);
