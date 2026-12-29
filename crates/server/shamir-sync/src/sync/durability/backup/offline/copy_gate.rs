@@ -277,10 +277,13 @@ fn copy_tree(
             if let Some(ledger) = ledger {
                 return Err(CopyGateError::UnmanifestedFile(ledger.relative(&path)));
             }
-            return Err(CopyGateError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("backup path {:?} is not valid UTF-8", path),
-            )));
+            // Links and the like are left out below, whatever their name.
+            if matches!(kind, EntryKind::Dir | EntryKind::File) {
+                return Err(CopyGateError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("backup path {:?} is not valid UTF-8", path),
+                )));
+            }
         }
         let source = real.join(&file_name);
         match kind {

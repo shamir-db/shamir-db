@@ -386,7 +386,8 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   miss candidates or return wrong nearest-neighbour results.
   Some of the missing writes are repaired by delta replay; no permanent
   loss of a committed row has been confirmed, but a snapshot alone is not
-  a durability guarantee. If searches after a restart disagree with what the
+  a durability guarantee. A record without any vector makes the start rebuild
+  the index by itself. If searches after a restart disagree with what the
   table holds, check the records themselves, then drop and recreate the vector
   index: it is rebuilt from the records. See
   `docs/dev-artifacts/design/vector-snapshot-consistency.md`.

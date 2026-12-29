@@ -563,16 +563,10 @@ impl WalSegment {
     pub async fn sync(&self) -> DbResult<()> {
         let file = Arc::clone(&self.file);
         let poisoned = Arc::clone(&self.poisoned);
-        let rollback_unproven = Arc::clone(&self.rollback_unproven);
         #[cfg(test)]
         let fail_sync = self.fail_next_sync.swap(false, Ordering::AcqRel);
         let res = spawn_blocking(move || -> DbResult<()> {
             let f = file.lock().expect("WalSegment file mutex poisoned");
-            if rollback_unproven.load(Ordering::Acquire) {
-                return Err(DbError::Storage(
-                    "WalSegment has an unproven rollback; reopen required".into(),
-                ));
-            }
             #[cfg(test)]
             let result = if fail_sync {
                 Err(std::io::Error::new(
@@ -604,6 +598,11 @@ impl WalSegment {
 
     /// Has this segment seen a write or fsync failure? A poisoned segment
     /// refuses further appends; the leader must rotate to a fresh file.
+    /// The file may end in a torn frame that only the repair of an open removes.
+    pub(crate) fn rollback_unproven(&self) -> bool {
+        self.rollback_unproven.load(Ordering::Acquire)
+    }
+
     /// Read-only probe (no lock) — used by the segment-set / group-commit
     /// leader to decide whether to keep appending or force a rotation.
     pub fn is_poisoned(&self) -> bool {
@@ -663,7 +662,9 @@ impl WalSegment {
 
     /// Whether the last, broken frame at `offset` hides a valid later one: the
     /// checksum does not cover the length, so a damaged length looks like a torn
-    /// tail. Bounded: one frame is read, and checksums cost at most one more.
+    /// tail. Only a frame that ends exactly with the file counts: a value may hold
+    /// a copy of a frame, but the rest of that value follows it. Bounded: one
+    /// frame is read, and checksums cost at most one more.
     fn hides_valid_frame(path: &std::path::Path, offset: u64, file_len: u64) -> DbResult<bool> {
         const SCAN_LIMIT: u64 = (MAX_FRAME_BYTES + 8) as u64;
         const CRC_BUDGET: usize = MAX_FRAME_BYTES;
@@ -684,14 +685,13 @@ impl WalSegment {
         for magic in bytes
             .windows(4)
             .enumerate()
+            .skip(5) // the broken frame itself has its mark at 4
+            .rev()
             .filter_map(|(i, win)| (win == b"WAL2").then_some(i))
         {
-            if magic < 4 {
-                continue;
-            }
             let start = magic - 4;
             let len = u32::from_le_bytes(bytes[start..magic].try_into().unwrap()) as usize;
-            if !(4..=MAX_FRAME_BYTES).contains(&len) || start + len + 8 > bytes.len() {
+            if !(4..=MAX_FRAME_BYTES).contains(&len) || start + len + 8 != bytes.len() {
                 continue;
             }
             crc_bytes = crc_bytes.saturating_add(len);

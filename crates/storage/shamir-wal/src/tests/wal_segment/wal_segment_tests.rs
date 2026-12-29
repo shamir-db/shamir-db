@@ -84,7 +84,7 @@ async fn rollback_failure_blocks_poison_rotation_until_reopen() {
 }
 
 #[tokio::test]
-async fn repair_truncates_real_torn_tail_with_embedded_invalid_wal2() {
+async fn repair_truncates_a_torn_tail_with_an_embedded_frame() {
     let dir = TempDir::new().unwrap();
     let path = seg_path(&dir);
     let seg = WalSegment::open(path.clone()).await.unwrap();
@@ -93,14 +93,21 @@ async fn repair_truncates_real_torn_tail_with_embedded_invalid_wal2() {
     let mut bytes = std::fs::read(&path).unwrap();
     let good_len = bytes.len();
 
-    // The torn payload includes the WAL2 marker but is not a valid frame.
-    // Recovery must not mistake these bytes for a later record.
-    bytes.extend_from_slice(&1000u32.to_le_bytes());
-    bytes.extend_from_slice(b"prefix-WAL2-invalid");
-    std::fs::write(&path, &bytes).unwrap();
+    // The torn payload includes the WAL2 marker, or a whole valid frame that a
+    // client has stored. Recovery must not mistake either for a later record.
+    let stored_frame = bytes.clone();
+    for torn in [
+        b"prefix-WAL2-invalid".to_vec(),
+        [&stored_frame[..], b"rest"].concat(),
+    ] {
+        bytes.truncate(good_len);
+        bytes.extend_from_slice(&1000u32.to_le_bytes());
+        bytes.extend_from_slice(&torn);
+        std::fs::write(&path, &bytes).unwrap();
 
-    seg.repair_torn_tail().await.unwrap();
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), good_len as u64);
+        seg.repair_torn_tail().await.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), good_len as u64);
+    }
 }
 
 #[tokio::test]

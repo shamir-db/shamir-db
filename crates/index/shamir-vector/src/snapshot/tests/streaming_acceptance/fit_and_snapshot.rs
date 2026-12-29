@@ -116,7 +116,7 @@ async fn a_fit_during_the_dump_publishes_nothing() {
 }
 
 #[tokio::test]
-async fn no_dump_while_a_fit_runs_or_after_it_failed_half_way() {
+async fn no_dump_while_a_fit_runs_and_a_whole_one_after_it_failed_half_way() {
     let store = memory();
     let adapter = adapter(true);
     let hook = install_fit_test_hook(&adapter);
@@ -126,16 +126,16 @@ async fn no_dump_while_a_fit_runs_or_after_it_failed_half_way() {
     assert!(!adapter.is_quantized());
     let running = dump_snapshot_with_gen(&adapter, &store, KS, 0).await;
     assert!(matches!(running, Err(SnapshotError::Backend(_))));
+    let published = read_manifest(&store, KS).await;
+    assert!(matches!(published, Err(SnapshotError::NotFound)));
 
     hook.release.notify_one();
     wait_for_fit(&adapter).await;
     assert!(adapter.is_quantized() && adapter.f32_graph_present());
-    let half_way = dump_snapshot_with_gen(&adapter, &store, KS, 0).await;
-    assert!(matches!(half_way, Err(SnapshotError::Backend(_))));
-    assert!(matches!(
-        read_manifest(&store, KS).await,
-        Err(SnapshotError::NotFound)
-    ));
+    dump_snapshot_with_gen(&adapter, &store, KS, 0)
+        .await
+        .unwrap();
+    assert_whole(&load_snapshot(&store, KS).await.unwrap(), 256);
 }
 
 #[tokio::test]
@@ -170,6 +170,9 @@ async fn a_record_without_a_node_or_a_code_gets_it_at_the_load() {
             .unwrap();
         edit_sidecar(&store, KS, |sidecar| {
             sidecar.rid_to_internal.push((rid(count), count));
+            // The scan of the map met this record twice.
+            let twice = sidecar.rid_to_internal[0];
+            sidecar.rid_to_internal.push(twice);
             sidecar.vectors.push((count, vector(count)));
             // Two more numbers were given out and never named.
             sidecar.next_id = count + 3;

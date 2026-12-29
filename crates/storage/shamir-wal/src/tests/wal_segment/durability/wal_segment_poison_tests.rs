@@ -271,7 +271,9 @@ async fn rv_wal_99f291ce_rollback_failure_poisons_without_recovery() {
         (good_bytes.len() + 7) as u64,
         "file must NOT have been rolled back"
     );
-    assert!(seg.sync().await.is_err(), "unproven rollback cannot sync");
+    assert!(seg.rollback_unproven());
+    // The entries before the torn one still get their protection.
+    seg.sync().await.unwrap();
 }
 
 /// Once a segment has seen a write/sync failure, further `append_batch` calls

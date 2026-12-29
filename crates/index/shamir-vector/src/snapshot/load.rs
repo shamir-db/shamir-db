@@ -388,8 +388,14 @@ pub(crate) async fn load_snapshot_with_intent(
         None => point_ids(&hnsw),
     };
     let tombstoned: TFxSet<usize> = tombstones.iter().copied().collect();
+    // The scan of a map that shrinks can meet a record twice: its newer id counts.
+    let mut id_of: TFxMap<RecordId, usize> = TFxMap::default();
+    for (rid, internal) in rid_to_internal_pairs {
+        let id = id_of.entry(rid).or_insert(internal);
+        *id = internal.max(*id);
+    }
     let mut live: TFxMap<usize, RecordId> = TFxMap::default();
-    for (rid, internal) in &rid_to_internal_pairs {
+    for (rid, internal) in &id_of {
         if !tombstoned.contains(internal) && live.insert(*internal, *rid).is_some() {
             return Err(SnapshotError::Corrupt(
                 "two records share one internal id".into(),
@@ -429,7 +435,7 @@ pub(crate) async fn load_snapshot_with_intent(
     for (internal, rid) in rid_map_pairs {
         let _ = rid_map.insert_sync(internal, rid);
     }
-    for (rid, internal) in rid_to_internal_pairs {
+    for (rid, internal) in id_of {
         let _ = rid_to_internal.insert_sync(rid, internal);
     }
     for internal in dead {

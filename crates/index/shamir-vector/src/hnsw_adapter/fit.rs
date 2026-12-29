@@ -284,17 +284,15 @@ impl HnswAdapter {
     }
 
     /// The representation a snapshot may record: `(fits started, quantized)`.
-    /// `None` while a fit runs, and after one that failed behind its
-    /// publication: the u8 graph then misses records. Two equal answers around
-    /// a dump prove that no fit touched it.
+    /// `None` while a fit runs. Two equal answers around a dump prove that no fit
+    /// touched it. After a fit that failed behind its publication the u8 graph
+    /// can miss records; the f32 vectors are still dumped, and the load adds them.
     pub(crate) fn settled_representation(&self) -> Option<(u64, bool)> {
         let epoch = self.state.fit_epoch.load(Ordering::Acquire);
         if self.state.fit_in_flight.load(Ordering::Acquire) {
             return None;
         }
-        let quantized = self.is_quantized();
-        let incomplete = quantized && self.state.hnsw.load().is_some();
-        (!incomplete).then_some((epoch, quantized))
+        Some((epoch, self.is_quantized()))
     }
 
     /// Wait for a running fit, at most `limit`.

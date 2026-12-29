@@ -515,6 +515,11 @@ impl SegmentSet {
                 g.active_seq + 1,
             )
         };
+        if sealed.rollback_unproven() {
+            return Err(DbError::Storage(
+                "WAL segment ends in a write that could not be undone; reopen required".into(),
+            ));
+        }
         let sealed_path = self.dir.join(seg_file_name(sealed_seq));
         {
             let _sync = self.sync_gate.lock().await;
