@@ -84,7 +84,7 @@ This reference separates fixed implementation ceilings from configurable default
   from the first enqueue attempt through queue retries until its write
   completes or the queued message is discarded. If the reservation cannot be
   made, the frame is dropped immediately and the existing slow-consumer
-  shutdown path runs (terminal notifications remain best-effort). Queue-full
+  shutdown path runs (its two last frames are offered until the queue takes them or the connection ends). Queue-full
   retries are unchanged: at most 100 attempts with 5 ms between attempts —
   495 ms of retry sleep per frame, plus executor scheduling latency. Not
   charged: the temporary framing/encoding allocations made while wrapping a

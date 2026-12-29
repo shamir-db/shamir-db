@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 
+use num_bigint::BigInt;
 use shamir_collections::TSet;
 use shamir_types::record_view::ScalarRef;
 use shamir_types::types::numeric_key::numeric_eq_values;
@@ -11,6 +12,15 @@ use indexmap::Equivalent;
 use std::hash::{Hash, Hasher};
 
 use crate::query::filter::evaluation::semantics::numeric_cmp::cmp_i64_f64;
+
+/// Whether `text` is the decimal form of a `Big` member. Parsed once and looked
+/// up by hash; the same rule as `numeric_eq_values` for `Big` and `Str`.
+pub(super) fn set_contains_big_text(set: &TSet<QueryValue>, text: &str) -> bool {
+    !text.contains('_')
+        && text
+            .parse::<BigInt>()
+            .is_ok_and(|n| set.contains(&QueryValue::Big(n)))
+}
 
 #[inline]
 pub(super) fn set_contains_coercing(
@@ -291,12 +301,8 @@ pub(super) fn set_contains_coercing_qv(
             // Gated fast miss (#2724); a NaN probe already returned above.
             has_dec_big && exact_numeric_scan(set, qv)
         }
-        QueryValue::Str(_) => {
-            set.contains(qv)
-                || (has_dec_big
-                    && set.iter().any(|member| {
-                        matches!(member, QueryValue::Big(_)) && numeric_eq_values(member, qv)
-                    }))
+        QueryValue::Str(text) => {
+            set.contains(qv) || (has_dec_big && set_contains_big_text(set, text))
         }
         QueryValue::Dec(_) => set.contains(qv) || exact_numeric_scan(set, qv),
         QueryValue::Big(_) => {

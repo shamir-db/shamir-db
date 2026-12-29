@@ -458,6 +458,10 @@ push activity the first `event` frames can race ahead of the `sub` assignment.
 Clients MUST buffer push frames whose `sub` id is not yet registered locally, up to
 **256 frames per unknown sub**. When the buffer is full, the **newest** frame is
 dropped (the older buffered frames are retained — they represent the earliest state).
+The end of the subscription is the exception: a `closed` MUST be kept beyond this limit,
+or the stream never ends. The reference clients keep one per `sub`, and up to 1,024 of
+subscriptions without other buffered frames; past that the Rust and Node clients close
+the connection and the TypeScript client forgets the oldest.
 
 | Reference client    | Cap   | Drop policy                    | Diagnostic on drop                                   |
 |---------------------|-------|--------------------------------|------------------------------------------------------|
@@ -495,7 +499,8 @@ Semantics:
 - **Closed marks.** Once the application closes a subscription, the Rust,
   Node and TypeScript clients discard its late frames. A frame for a `sub`
   that is not registered yet is held: at most 256 per `sub`, 1,024 frames and
-  32 MiB of data per connection; further ones are dropped. The ids of the
+  32 MiB of data per connection; further ones are dropped, except `closed`
+  (§11). The ids of the
   latest 1,024 closed subscriptions are remembered, until the connection ends
   or the id is registered again (the server gives each subscription of a
   connection a new id).

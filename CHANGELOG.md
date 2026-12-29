@@ -82,7 +82,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - `contains_any` finds an integer above 2^63 given as text, as `contains` and
   `contains_all` did; a write whose condition negates it no longer selects such rows.
   `in` and `not in` over a column of another query match a stored text integer with a
-  large integer of that column and no longer walk the whole column for every row.
+  large integer of that column. A row without a match no longer costs a walk over the
+  whole column, unless the row holds a number and the column an integer above 2^63 or a
+  decimal.
 - Rust and Node clients: a subscription whose `closed` frame arrived before its
   registration, with the buffer of early events full, waited for ever; it now ends. A
   connection with more than 1024 such frames without a subscription is closed.
@@ -96,8 +98,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   `closed` until the client's queue takes them. With a full queue both were lost, and the
   client waited for ever on a live connection.
 - TypeScript and Node clients: a `closed` that arrives early is kept with full buffers,
-  `slow_consumer` ends the subscription and is delivered past a full queue, and after a
-  local stop no waiting event reaches the application. `close()` of a cursor waits for
+  `slow_consumer` ends the subscription, and after a local stop no waiting event reaches
+  the application. The TypeScript client delivers `slow_consumer` past a full queue; in
+  the Rust and Node clients a full queue can still lose this reason, not the end. `close()` of a cursor waits for
   the calls before it, so a `next()` after it opens nothing.
 - Write-ahead log: a damaged frame length no longer costs the valid entries behind it.
   The start refuses with the file and the offset and leaves the file as it is; a really

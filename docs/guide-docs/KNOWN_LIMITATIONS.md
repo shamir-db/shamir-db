@@ -496,15 +496,16 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   attempts (100), with 5 ms between attempts — 495 ms of retry sleep per
   frame, plus executor scheduling latency. If the reservation cannot be
   made, the frame is dropped immediately and the existing slow-consumer
-  shutdown path runs; on retry exhaustion the bridge attempts
-  `slow_consumer`, then `closed` (both best-effort), and tears the
-  subscription down. The temporary framing/encoding copies made while
+  shutdown path runs; on retry exhaustion the bridge offers
+  `slow_consumer`, then `closed`, until the queue takes them or the
+  connection ends, and tears the subscription down. The temporary
+  framing/encoding copies made while
   wrapping a frame stay outside the ledger. No event is silently dropped
   while the subscription stays open; the client must reconcile out-of-band
   and re-subscribe. See
   `crates/server/shamir-server/src/engine/subscriptions/flow/push.rs` (bounded retry)
   and `crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`
-  (best-effort terminal notification).
+  (the end of a subscription).
 
 ## 5. Replication
 
@@ -1041,9 +1042,9 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   approximation (see the FG-6/CR-C5 entry above) since `F64` is itself an
   inherently imprecise column type there.
 - **`variance` and `stddev` refuse widely spread values.** They count in decimals of
-  28 digits, so squares above about 7.9e28 end with `out_of_range`; timestamps in
-  nanoseconds reach that when they lie a few days apart. Convert them to a larger unit
-  in the aggregated expression.
+  28 digits: when the squared deviations of all rows add up to more than about 7.9e28,
+  the query ends with `out_of_range`. Timestamps in nanoseconds reach that when they lie
+  a few days apart. Convert them to a larger unit in the aggregated expression.
 
 ## 8. `ttl_ms`
 

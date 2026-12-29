@@ -481,7 +481,7 @@ test('late pushes of released subscriptions never starve a new one', async () =>
   assert.equal(router.earlyDropped, 0, 'late pushes consumed the early budget');
   assert.deepEqual(received.map(ev => Number(ev.seq)), [7]);
   // The pumps end when the fake native runs out of pushes.
-  for (let sub = 1; sub <= 4; sub += 1) await drained(BigInt(sub), 2);
+  for (let sub = 1; sub <= 4; sub += 1) await drained(BigInt(sub), 1);
   await drained(50n, 1);
   assert.deepEqual(
     subscriptionCalls.filter(([op]) => op === 'open').map(([, id]) => Number(id)),

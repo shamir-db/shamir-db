@@ -37,7 +37,9 @@ use crate::query::filter::evaluation::semantics::resolve::{
 mod membership;
 mod text_index;
 
-use self::membership::{contains_all_set_match, set_contains_coercing, set_contains_coercing_qv};
+use self::membership::{
+    contains_all_set_match, set_contains_big_text, set_contains_coercing, set_contains_coercing_qv,
+};
 
 // Reexported instead of widening `membership` itself: the module stays
 // private, callers go through `filter_node`.
@@ -541,10 +543,8 @@ impl FilterNode {
                                 Some(v) => {
                                     set_contains_coercing(set, v, *has_dec_big)
                                         || (*has_dec_big
-                                            && matches!(v, ScalarRef::Str(_))
-                                            && set.iter().any(|m| {
-                                                matches!(m, QueryValue::Big(_)) && equals(m)
-                                            }))
+                                            && matches!(v, ScalarRef::Str(text)
+                                                if set_contains_big_text(set, text)))
                                 }
                                 None => set.iter().any(equals),
                             };
