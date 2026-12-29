@@ -24,7 +24,8 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   set by the client. The default `User-Agent` is `shamir-db`, trailers after a chunked
   body are dropped, and the texts of transport errors changed. A `Host` header that
   differs from the url is refused, as are more than 1024 request headers. On Windows
-  revoked certificates are no longer detected. `CurlNetGateway` is now `HttpNetGateway`.
+  revoked certificates are no longer detected, and a public root certificate that is
+  not installed yet is not downloaded. `CurlNetGateway` is now `HttpNetGateway`.
 - Administrative shell: a write whose connection was lost after it was sent ends
   with `outcome_unknown` and exit code 7, no longer with `connection_lost` and
   code 2, which a script could take for a connection that never opened.
@@ -56,7 +57,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ### Fixed
 - Vector index: records inserted at the same time into an empty graph (the first batch,
-  the rebuild at start, the switch to SQ8) could stay without links, and a search did
+  the rebuild at start, the switch to SQ8, compaction) could stay without links, and a search did
   not find them. A saved snapshot keeps such a graph over a restart; dropping and
   creating the index again repairs it.
 - The `restore` audit entry gives the number of accounts put into quarantine; it gave
