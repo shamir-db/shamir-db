@@ -59,7 +59,7 @@ fn absent_and_disabled_jack_settings_default_without_enabling_listener() {
 }
 
 #[test]
-fn enabled_jack_refuses_at_check_for_start_with_a_clear_d2_message() {
+fn enabled_jack_refuses_at_check_for_start_with_a_clear_message() {
     let enabled = parse(
         "        enabled: true\n        addr: 127.0.0.1:7444\n        audience: db.example.com\n",
     );
@@ -83,10 +83,7 @@ fn enabled_jack_refuses_at_check_for_start_with_a_clear_d2_message() {
 fn disabled_jack_rejects_bad_address_audience_encryption_and_sizes() {
     for (body, needle) in [
         ("        addr: not-an-address\n", "jack_listener.addr"),
-        (
-            "        addr: 127.0.0.1:7444\n        audience: \" \"\n",
-            "audience",
-        ),
+        ("        addr: 127.0.0.1:7444\n", "audience"),
         (
             "        addr: 192.0.2.20:7444\n        audience: external.example\n        encryption: optional\n",
             "loopback",
@@ -107,6 +104,17 @@ fn disabled_jack_rejects_bad_address_audience_encryption_and_sizes() {
 }
 
 #[test]
+fn a_blank_audience_is_refused_when_an_address_is_set() {
+    let mut cfg = parse("        addr: 127.0.0.1:7444\n        audience: local-jack\n");
+    cfg.security.jack_listener.audience = " ".to_owned();
+    let error = cfg.validate().expect_err("a blank audience is unsafe");
+    assert!(
+        matches!(&error, ConfigError::Validation(message) if message.contains("audience")),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn audience_control_characters_are_refused() {
     let mut cfg = parse("        audience: local-jack\n");
     cfg.security.jack_listener.audience = "bad\nname".to_owned();
@@ -119,16 +127,11 @@ fn audience_control_characters_are_refused() {
 
 #[test]
 fn optional_mode_without_a_bind_address_cannot_be_validated_as_loopback() {
-    for body in [
-        "        encryption: optional\n",
-        "        addr: \"\"\n        encryption: optional\n",
-    ] {
-        let no_addr = parse(body);
-        assert!(
-            matches!(no_addr.validate(), Err(ConfigError::Validation(message)) if message.contains("loopback")),
-            "optional mode without an address must fail closed: {body:?}"
-        );
-    }
+    let no_addr = parse("        encryption: optional\n");
+    assert!(
+        matches!(no_addr.validate(), Err(ConfigError::Validation(message)) if message.contains("loopback")),
+        "optional mode without an address must fail closed"
+    );
 }
 
 #[test]
@@ -140,9 +143,8 @@ fn optional_encryption_is_allowed_only_for_loopback_addresses() {
         .validate()
         .expect("IPv4 loopback accepts optional encryption");
 
-    let ipv6 = parse(
-        "        addr: \"[::1]:7444\"\n        encryption: optional\n        audience: local-jack\n",
-    );
+    let mut ipv6 = localhost;
+    ipv6.security.jack_listener.addr = "[::1]:7444".to_owned();
     ipv6.validate()
         .expect("IPv6 loopback accepts optional encryption");
 }

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::{fresh_seed, MetaError, ServerMetaStore, KEY_JACK_ANSWER};
+use super::{encode, fresh_seed, MetaError, ServerMetaStore, KEY_JACK_ANSWER};
 
 #[derive(Serialize, Deserialize)]
 struct PersistedJackAnswer {
@@ -39,9 +39,7 @@ mod bytes32 {
 }
 
 fn encode_secret(value: &PersistedJackAnswer) -> Result<Zeroizing<Vec<u8>>, MetaError> {
-    rmp_serde::to_vec_named(value)
-        .map(Zeroizing::new)
-        .map_err(|error| MetaError::Encoding(format!("rmp encode {KEY_JACK_ANSWER}: {error}")))
+    encode(KEY_JACK_ANSWER, value).map(Zeroizing::new)
 }
 
 pub(crate) fn answer_key(
