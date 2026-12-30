@@ -510,9 +510,7 @@ fn retry_rejects_persisted_transform_schema() {
             target.join("shamir_db_meta.redb"),
         )))
         .unwrap();
-    let table = rt
-        .block_on(home.get_db("app").unwrap().get_table("main", "rows"))
-        .unwrap();
+    let table = rt.block_on(home.get_table("app", "main", "rows")).unwrap();
     assert_eq!(table.schema_transforms().len(), 1);
     drop(table);
     drop(home);
@@ -643,6 +641,8 @@ fn retry_rejects_changed_record_content_and_releases_target() {
     let table = rt.block_on(db.get_table("main", "rows")).unwrap();
     let key = RecordId([1; 16]);
     assert!(rt.block_on(table.delete(key)).unwrap());
+    // A direct delete is not in the write-ahead log.
+    rt.block_on(home.flush_all_waiting()).unwrap();
     drop(table);
     drop(db);
     drop(home);
