@@ -109,6 +109,7 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- After a server restart, clients now report an interrupted schema migration as in doubt instead of saying it is still running.
 - Embedded API: `ShamirDb::tx_execute*` refuses a batch for a repository other than the
   one its transaction began in (`tx_wrong_repo`), also one re-created under the same
   name. Before, such a write could land in the wrong repository or leave record locks
