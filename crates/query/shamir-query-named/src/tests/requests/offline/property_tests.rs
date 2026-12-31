@@ -286,6 +286,47 @@ fn valid_server_replies_return_as_equal_named_values() {
         decode_db_response(&reply_bytes).expect("the server reply decoder accepts this reply");
         let text = rendered(&read, &reply_bytes).unwrap();
         let reply = NamedReply::parse(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
+        let expected_records = expected
+            .iter()
+            .cloned()
+            .map(|body| QueryValue::Map([("body".to_owned(), body)].into_iter().collect()))
+            .collect();
+        let expected_response = QueryValue::Map(
+            [
+                ("id".to_owned(), QueryValue::Int(1)),
+                (
+                    "results".to_owned(),
+                    QueryValue::Map(
+                        [(
+                            "a".to_owned(),
+                            QueryValue::Map(
+                                [("records".to_owned(), QueryValue::List(expected_records))]
+                                    .into_iter()
+                                    .collect(),
+                            ),
+                        )]
+                        .into_iter()
+                        .collect(),
+                    ),
+                ),
+                (
+                    "execution_plan".to_owned(),
+                    QueryValue::List(vec![QueryValue::List(vec![QueryValue::from("a")])]),
+                ),
+                ("execution_time_us".to_owned(), QueryValue::Int(5)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let expected_reply = QueryValue::Map(
+            [
+                ("kind".to_owned(), QueryValue::from("batch")),
+                ("response".to_owned(), expected_response),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(reply.test_value(), &expected_reply, "{text}");
         assert_eq!(reply.kind(), "batch", "{text}");
         let response = reply.get("response").unwrap();
         assert_eq!(
@@ -309,7 +350,7 @@ fn valid_server_replies_return_as_equal_named_values() {
         );
         let records = reply.result("a").unwrap().records();
         assert_eq!(records.len(), expected.len(), "{text}");
-        for (record, expected) in records.iter().zip(expected) {
+        for (record, expected) in records.iter().zip(&expected) {
             let given = format!("{:?}", record.get("body").unwrap());
             assert_eq!(given, format!("{expected:?}"), "{text}");
         }

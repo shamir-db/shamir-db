@@ -41,6 +41,11 @@ impl NamedReply {
         Ok(Self(reply))
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_value(&self) -> &QueryValue {
+        &self.0
+    }
+
     /// What the reply is, such as `batch`, `tx_opened` or `cursor_page`.
     pub fn kind(&self) -> &str {
         let kind = self.get("kind").and_then(QueryValue::as_str);
