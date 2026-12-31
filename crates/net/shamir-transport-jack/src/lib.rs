@@ -126,6 +126,9 @@ pub use config::{
 #[cfg(feature = "testsupport")]
 #[doc(hidden)]
 pub use mcp_jack;
+#[cfg(feature = "testsupport")]
+#[doc(hidden)]
+pub use server::serve_stream;
 
 pub use dispatch::{
     JackConnectionGate, JackDispatchError, JackDispatchFuture, JackDispatcher, JackKey,
