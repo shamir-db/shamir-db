@@ -38,16 +38,18 @@ pub enum JackKeyLookup {
 /// but it is no proof: ask [`JackKeyLookup`] before anything is done for a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JackKeyRecall {
-    /// No account has an active key with this identifier.
+    /// No current account key record has this identifier.
     Absent,
-    /// Exactly one account has.
+    /// Exactly one account has a current key record.
     One {
         /// Ed25519 public key.
         public_key: [u8; 32],
         /// Name of the account.
         user_name: Arc<str>,
+        /// Whether the current directory record is active.
+        active: bool,
     },
-    /// More than one account has.
+    /// More than one account has a current key record.
     Ambiguous {
         /// Names of these accounts.
         user_names: Vec<Arc<str>>,

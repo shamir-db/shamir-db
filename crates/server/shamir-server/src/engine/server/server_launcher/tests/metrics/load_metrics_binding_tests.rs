@@ -184,6 +184,20 @@ fn assert_load(body: &str, expected: [i64; 7]) {
     {
         assert_eq!(series(body, name, kind), value, "{name}");
     }
+    let help = body
+        .lines()
+        .find(|line| line.starts_with("# HELP shamir_post_auth_rate_limit_rejected_total "))
+        .expect("post-auth counter HELP");
+    assert!(
+        help.contains("Native, REST and WebSocket")
+            && help.contains(
+                "mcp-jack post-auth rate-limit refusals increment shamir_jack_requests_total{outcome=\"not_run\"}"
+            )
+            && help.contains(
+                "shamir_jack_connections_total{result=\"key_request_limit\"} counts only per-key concurrency admission refusals"
+            ),
+        "post-auth counter HELP must name the JACK aggregate series, labels, and distinct concurrency scope: {help}"
+    );
     assert!(
         body.lines().map(sample_name).all(|name| {
             name != "shamir_sessions_active" && name != "shamir_admission_queue_depth"

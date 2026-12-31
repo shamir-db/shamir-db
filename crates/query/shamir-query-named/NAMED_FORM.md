@@ -415,9 +415,9 @@ A request that was refused, and a transaction that was not committed, is an `err
    |---|---|---|
    | `not_applied` | nothing of it: the server gives this answer before the first change, or a transaction undid all of it | send it again when `retryable` is `true`; otherwise correct what `code` names first |
    | `applied` | all of it was written, only a later step failed | go on as after a success, and do not send it again |
-   | `unknown` | some, all or nothing of it is in effect | read what it was to change, and send only what is missing |
+   | `unknown` | some, all or nothing of it is in effect | After an unsigned JACK answer to a write, including 503, do not read or repeat immediately; wait from signing at least `30 seconds + security.query_limits.max_execution_time_secs + 30 seconds`, then reconcile changed data and send only what is missing. Prefer a safe idempotent write or `expected_version` where possible. |
 
-   `not_applied` needs a proof, `unknown` does not. Where the server gives a code before the first change and
+   `not_applied` needs a proof, `unknown` does not. A `not_applied` in a verified, signed JACK database reply is distinct from an unsigned HTTP response: after a write, every unsigned answer—including 503—means `unknown`, never proof that nothing ran. A signed `not_applied` proves no change; retry the same request only when `retryable` is `true`. Where the server gives a code before the first change and
    also later, the outcome is `unknown`:
 
    1. A batch that is not transactional commits operation by operation, yet one error answers it all. Only the

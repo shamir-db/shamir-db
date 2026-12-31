@@ -85,17 +85,19 @@ fn connections_and_requests_are_counted_by_what_became_of_them() {
 #[test]
 fn a_key_of_two_accounts_is_counted_each_time() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let users = FjallUserDirectory::open(dir.path().join("users")).expect("directory");
+    let users = Arc::new(FjallUserDirectory::open(dir.path().join("users")).expect("directory"));
     users.attach_jack_key_index().expect("key index");
     for name in ["alice", "bob"] {
         insert_user(&users, name, false);
         enroll_key(&users, name, [7; 32]);
     }
-    let keys = DirectoryKeys::new(Arc::new(users));
+    let (audit, writer) = kept_audit();
+    let keys = DirectoryKeys::new(Arc::clone(&users), Arc::clone(&writer));
     let shared = jack_key_id(&Ed25519Keypair::from_seed(&[7; 32]).public_bytes());
     let text = scraped(|| {
         assert!(keys.lookup(&shared).is_none());
         assert!(keys.holder(&shared).is_none());
     });
     assert_shows(&text, "shamir_jack_ambiguous_keys_total 2");
+    assert!(audited(&audit, "auth_failed").is_empty());
 }

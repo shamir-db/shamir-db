@@ -1,5 +1,8 @@
 //! Lifecycle and hostile-state tests for the lock-free active-key index.
 
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
 use shamir_connect::common::crypto::{Ed25519Keypair, StoredKey};
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::server::admin::{ActiveKeys, UserDirectory};
@@ -13,6 +16,8 @@ use crate::auth_keys::record::{decode_auth_key, encode_auth_key_key};
 use crate::user_directory::jack_key_id::{jack_key_id, JackKeyLookup, JackKeyRecall};
 use crate::user_directory::record::strict_decode_user;
 use crate::user_directory::FjallUserDirectory;
+
+use super::super::{replace_account_with_limit, JackIndex, JackKeyHint};
 
 fn key(seed: u8) -> ([u8; 32], String) {
     let pair = Ed25519Keypair::from_seed(&[seed; 32]);
@@ -87,10 +92,6 @@ fn full_scan(directory: &FjallUserDirectory) -> Vec<JackScanEntry> {
         let Some(user_id) = user.user_id_array() else {
             continue;
         };
-        if user.disabled || user.credentials_quarantined {
-            continue;
-        }
-
         for guard in directory.auth_keys.prefix(&user_id[..]) {
             let (stored_key, value) = guard.into_inner().expect("authentication-key iteration");
             let raw_key = stored_key.as_ref();
@@ -103,7 +104,11 @@ fn full_scan(directory: &FjallUserDirectory) -> Vec<JackScanEntry> {
             let Ok(record) = decode_auth_key(kid, value.as_ref()) else {
                 continue;
             };
-            if !record.is_active() || record.credential_version != user.credential_epoch {
+            if !record.is_active()
+                || user.disabled
+                || user.credentials_quarantined
+                || record.credential_version != user.credential_epoch
+            {
                 continue;
             }
             let Ok(public_key) = <[u8; 32]>::try_from(record.public_key.as_slice()) else {
@@ -145,11 +150,13 @@ fn assert_matches_scan(directory: &FjallUserDirectory, key_id: &str) {
     // What the index remembers is the same without a look at the store.
     match (expected.as_slice(), directory.recall_jack_key(key_id)) {
         ([], JackKeyRecall::Absent) => {}
+        ([], JackKeyRecall::One { active: false, .. }) => {}
         (
             [(_, user_id, _, expected_key, _)],
             JackKeyRecall::One {
                 public_key,
                 user_name,
+                active: true,
             },
         ) => {
             assert_eq!(public_key, *expected_key);
@@ -225,6 +232,10 @@ fn transition_lifecycle_and_reopen_stay_equal_to_independent_scan() {
         .expect("revoke key");
     assert_matches_scan(&directory, &key_id);
     assert_eq!(directory.lookup_jack_key(&key_id), JackKeyLookup::Absent);
+    assert!(matches!(
+        directory.recall_jack_key(&key_id),
+        JackKeyRecall::One { active: false, .. }
+    ));
 
     let (_kid, key_id2) = enroll(&directory, "alice", 22);
     assert_matches_scan(&directory, &key_id2);
@@ -233,6 +244,15 @@ fn transition_lifecycle_and_reopen_stay_equal_to_independent_scan() {
         .expect("password change revokes keys");
     assert_matches_scan(&directory, &key_id2);
     assert_eq!(directory.lookup_jack_key(&key_id2), JackKeyLookup::Absent);
+    assert!(matches!(
+        directory.recall_jack_key(&key_id2),
+        JackKeyRecall::One { active: false, .. }
+    ));
+    assert_eq!(directory.lookup_jack_key(&key_id), JackKeyLookup::Absent);
+    assert!(matches!(
+        directory.recall_jack_key(&key_id),
+        JackKeyRecall::One { active: false, .. }
+    ));
 
     let (_kid, key_id3) = enroll(&directory, "alice", 23);
     assert_matches_scan(&directory, &key_id3);
@@ -241,16 +261,34 @@ fn transition_lifecycle_and_reopen_stay_equal_to_independent_scan() {
         .expect("quarantine");
     assert_matches_scan(&directory, &key_id3);
     assert_eq!(directory.lookup_jack_key(&key_id3), JackKeyLookup::Absent);
+    for revoked_key_id in [&key_id, &key_id2, &key_id3] {
+        assert!(matches!(
+            directory.recall_jack_key(revoked_key_id),
+            JackKeyRecall::One { active: false, .. }
+        ));
+    }
 
     drop(directory);
     let reopened = open_attached(&tmp);
     assert_matches_scan(&reopened, &key_id3);
     assert_eq!(reopened.lookup_jack_key(&key_id3), JackKeyLookup::Absent);
+    for revoked_key_id in [&key_id, &key_id2, &key_id3] {
+        assert!(matches!(
+            reopened.recall_jack_key(revoked_key_id),
+            JackKeyRecall::One { active: false, .. }
+        ));
+    }
     reopened
         .release_credential_quarantine("alice", &new_password_user(), "actor", 70)
         .expect("release quarantine");
     assert_matches_scan(&reopened, &key_id3);
     assert_eq!(reopened.lookup_jack_key(&key_id3), JackKeyLookup::Absent);
+    for revoked_key_id in [&key_id, &key_id2, &key_id3] {
+        assert!(matches!(
+            reopened.recall_jack_key(revoked_key_id),
+            JackKeyRecall::One { active: false, .. }
+        ));
+    }
 }
 
 #[test]
@@ -383,7 +421,7 @@ fn duplicate_current_key_id_is_ambiguous_and_disabled_import_is_absent() {
         )
         .expect("enroll first");
     assert_matches_scan(&directory, &key_id);
-    directory
+    let second = directory
         .enroll_auth_key(
             "bob",
             AuthKeyAlgorithm::Ed25519,
@@ -397,6 +435,14 @@ fn duplicate_current_key_id_is_ambiguous_and_disabled_import_is_absent() {
     assert!(matches!(
         directory.lookup_jack_key(&key_id),
         JackKeyLookup::Ambiguous { .. }
+    ));
+    directory
+        .revoke_auth_key("bob", &second.key.kid, "actor", 2)
+        .expect("revoke duplicate key");
+    assert_matches_scan(&directory, &key_id);
+    assert!(matches!(
+        directory.recall_jack_key(&key_id),
+        JackKeyRecall::One { active: true, .. }
     ));
 
     let disabled_id = directory
@@ -477,6 +523,107 @@ fn stale_credentials_lookup_rechecks_before_account_refresh() {
 }
 
 #[test]
+fn revoked_records_survive_disabled_account_refresh_and_reopen_without_exposing_active_keys() {
+    let tmp = TempDir::new().expect("tempdir");
+    let directory = open_attached(&tmp);
+    let user_id = user(&directory, "alice");
+    let (revoked_kid, revoked_key_id) = enroll(&directory, "alice", 65);
+    directory
+        .revoke_auth_key("alice", &revoked_kid, "actor", 2)
+        .expect("revoke key");
+    let (_active_kid, active_key_id) = enroll(&directory, "alice", 66);
+
+    let user_blob = directory
+        .users
+        .get(b"alice".as_slice())
+        .expect("user lookup")
+        .expect("user present");
+    let mut persisted_user = strict_decode_user(user_blob.as_ref()).expect("decode user");
+    persisted_user.disabled = true;
+    let changed_user = rmp_serde::to_vec_named(&persisted_user).expect("encode disabled user");
+    directory
+        .users
+        .insert(b"alice".as_slice(), changed_user.as_slice())
+        .expect("write disabled user");
+    directory
+        .db
+        .persist(fjall::PersistMode::SyncAll)
+        .expect("persist disabled user");
+    directory.refresh_jack_accounts(&[user_id]);
+
+    assert_matches_scan(&directory, &revoked_key_id);
+    assert_eq!(
+        directory.lookup_jack_key(&revoked_key_id),
+        JackKeyLookup::Absent
+    );
+    assert!(matches!(
+        directory.recall_jack_key(&revoked_key_id),
+        JackKeyRecall::One { active: false, .. }
+    ));
+    assert_matches_scan(&directory, &active_key_id);
+    assert_eq!(
+        directory.lookup_jack_key(&active_key_id),
+        JackKeyLookup::Absent
+    );
+    assert_eq!(
+        directory.recall_jack_key(&active_key_id),
+        JackKeyRecall::Absent
+    );
+
+    persisted_user.disabled = false;
+    persisted_user.credentials_quarantined = true;
+    let changed_user = rmp_serde::to_vec_named(&persisted_user).expect("encode quarantined user");
+    directory
+        .users
+        .insert(b"alice".as_slice(), changed_user.as_slice())
+        .expect("write quarantined user");
+    directory
+        .db
+        .persist(fjall::PersistMode::SyncAll)
+        .expect("persist quarantined user");
+    directory.refresh_jack_accounts(&[user_id]);
+    assert_matches_scan(&directory, &revoked_key_id);
+    assert_eq!(
+        directory.lookup_jack_key(&revoked_key_id),
+        JackKeyLookup::Absent
+    );
+    assert!(matches!(
+        directory.recall_jack_key(&revoked_key_id),
+        JackKeyRecall::One { active: false, .. }
+    ));
+    assert_matches_scan(&directory, &active_key_id);
+    assert_eq!(
+        directory.lookup_jack_key(&active_key_id),
+        JackKeyLookup::Absent
+    );
+    assert_eq!(
+        directory.recall_jack_key(&active_key_id),
+        JackKeyRecall::Absent
+    );
+
+    drop(directory);
+    let reopened = open_attached(&tmp);
+    assert_matches_scan(&reopened, &revoked_key_id);
+    assert_eq!(
+        reopened.lookup_jack_key(&revoked_key_id),
+        JackKeyLookup::Absent
+    );
+    assert!(matches!(
+        reopened.recall_jack_key(&revoked_key_id),
+        JackKeyRecall::One { active: false, .. }
+    ));
+    assert_matches_scan(&reopened, &active_key_id);
+    assert_eq!(
+        reopened.lookup_jack_key(&active_key_id),
+        JackKeyLookup::Absent
+    );
+    assert_eq!(
+        reopened.recall_jack_key(&active_key_id),
+        JackKeyRecall::Absent
+    );
+}
+
+#[test]
 fn malformed_account_key_is_evicted_and_later_writes_still_refresh() {
     let tmp = TempDir::new().expect("tempdir");
     let directory = open_attached(&tmp);
@@ -542,6 +689,86 @@ fn malformed_account_key_is_evicted_and_later_writes_still_refresh() {
     );
     assert!(directory.jack_snapshot().is_empty());
     assert_matches_scan(&directory, "");
+}
+
+#[test]
+fn inactive_hint_capacity_is_bounded_reclaimed_and_never_blocks_active_keys() {
+    fn hint(user_id: [u8; 16], kid: &str, active: bool) -> JackKeyHint {
+        JackKeyHint {
+            user_id,
+            kid: kid.to_string(),
+            public_key: [kid.as_bytes()[0]; 32],
+            user_name: Arc::from(format!("user-{}", user_id[0])),
+            active,
+        }
+    }
+
+    fn has_hint(index: &JackIndex, key_id: &str, user_id: [u8; 16], active: bool) -> bool {
+        index
+            .by_key_id
+            .peek_with(key_id, |_, hints| {
+                hints
+                    .iter()
+                    .any(|hint| hint.user_id == user_id && hint.active == active)
+            })
+            .unwrap_or(false)
+    }
+
+    let index = JackIndex::new();
+    let first = [1; 16];
+    let second = [2; 16];
+    replace_account_with_limit(
+        &index,
+        &first,
+        vec![("revoked-1".into(), hint(first, "old-1", false))],
+        1,
+    );
+    replace_account_with_limit(
+        &index,
+        &second,
+        vec![
+            ("revoked-2".into(), hint(second, "old-2", false)),
+            ("active-2".into(), hint(second, "active-2", true)),
+        ],
+        1,
+    );
+
+    assert!(has_hint(&index, "revoked-1", first, false));
+    assert!(!has_hint(&index, "revoked-2", second, false));
+    assert!(has_hint(&index, "active-2", second, true));
+    assert_eq!(index.inactive_hint_count.load(Ordering::Relaxed), 1);
+
+    // Replacing the first account removes its retained inactive slot. The next
+    // account refresh can retain its revoked audit hint without losing its active key.
+    replace_account_with_limit(&index, &first, Vec::new(), 1);
+    replace_account_with_limit(
+        &index,
+        &second,
+        vec![
+            ("revoked-2".into(), hint(second, "old-2", false)),
+            ("active-2".into(), hint(second, "active-2", true)),
+        ],
+        1,
+    );
+    assert!(!has_hint(&index, "revoked-1", first, false));
+    assert!(has_hint(&index, "revoked-2", second, false));
+    assert!(has_hint(&index, "active-2", second, true));
+    assert_eq!(index.inactive_hint_count.load(Ordering::Relaxed), 1);
+
+    // A same-account refresh (e.g. after a credential-epoch change) keeps a
+    // retained revoked hint available for recall while current active membership survives.
+    replace_account_with_limit(
+        &index,
+        &second,
+        vec![
+            ("revoked-2".into(), hint(second, "old-2", false)),
+            ("active-2".into(), hint(second, "active-2", true)),
+        ],
+        1,
+    );
+    assert!(has_hint(&index, "revoked-2", second, false));
+    assert!(has_hint(&index, "active-2", second, true));
+    assert_eq!(index.inactive_hint_count.load(Ordering::Relaxed), 1);
 }
 
 #[test]

@@ -43,6 +43,8 @@ pub(super) fn wall_seconds() -> i64 {
 struct Keys {
     alice: Arc<dyn Signer>,
     bob: Arc<dyn Signer>,
+    inactive_kid: Option<String>,
+    inactive_verified: Arc<AtomicUsize>,
 }
 
 impl JackKeyStore for Keys {
@@ -55,6 +57,16 @@ impl JackKeyStore for Keys {
                 public_key: signer.public_key(),
                 user_name: name.to_owned(),
             })
+    }
+
+    fn is_active(&self, key_id: &str) -> bool {
+        self.inactive_kid.as_deref() != Some(key_id)
+    }
+
+    fn inactive_key_verified(&self, key_id: &str, _user_name: &str, _peer: IpAddr) {
+        if self.inactive_kid.as_deref() == Some(key_id) {
+            self.inactive_verified.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -192,6 +204,7 @@ pub(super) struct TestServer {
     pub(super) task: tokio::task::JoinHandle<Result<(), crate::JackServeError>>,
     pub(super) calls: Arc<AtomicUsize>,
     pub(super) receipts: Receipts,
+    pub(super) inactive_verified: Arc<AtomicUsize>,
     observer: Observer,
 }
 
@@ -289,6 +302,7 @@ pub(super) struct Control {
     pub(super) release: Option<Arc<Notify>>,
     pub(super) admit: bool,
     pub(super) failure: Option<JackDispatchError>,
+    pub(super) inactive: bool,
     /// The start of the server. `optional` refuses what was signed soon after it, so the
     /// default lies far enough back.
     pub(super) start: i64,
@@ -301,6 +315,7 @@ impl Default for Control {
             release: None,
             admit: true,
             failure: None,
+            inactive: false,
             start: wall_seconds() - 3600,
         }
     }
@@ -330,6 +345,8 @@ pub(super) async fn start_server_options(
     let attempted = Arc::new(Notify::new());
     let calls = Arc::new(AtomicUsize::new(0));
     let receipts = Receipts::default();
+    let inactive_verified = Arc::new(AtomicUsize::new(0));
+    let inactive_kid = control.inactive.then(|| signer.kid().to_owned());
     let task = tokio::spawn(serve_from(
         listener,
         config,
@@ -337,6 +354,8 @@ pub(super) async fn start_server_options(
             keys: Arc::new(Keys {
                 alice: Arc::clone(&signer),
                 bob: bob(),
+                inactive_kid,
+                inactive_verified: Arc::clone(&inactive_verified),
             }),
             dispatcher: Arc::new(Dispatch {
                 reply,
@@ -365,6 +384,7 @@ pub(super) async fn start_server_options(
         task,
         calls,
         receipts,
+        inactive_verified,
         observer,
     }
 }
@@ -605,6 +625,63 @@ pub(super) fn signed_request(signer: &dyn Signer, body: &str) -> String {
     request_head("POST", &headers) + body
 }
 
+/// Builds a POST head that expects continuation for a body.
+pub(super) fn expect_continue_head(auth: &str, body: &str) -> String {
+    request_head(
+        "POST",
+        &format!(
+            "{auth}Expect: 100-continue\r\nContent-Length: {}\r\n",
+            body.len()
+        ),
+    )
+}
+
+/// Sends a head that requires 100-continue, waits for that protocol signal, then sends its body.
+pub(super) async fn expect_continue_exchange(addr: SocketAddr, head: &str, body: &str) -> String {
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    socket.write_all(head.as_bytes()).await.unwrap();
+    let mut interim = Vec::new();
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).await.unwrap();
+            interim.push(byte[0]);
+            if interim.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the server neither continued nor refused the request");
+    let interim = String::from_utf8(interim).unwrap();
+    assert!(interim.starts_with("HTTP/1.1 100 "), "{interim}");
+
+    socket.write_all(body.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(PATIENCE, socket.read_to_end(&mut response))
+        .await
+        .expect("the server neither answered nor closed")
+        .unwrap();
+    let reply = String::from_utf8(response).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 401 "), "{reply}");
+    reply
+}
+
+/// Returns the response body after the HTTP head.
+pub(super) fn response_body(response: &str) -> &str {
+    response.split_once("\r\n\r\n").unwrap().1
+}
+
+/// Response headers and body, omitting the varying `Date` header.
+pub(super) fn response_without_date(response: &str) -> (Vec<&str>, &str) {
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    let headers = headers
+        .lines()
+        .filter(|line| !line.to_ascii_lowercase().starts_with("date: "))
+        .collect();
+    (headers, body)
+}
+
 /// Sends `request` in one write, then only reads until the server closes.
 pub(super) async fn raw_exchange(addr: SocketAddr, request: impl AsRef<[u8]>) -> String {
     let mut socket = TcpStream::connect(addr).await.unwrap();
@@ -617,7 +694,6 @@ pub(super) async fn raw_exchange(addr: SocketAddr, request: impl AsRef<[u8]>) ->
     String::from_utf8(reply).unwrap()
 }
 
-/// The request path of an `optional` listener without its sockets. Every connection is a pipe,
 /// so a test chooses the host it comes from and how much of it is buffered.
 pub(super) struct PipeServer {
     handler: Arc<RequestHandler>,
@@ -643,11 +719,14 @@ impl PipeServer {
         .with_limits(limits)
         .unwrap();
         let signer: Arc<dyn Signer> = Arc::new(InMemorySigner::from_seed(&[51; 32]).unwrap());
+        let inactive_verified = Arc::new(AtomicUsize::new(0));
         let handler = request_handler(
             &config,
             Arc::new(Keys {
                 alice: Arc::clone(&signer),
                 bob: bob(),
+                inactive_kid: None,
+                inactive_verified: Arc::clone(&inactive_verified),
             }),
             Arc::new(dispatch),
             &[93; 32],

@@ -78,11 +78,15 @@ pub(in crate::engine::server) async fn bind_jack_listener(
         "mcp-jack listener bound (experimental)"
     );
 
-    let keys = Arc::new(DirectoryKeys::new(Arc::clone(&services.user_dir)));
+    let keys = Arc::new(DirectoryKeys::new(
+        Arc::clone(&services.user_dir),
+        Arc::clone(&services.audit),
+    ));
     let sessions = Arc::new(KeySessions::new(
         services.clone(),
         &settings.audience,
         settings.idle_timeout_secs.saturating_mul(ns::SECOND),
+        config.security.auth_init_rate_per_second,
     ));
     let limits = FlowLimits {
         reply_bytes: settings.max_reply_bytes - ENVELOPE_BYTES,

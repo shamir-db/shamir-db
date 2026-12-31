@@ -28,11 +28,18 @@ pub(in crate::engine::server::jack::tests) struct Direct {
 
 impl Direct {
     pub(in crate::engine::server::jack::tests) async fn start() -> Self {
+        Self::start_with_rate(10).await
+    }
+
+    pub(in crate::engine::server::jack::tests) async fn start_with_rate(rate: u32) -> Self {
         let server = JackServer::start().await;
         server.caller("alice", false).await;
         let services = server.services.clone();
-        let keys = Arc::new(DirectoryKeys::new(Arc::clone(&services.user_dir)));
-        let sessions = Arc::new(KeySessions::new(services.clone(), "test", u64::MAX));
+        let keys = Arc::new(DirectoryKeys::new(
+            Arc::clone(&services.user_dir),
+            Arc::clone(&services.audit),
+        ));
+        let sessions = Arc::new(KeySessions::new(services.clone(), "test", u64::MAX, rate));
         let limits = FlowLimits {
             reply_bytes: 64 * 1024,
             batch_operations: 100,

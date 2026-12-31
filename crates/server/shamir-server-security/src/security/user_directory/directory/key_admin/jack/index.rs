@@ -1,6 +1,7 @@
-//! Concurrent index of currently usable Jack authentication keys.
+//! Concurrent index of current Jack authentication key records.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use fjall::Keyspace;
@@ -22,13 +23,17 @@ struct JackKeyHint {
     kid: String,
     public_key: [u8; 32],
     user_name: Arc<str>,
+    active: bool,
 }
 
 type AccountEntries = Vec<(String, JackKeyHint)>;
 
+const MAX_RETAINED_INACTIVE_HINTS: usize = 4096;
+
 pub(super) struct JackIndex {
     by_key_id: HashIndex<String, Vec<JackKeyHint>, THasher>,
     by_user_id: SccHashMap<[u8; 16], Vec<String>, THasher>,
+    inactive_hint_count: AtomicUsize,
 }
 
 impl JackIndex {
@@ -36,6 +41,7 @@ impl JackIndex {
         Self {
             by_key_id: HashIndex::with_hasher(THasher::default()),
             by_user_id: SccHashMap::with_hasher(THasher::default()),
+            inactive_hint_count: AtomicUsize::new(0),
         }
     }
 }
@@ -43,7 +49,7 @@ impl JackIndex {
 pub(super) type ActiveJackKeyIndex = OnceLock<JackIndex>;
 
 impl FjallUserDirectory {
-    /// Attach the active-key index with a single full scan of the directory.
+    /// Attach the Jack-key index with a single full scan of the directory.
     pub fn attach_jack_key_index(&self) -> Result<()> {
         if self.jack_key_index.get().is_some() {
             return Ok(());
@@ -75,17 +81,22 @@ impl FjallUserDirectory {
     /// What the index remembers of an identifier. Reads no store, so it can be asked before
     /// the caller has proven anything.
     pub fn recall_jack_key(&self, key_id: &str) -> JackKeyRecall {
-        let recall = |_: &String, hints: &Vec<JackKeyHint>| match hints.as_slice() {
-            [] => JackKeyRecall::Absent,
-            [first, others @ ..] if others.iter().all(|hint| hint.user_id == first.user_id) => {
+        let recall = |_: &String, hints: &Vec<JackKeyHint>| {
+            let first_active = hints.iter().find(|hint| hint.active);
+            let active = first_active.is_some();
+            let Some(first) = first_active.or_else(|| hints.first()) else {
+                return JackKeyRecall::Absent;
+            };
+            let candidates = hints.iter().filter(|hint| !active || hint.active);
+            if candidates.clone().all(|hint| hint.user_id == first.user_id) {
                 JackKeyRecall::One {
                     public_key: first.public_key,
                     user_name: Arc::clone(&first.user_name),
+                    active,
                 }
-            }
-            hints => {
-                let names = hints.iter().map(|hint| Arc::clone(&hint.user_name));
-                let mut user_names: Vec<_> = names.collect();
+            } else {
+                let mut user_names: Vec<_> =
+                    candidates.map(|hint| Arc::clone(&hint.user_name)).collect();
                 user_names.dedup();
                 JackKeyRecall::Ambiguous { user_names }
             }
@@ -110,6 +121,9 @@ impl FjallUserDirectory {
 
         let mut current = Vec::new();
         for hint in hints {
+            if !hint.active {
+                continue;
+            }
             let Some(state) = self.state_by_user_id(&hint.user_id) else {
                 continue;
             };
@@ -187,12 +201,13 @@ impl FjallUserDirectory {
             tracing::warn!(user_id = ?user_id, "Jack-key index user record decode failed");
             return None;
         };
-        if user.user_id_array() != Some(*user_id) || user.disabled || user.credentials_quarantined {
+        if user.user_id_array() != Some(*user_id) {
             return None;
         }
 
         let user_name: Arc<str> = username.into();
         let mut entries = Vec::new();
+        let mut retained_inactive = 0;
         for guard in self.auth_keys.prefix(&user_id[..]) {
             let (stored_key, value) = match guard.into_inner() {
                 Ok(pair) => pair,
@@ -219,13 +234,27 @@ impl FjallUserDirectory {
                     tracing::warn!(user_id = ?user_id, kid, "Jack-key index encountered a malformed Ed25519 key");
                     return None;
                 };
-                if !record.is_active() || record.credential_version != user.credential_epoch {
+                let active = record.is_active();
+                // Revoked records are audit hints across epochs and account states; only
+                // current, visible active keys belong in the authorizing index.
+                if active
+                    && (record.credential_version != user.credential_epoch
+                        || user.disabled
+                        || user.credentials_quarantined)
+                {
                     continue;
+                }
+                if !active {
+                    if retained_inactive == MAX_RETAINED_INACTIVE_HINTS {
+                        continue;
+                    }
+                    retained_inactive += 1;
                 }
                 entries.push((
                     jack_key_id(&public_key),
                     JackKeyHint {
                         user_id: *user_id,
+                        active,
                         kid: record.kid,
                         public_key,
                         user_name: Arc::clone(&user_name),
@@ -246,6 +275,7 @@ impl FjallUserDirectory {
             snapshot.extend(
                 hints
                     .iter()
+                    .filter(|hint| hint.active)
                     .map(|hint| (key_id.clone(), hint.user_id, hint.kid.clone())),
             );
             true
@@ -299,6 +329,7 @@ fn build_index(users: &Keyspace, auth_keys: &Keyspace) -> Result<JackIndex> {
         );
     }
 
+    let mut retained_inactive = 0;
     for guard in auth_keys.iter() {
         let (stored_key, value) = guard
             .into_inner()
@@ -333,15 +364,27 @@ fn build_index(users: &Keyspace, auth_keys: &Keyspace) -> Result<JackIndex> {
                 account.malformed_key = true;
                 continue;
             };
-            if record.is_active()
-                && !account.disabled
-                && !account.quarantined
-                && record.credential_version == account.credential_epoch
+            let active = record.is_active();
+            // Preserve revoked records for recall, but never index active keys that
+            // belong to an earlier epoch or hidden account.
+            if !active {
+                // Keep the first scanned revoked hints up to the independent
+                // global cap; all current active hints remain eligible for indexing.
+                if retained_inactive == MAX_RETAINED_INACTIVE_HINTS {
+                    continue;
+                }
+                retained_inactive += 1;
+            }
+            if !active
+                || (record.credential_version == account.credential_epoch
+                    && !account.disabled
+                    && !account.quarantined)
             {
                 account.entries.push((
                     jack_key_id(&public_key),
                     JackKeyHint {
                         user_id,
+                        active,
                         kid: record.kid,
                         public_key,
                         user_name: Arc::clone(&account.user_name),
@@ -363,24 +406,78 @@ fn build_index(users: &Keyspace, auth_keys: &Keyspace) -> Result<JackIndex> {
 }
 
 /// Replace one account's membership atomically within each affected key entry.
+/// Callers serialize replacements with the directory writer lock. Revoked hints
+/// have a separate global budget; if saturated, excess hints are omitted from
+/// recall, while active hints are never subject to this cap.
 fn replace_account(index: &JackIndex, user_id: &[u8; 16], entries: AccountEntries) {
+    replace_account_with_limit(index, user_id, entries, MAX_RETAINED_INACTIVE_HINTS);
+}
+
+fn replace_account_with_limit(
+    index: &JackIndex,
+    user_id: &[u8; 16],
+    entries: AccountEntries,
+    inactive_limit: usize,
+) {
+    let mut entries_by_key: BTreeMap<String, Vec<JackKeyHint>> = BTreeMap::new();
+    for (key_id, hint) in entries {
+        entries_by_key.entry(key_id).or_default().push(hint);
+    }
     let old_key_ids = index
         .by_user_id
         .read_sync(user_id, |_, key_ids| key_ids.clone())
         .unwrap_or_default();
-    let new_key_ids: BTreeSet<_> = entries.iter().map(|(key_id, _)| key_id.clone()).collect();
+
+    // Count the old account membership first so its retained revoked hints
+    // free budget for its replacements without an intermediate empty index.
+    let reclaimed_inactive: usize = old_key_ids
+        .iter()
+        .map(|key_id| {
+            index
+                .by_key_id
+                .peek_with(key_id, |_, hints| {
+                    hints
+                        .iter()
+                        .filter(|hint| hint.user_id == *user_id && !hint.active)
+                        .count()
+                })
+                .unwrap_or_default()
+        })
+        .sum();
+    let current_count = index
+        .inactive_hint_count
+        .load(Ordering::Relaxed)
+        .saturating_sub(reclaimed_inactive);
+
+    let available = inactive_limit.saturating_sub(current_count);
+    let mut retained_inactive = 0;
+    for hints in entries_by_key.values_mut() {
+        hints.retain(|hint| {
+            if hint.active {
+                true
+            } else if retained_inactive < available {
+                retained_inactive += 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    entries_by_key.retain(|_, hints| !hints.is_empty());
+
+    let new_key_ids: BTreeSet<_> = entries_by_key.keys().cloned().collect();
     let affected_key_ids: BTreeSet<_> = old_key_ids
         .into_iter()
         .chain(new_key_ids.iter().cloned())
         .collect();
 
     for key_id in affected_key_ids {
-        let replacements = entries
-            .iter()
-            .filter_map(|(entry_key_id, hint)| (entry_key_id == &key_id).then_some(hint.clone()))
-            .collect();
+        let replacements = entries_by_key.remove(&key_id).unwrap_or_default();
         replace_key_membership(index, &key_id, user_id, replacements);
     }
+    index
+        .inactive_hint_count
+        .store(current_count + retained_inactive, Ordering::Relaxed);
 
     let key_ids: Vec<_> = new_key_ids.into_iter().collect();
     if key_ids.is_empty() {

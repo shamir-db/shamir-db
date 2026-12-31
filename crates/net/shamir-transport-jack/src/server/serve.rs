@@ -99,7 +99,13 @@ pub(crate) fn request_handler(
             JackEncryption::Optional => Encryption::Optional,
         })
         .build();
-    Ok(RequestHandler::new(layer, keys, dispatcher, limits))
+    Ok(RequestHandler::new(
+        layer,
+        keys,
+        dispatcher,
+        limits,
+        config.audience().to_owned(),
+    ))
 }
 
 /// TEST-ONLY: the request path of a listener over one byte stream, without a

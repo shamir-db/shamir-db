@@ -530,23 +530,33 @@ transfer.try_update("from", balance("a", 60)?)?;
 transfer.try_update("to", balance("b", 140)?)?;
 let transfer = to_named_request(OfflineRequest::execute("shop", transfer)?, Confirm::No)?;
 
+let max_execution_time_secs = 60; // use security.query_limits.max_execution_time_secs on the server
+
 for attempt in 1.. {
     let outcome = match ask(&transfer) {
-        // Ответа нет, а запись могла пройти: исход неизвестен.
+        // No verified answer: this includes every unsigned status, including 503.
+        // A write's outcome is unknown; the status/body is not proof it did not run.
         Err(_) => Outcome::Unknown,
         Ok(reply) => match NamedReply::parse(&reply) {
             Ok(_) => Outcome::Applied,
             Err(error) if error.is_retryable() && attempt < 5 => {
+                // This is a verified signed not_applied refusal: retry is allowed.
                 std::thread::sleep(std::time::Duration::from_millis(100 << attempt));
                 continue;
             }
-            // Сначала исправить то, что называет `code` отказа.
             Err(error) if error.outcome() == Outcome::NotApplied => return Err(error.into()),
             Err(error) => error.outcome(),
         },
     };
     if outcome != Outcome::Applied {
-        compare_both_accounts()?; // прочитать оба счёта и дослать только недостающее
+        if outcome == Outcome::Unknown {
+            // Conservatively wait the full interval after observing uncertainty;
+            // this is at least the required interval from signing.
+            std::thread::sleep(std::time::Duration::from_secs(
+                30 + max_execution_time_secs + 30,
+            ));
+        }
+        compare_both_accounts()?; // reconcile, then send only what is missing
     }
     break;
 }
@@ -554,12 +564,12 @@ for attempt in 1.. {
 
 | `outcome()` | Что осталось на сервере | Что делать |
 |---|---|---|
-| `NotApplied` | ничего | если `is_retryable()` — послать тот же запрос ещё раз после паузы; иначе сначала исправить то, что называет `code` |
+| `NotApplied` | ничего | подписанный ответ доказывает, что запись не применена; если `is_retryable()` — можно послать тот же запрос ещё раз после паузы, иначе сначала исправить то, что называет `code` |
 | `Applied` | всё; не удался только более поздний шаг, например показ ответа | продолжать как после успеха и не посылать снова |
-| `Unknown` | ничего, часть или всё | прочитать то, что запрос менял, и послать только недостающее |
+| `Unknown` | ничего, часть или всё | после неподписанного ответа, включая HTTP 503, не читать и не повторять сразу; ждать от момента подписи не меньше `30 секунд + security.query_limits.max_execution_time_secs + 30 секунд`, затем прочитать затронутое и послать только недостающее |
 
 - `NamedReplyError::Refused` — отказ сервера: `code`, `message`, `outcome`, `retryable`, а в `reply` весь ответ, с отклонёнными полями по именам в `details` и номером `request_id` для журнала аудита. `outcome` и `retryable` — слова сервера, а не вывод из кода: он знает, каким был запрос.
-- `NamedReplyError::Unreadable` — это не ответ базы. К этому времени запрос уже выполнен, поэтому исход у него `Unknown`. Так же относитесь к ошибке самого вызова.
+- `NamedReplyError::Unreadable` — это не ответ базы. К этому времени запрос уже выполнен, поэтому исход у него `Unknown`. Так же относитесь к ошибке самого вызова: после записи любой неподписанный ответ, включая HTTP 503, оставляет исход неизвестным; статус и тело не доказывают, что запись не выполнялась. Не читайте и не повторяйте сразу: ждите от момента подписи не меньше `30 секунд + security.query_limits.max_execution_time_secs + 30 секунд` (120 секунд при значении по умолчанию 60), затем сверяйте затронутые данные и отправляйте только недостающее. Предпочитайте безопасную идемпотентную запись или `expected_version`. Подписанный `NotApplied` — отдельный исход и разрешает повтор только при `is_retryable()`.
 - Значения точные: целое сверх `i64` — `QueryValue::Big`, байты — `Bin`, дробное остаётся дробным и без дробной части. `from_query_value` отдаёт целое сверх `i64` текстом, а остальные числом, поэтому столбец, где бывает и то и другое, читают через `record.get("balance")` или как `#[serde(untagged)]` enum из `i64` и `String`. Результат вложенного батча даёт `nested`, одного прохода цикла — `nested_in_turn`.
 
 Операции, которые требуют [подтверждения](#подтверждение-опасных-операций), подписать нечем: ключа сессии у программы нет. На место метки встаёт `UNSIGNED`, а подтверждает их `Confirm::Yes` — все такие операции запроса, на любой глубине. Без него сервер ответит `hmac_required`. Готовая метка в текст не попадает никогда.

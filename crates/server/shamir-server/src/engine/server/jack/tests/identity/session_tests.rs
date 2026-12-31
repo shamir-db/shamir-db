@@ -16,7 +16,9 @@ use shamir_connect::server::family::snapshot::{
 use shamir_connect::server::ACTIVE_WINDOW_NS;
 use shamir_server_security::jack_key_id;
 
-use super::super::support::{assert_not_applied, audited, seed_of, JackServer};
+use super::super::support::{
+    assert_not_applied, audited, seed_of, Direct as DirectFlow, JackServer,
+};
 use crate::engine::server::jack::identity::{
     DirectoryKeys, KeyHolder, KeySessions, SessionRefusal,
 };
@@ -39,11 +41,15 @@ struct Direct {
 
 impl Direct {
     fn new(server: &JackServer, idle_limit_ns: u64) -> Self {
+        Self::new_with_rate(server, idle_limit_ns, 100)
+    }
+
+    fn new_with_rate(server: &JackServer, idle_limit_ns: u64, rate: u32) -> Self {
         let public_key = Ed25519Keypair::from_seed(&seed_of("alice")).public_bytes();
         let services = server.services.clone();
         Self {
-            keys: DirectoryKeys::new(Arc::clone(&services.user_dir)),
-            sessions: KeySessions::new(services, "direct", idle_limit_ns),
+            keys: DirectoryKeys::new(Arc::clone(&services.user_dir), Arc::clone(&services.audit)),
+            sessions: KeySessions::new(services, "direct", idle_limit_ns, rate),
             key_id: jack_key_id(&public_key),
         }
     }
@@ -189,6 +195,225 @@ async fn first_requests_at_once_open_one_session() {
     assert_eq!(sids.len(), 1);
     assert_eq!(server.services.families.user_family_count(&alice_id), 1);
     assert_eq!(audited(&server.audit, "auth_success").len(), 1);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn repeated_logout_reopens_with_bounded_open_audit_and_one_stamp() {
+    const RATE: u32 = 3;
+    const ATTEMPTS: usize = 12;
+
+    let direct = DirectFlow::start_with_rate(RATE).await;
+    direct.sessions.set_fixed_now_for_test(UnixNanos::now().0);
+
+    let mut successful = 0;
+    for attempt in 0..ATTEMPTS {
+        let reply = direct
+            .ask(r#"{"op": "logout", "other_sessions": false}"#)
+            .await;
+        if attempt < RATE as usize {
+            assert_eq!(reply["kind"], "sessions_ended", "{reply}");
+            assert_eq!(reply["count"], 1, "{reply}");
+            successful += 1;
+        } else {
+            assert_not_applied(&reply, "server_busy");
+            assert_eq!(reply["retryable"], true, "{reply}");
+        }
+    }
+    assert_eq!(successful, RATE as usize);
+
+    assert!(
+        direct
+            .server
+            .services
+            .handler
+            .cancel_refusal_audit()
+            .drain()
+            .await,
+        "logout audit jobs did not drain"
+    );
+    direct
+        .server
+        .services
+        .user_dir
+        .background_jobs()
+        .settle(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await
+        .expect("the key-use stamp finished");
+
+    let opened = audited(&direct.server.audit, "auth_success");
+    assert_eq!(
+        opened.len(),
+        RATE as usize,
+        "only admitted logouts open sessions"
+    );
+    assert!(opened
+        .windows(2)
+        .all(|entries| entries[0].session_id_prefix != entries[1].session_id_prefix));
+
+    let logout_events = audited(&direct.server.audit, "logout");
+    assert_eq!(
+        logout_events.len(),
+        RATE as usize,
+        "each admitted logout is audited once"
+    );
+    assert!(logout_events.iter().all(|event| opened
+        .iter()
+        .any(|entry| entry.session_id_prefix == event.session_id_prefix)));
+    for event in &logout_events {
+        assert_eq!(
+            (event.user.as_str(), event.result.as_str()),
+            ("alice", "ok")
+        );
+        let details = details_of(event);
+        assert_eq!(details["user"], "alice");
+        assert_eq!(details["ended"], 1);
+    }
+    assert_eq!(direct.sessions.stamp_count(), 1);
+    direct.server.stop().await;
+}
+
+#[tokio::test]
+async fn repeated_session_ends_reopen_but_stamp_the_key_once_and_cap_audit_opens() {
+    let server = JackServer::start().await;
+    server.caller("alice", false).await;
+    let direct = Direct::new_with_rate(&server, u64::MAX, 3);
+
+    let opening_at = UnixNanos::now().0;
+    for _ in 0..3 {
+        let admitted = direct
+            .sessions
+            .admit_at(&direct.key_id, &direct.holder(), HOME, opening_at)
+            .expect("key session reopens");
+        let identity = *admitted.identity();
+        drop(admitted);
+        assert!(server.services.families.has_family(&identity));
+        direct.sessions.end_all();
+        assert!(!server.services.families.has_family(&identity));
+    }
+    assert_eq!(
+        direct
+            .sessions
+            .admit_at(&direct.key_id, &direct.holder(), HOME, opening_at)
+            .err(),
+        Some(SessionRefusal::RateLimited),
+        "rate three permits three successful openings, not four"
+    );
+    server
+        .services
+        .user_dir
+        .background_jobs()
+        .settle(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await
+        .expect("the key-use stamp finished");
+    assert_eq!(direct.sessions.stamp_count(), 1);
+    assert_eq!(audited(&server.audit, "auth_success").len(), 3);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn opening_limits_are_independent_per_key_and_subnet() {
+    const RATE: u32 = 3;
+    let server = JackServer::start().await;
+    server.user("alice", false);
+    let first_seed = [1; 32];
+    let second_seed = [2; 32];
+    server.enroll("alice", first_seed);
+    server.enroll("alice", second_seed);
+    let first_key =
+        shamir_server_security::jack_key_id(&Ed25519Keypair::from_seed(&first_seed).public_bytes());
+    let second_key = shamir_server_security::jack_key_id(
+        &Ed25519Keypair::from_seed(&second_seed).public_bytes(),
+    );
+    let direct = Direct::new_with_rate(&server, u64::MAX, RATE);
+    let holder_for = |kid: &str| direct.keys.holder(kid).expect("enrolled key");
+    let remote: IpAddr = "203.0.113.7".parse().expect("address");
+
+    let opening_at = UnixNanos::now().0;
+    for _ in 0..RATE {
+        let admitted = direct
+            .sessions
+            .admit_at(&first_key, &holder_for(&first_key), HOME, opening_at)
+            .expect("first key opens to its configured rate");
+        drop(admitted);
+        direct.sessions.end_all();
+    }
+    assert_eq!(
+        direct
+            .sessions
+            .admit_at(&first_key, &holder_for(&first_key), HOME, opening_at)
+            .err(),
+        Some(SessionRefusal::RateLimited)
+    );
+
+    assert_eq!(
+        direct
+            .sessions
+            .admit_at(&first_key, &holder_for(&first_key), remote, opening_at)
+            .err(),
+        Some(SessionRefusal::RateLimited),
+        "the first key's budget is exhausted on every subnet"
+    );
+
+    assert_eq!(
+        direct
+            .sessions
+            .admit_at(&second_key, &holder_for(&second_key), HOME, opening_at)
+            .err(),
+        Some(SessionRefusal::RateLimited),
+        "the exhausted home subnet refuses another key"
+    );
+    let admitted = direct
+        .sessions
+        .admit_at(&second_key, &holder_for(&second_key), remote, opening_at)
+        .expect("the second key can open from a subnet with remaining budget");
+    drop(admitted);
+    direct.sessions.end_all();
+    assert_eq!(audited(&server.audit, "auth_success").len(), 4);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_slow_stamp_blocks_a_reopen_after_a_minute() {
+    let server = JackServer::start().await;
+    server.caller("alice", false).await;
+    let direct = Direct::new(&server, u64::MAX);
+    let stamp_started = Arc::new(Barrier::new(2));
+    let stamp_release = Arc::new(Barrier::new(2));
+    direct
+        .sessions
+        .block_stamp_with(Arc::clone(&stamp_started), Arc::clone(&stamp_release));
+
+    let opened_at = UnixNanos::now().0;
+    let admitted = direct
+        .sessions
+        .admit_at(&direct.key_id, &direct.holder(), HOME, opened_at)
+        .expect("first opening");
+    drop(admitted);
+    tokio::task::spawn_blocking(move || stamp_started.wait())
+        .await
+        .expect("stamp reached its test gate");
+
+    direct.sessions.end_all();
+    let reopened = direct.sessions.admit_at(
+        &direct.key_id,
+        &direct.holder(),
+        HOME,
+        opened_at + ns::MINUTE + 1,
+    );
+
+    tokio::task::spawn_blocking(move || stamp_release.wait())
+        .await
+        .expect("stamp released");
+    server
+        .services
+        .user_dir
+        .background_jobs()
+        .settle(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await
+        .expect("the blocked stamp finished");
+    assert_eq!(direct.sessions.stamp_count(), 1, "no second stamp started");
+    drop(reopened.expect("the key can reopen after a minute"));
     server.stop().await;
 }
 

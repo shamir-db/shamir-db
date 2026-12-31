@@ -11,9 +11,11 @@ use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Incoming};
 use mcp_jack::auth_header::{parse_request_auth, RequestAuth};
+use mcp_jack::ed25519::verify;
+use mcp_jack::encoding::decode_b64url_fixed;
 use mcp_jack::error::{codes, JackError};
 use mcp_jack::server::http::JackLayer;
-use mcp_jack::server::state::StateStore;
+use mcp_jack::signing::request_signing_string;
 use serde::Deserialize;
 use tokio::sync::{mpsc, Semaphore, SemaphorePermit};
 use tokio::time::timeout;
@@ -82,6 +84,30 @@ impl Refusal {
             "Request body timed out",
         )
     }
+
+    fn unknown_key() -> Self {
+        Self::unauthenticated(&JackError::new(401, codes::UNKNOWN_KEY, "unknown key"))
+    }
+}
+
+/// The key material, if present, captured when a head is rejected as inactive. Unknown keys use
+/// the same rejected path without retaining verification material.
+enum HeadAdmission {
+    Active,
+    Rejected(Option<InactiveKey>),
+}
+
+impl HeadAdmission {
+    fn is_rejected(&self) -> bool {
+        matches!(self, Self::Rejected(_))
+    }
+}
+
+/// The key identity captured when the head is classified as inactive.
+struct InactiveKey {
+    auth: RequestAuth,
+    public_key: [u8; 32],
+    user_name: String,
 }
 
 /// The bytes of one body, taken from the share of its host and from the budget of the listener,
@@ -190,6 +216,7 @@ pub(super) struct Exchange {
 pub(crate) struct RequestHandler {
     layer: JackLayer,
     keys: Arc<KeyState>,
+    audience: String,
     dispatcher: Arc<dyn JackDispatcher>,
     limits: JackLimits,
     verifications: Semaphore,
@@ -203,10 +230,12 @@ impl RequestHandler {
         keys: Arc<KeyState>,
         dispatcher: Arc<dyn JackDispatcher>,
         limits: JackLimits,
+        audience: String,
     ) -> Self {
         Self {
             layer,
             keys,
+            audience,
             dispatcher,
             limits,
             verifications: Semaphore::new(limits.max_requests),
@@ -244,7 +273,7 @@ impl RequestHandler {
         exchange: &Exchange,
     ) -> Result<Response<Full<Bytes>>, Refusal> {
         let (parts, body) = request.into_parts();
-        self.admit_head(&parts, body.size_hint().lower())?;
+        let admission = self.admit_head(&parts, body.size_hint().lower())?;
         // Held until the reply is built: the body lives as long as its dispatch.
         let mut charge = BodyCharge {
             peer,
@@ -256,10 +285,20 @@ impl RequestHandler {
         let body = collect_body(body, limits.max_body_bytes, limits.head_timeout, |bytes| {
             charge.add(bytes)
         });
-        let body = timeout(limits.body_timeout, body)
-            .await
-            .unwrap_or_else(|_| Err(Refusal::body_timed_out()))?;
+        let body = match timeout(limits.body_timeout, body).await {
+            Ok(Ok(body)) => body,
+            Ok(Err(_)) if admission.is_rejected() => return Err(Refusal::unknown_key()),
+            Ok(Err(refusal)) => return Err(refusal),
+            Err(_) if admission.is_rejected() => return Err(Refusal::unknown_key()),
+            Err(_) => return Err(Refusal::body_timed_out()),
+        };
         exchange.unread.store(false, Ordering::Release);
+        if let HeadAdmission::Rejected(inactive) = admission {
+            if let Some(inactive) = inactive {
+                self.refuse_verified_inactive(&parts, &body, peer.address(), inactive);
+            }
+            return Err(Refusal::unknown_key());
+        }
         let _verification = self.verifications.try_acquire().map_err(|_| {
             Refusal::new(
                 JackServerEvent::RequestLimit,
@@ -289,9 +328,48 @@ impl RequestHandler {
         }
     }
 
+    /// Verifies a fully collected request from a key classified inactive at the head. Whether the
+    /// signature is valid affects audit reporting only, never the response.
+    fn refuse_verified_inactive(
+        &self,
+        parts: &Parts,
+        body: &[u8],
+        peer: std::net::IpAddr,
+        inactive: InactiveKey,
+    ) {
+        let target = parts.uri.path_and_query().map(|value| value.as_str());
+        let valid_target = target.is_some_and(|target| {
+            parts.uri.scheme().is_none()
+                && parts.uri.authority().is_none()
+                && target.starts_with('/')
+                && target.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+        });
+        if !valid_target
+            || unix_seconds().abs_diff(inactive.auth.ts) > WINDOW_SECONDS.unsigned_abs()
+        {
+            return;
+        }
+        let Ok(signature) = decode_b64url_fixed(&inactive.auth.sig, 64) else {
+            return;
+        };
+        let signing = request_signing_string(
+            parts.method.as_str(),
+            target.expect("valid target was checked"),
+            &self.audience,
+            &inactive.auth.kid,
+            inactive.auth.ts,
+            &inactive.auth.nonce,
+            body,
+        );
+        if verify(&inactive.public_key, signing.as_bytes(), &signature) {
+            self.keys
+                .inactive_key_verified(&inactive.auth.kid, &inactive.user_name, peer);
+        }
+    }
+
     /// Decides what needs no body, before a byte of it is read. `length` is the declared length
     /// of the body, 0 when it is sent in chunks.
-    fn admit_head(&self, parts: &Parts, length: u64) -> Result<(), Refusal> {
+    fn admit_head(&self, parts: &Parts, length: u64) -> Result<HeadAdmission, Refusal> {
         if parts.method != Method::POST {
             let mut refusal = Refusal::new(
                 JackServerEvent::RequestRefused,
@@ -302,17 +380,22 @@ impl RequestHandler {
             headers.insert(ALLOW, HeaderValue::from_static("POST"));
             return Err(refusal);
         }
-        self.recognize(&parts.headers)
+        let admission = self
+            .recognize(&parts.headers)
             .map_err(|error| Refusal::unauthenticated(&error))?;
         if u64::try_from(self.limits.max_body_bytes).is_ok_and(|limit| length > limit) {
-            return Err(Refusal::body_too_large());
+            return Err(if admission.is_rejected() {
+                Refusal::unknown_key()
+            } else {
+                Refusal::body_too_large()
+            });
         }
-        Ok(())
+        Ok(admission)
     }
 
-    /// Whether the head names a registered key and a current time, by the rules and in the words
-    /// of the SDK. It proves nothing yet: the signature covers the body and is checked with it.
-    fn recognize(&self, headers: &HeaderMap) -> Result<(), JackError> {
+    /// Classifies the head. Rejected keys share the body path; only inactive registered keys keep
+    /// key material and exact request auth through body collection for audit verification.
+    fn recognize(&self, headers: &HeaderMap) -> Result<HeadAdmission, JackError> {
         let refused = |code: &str, message: &str| JackError::new(401, code, message);
         let mut values = Vec::new();
         for value in headers.get_all(JACK_AUTH) {
@@ -320,17 +403,24 @@ impl RequestHandler {
                 refused(codes::MALFORMED_AUTH, "Jack-Auth header is not valid UTF-8")
             })?);
         }
-        let RequestAuth { kid, ts, .. } = parse_request_auth(&values)?;
-        if self.keys.lookup(&kid).is_none() {
-            return Err(refused(codes::UNKNOWN_KEY, "unknown key"));
+        let auth = parse_request_auth(&values)?;
+        let Some((public_key, user_name)) = self.keys.lookup_registered_key(&auth.kid) else {
+            return Ok(HeadAdmission::Rejected(None));
+        };
+        if self.keys.is_active(&auth.kid) {
+            if unix_seconds().abs_diff(auth.ts) > WINDOW_SECONDS.unsigned_abs() {
+                return Err(refused(
+                    codes::TIMESTAMP_OUT_OF_WINDOW,
+                    "timestamp is outside the acceptance window",
+                ));
+            }
+            return Ok(HeadAdmission::Active);
         }
-        if unix_seconds().abs_diff(ts) > WINDOW_SECONDS.unsigned_abs() {
-            return Err(refused(
-                codes::TIMESTAMP_OUT_OF_WINDOW,
-                "timestamp is outside the acceptance window",
-            ));
-        }
-        Ok(())
+        Ok(HeadAdmission::Rejected(Some(InactiveKey {
+            auth,
+            public_key,
+            user_name,
+        })))
     }
 }
 

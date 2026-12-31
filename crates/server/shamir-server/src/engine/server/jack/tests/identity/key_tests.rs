@@ -1,9 +1,13 @@
 //! Whose request it is, and that a revocation counts from the next request on.
 
+use crate::engine::server::jack::observe::subnet_name;
+
+use std::net::{IpAddr, Ipv4Addr};
+
 use serde_json::Value;
 use shamir_connect::common::time::{ns, UnixNanos};
 use shamir_transport_jack::mcp_jack::client::ClientError;
-use shamir_transport_jack::JackDispatchError;
+use shamir_transport_jack::{JackDispatchError, JackKeyStore as _};
 
 use super::super::support::{audited, seed_of, Direct, JackServer, PEER};
 
@@ -27,6 +31,7 @@ async fn a_key_of_nobody_is_unknown() {
     let nobody = server.client([1; 32]).await;
     assert_unknown(nobody.try_ask(PING).await);
     assert_eq!(server.services.families.family_count(), 0);
+    assert!(audited(&server.audit, "auth_failed").is_empty());
     server.stop().await;
 }
 
@@ -68,8 +73,26 @@ async fn a_revoked_key_ends_its_session_and_no_other() {
     revoke(&server, "alice", &first_kid);
     assert_eq!(families_of(&server, &alice), 1);
     assert_unknown(first.try_ask(PING).await);
+    assert_unknown(first.try_ask(PING).await);
     assert_eq!(second.ask(PING).await["kind"], "pong");
     assert_eq!(audited(&server.audit, "auth_success").len(), 2);
+    let failed = audited(&server.audit, "auth_failed");
+    assert_eq!(
+        failed.len(),
+        1,
+        "a valid revoked key is audited at most once per minute"
+    );
+    assert_eq!(failed[0].user, "alice");
+    assert_eq!(failed[0].ip_subnet, subnet_name(PEER));
+    let details: Value =
+        rmp_serde::from_slice(&failed[0].details_canonical_msgpack).expect("details");
+    assert_eq!(
+        details["key_id"],
+        shamir_server_security::jack_key_id(
+            &shamir_connect::common::crypto::Ed25519Keypair::from_seed(&[1; 32]).public_bytes()
+        )
+    );
+    assert_eq!(details["reason"], "key_not_active");
     server.stop().await;
 }
 
@@ -159,23 +182,48 @@ async fn a_disabled_user_is_unknown_from_the_next_request_on() {
 }
 
 /// The transport knows the keys from memory, the request asks the store. A key
-/// that is revoked between the two runs nothing.
+/// revoked between signature verification and dispatch is refused and audited.
 #[tokio::test]
 async fn a_key_revoked_behind_the_transport_runs_nothing() {
     let direct = Direct::start().await;
     let holder = direct.keys.holder(&direct.key_id);
     let kid = holder.expect("the key of alice").kid;
     revoke(&direct.server, "alice", &kid);
+    assert!(!direct.keys.is_active(&direct.key_id));
+    let recalled = direct
+        .keys
+        .lookup(&direct.key_id)
+        .expect("revoked key stays recallable");
+    assert_eq!(recalled.user_name, "alice");
+    assert!(direct.keys.lookup("unknown-key-id").is_none());
     for _ in 0..2 {
-        let refused = direct.try_call(PING).await;
-        assert_eq!(refused.err(), Some(JackDispatchError::Forbidden));
+        let inactive = direct.try_call(PING).await;
+        assert_eq!(inactive.err(), Some(JackDispatchError::Forbidden));
     }
+
+    // The flow and transport callback share the same per-key minute throttle.
     let failed = audited(&direct.server.audit, "auth_failed");
-    assert_eq!(failed.len(), 1, "one record a minute");
+    assert_eq!(failed.len(), 1, "the flow audits a valid revoked key");
+    assert_eq!(failed[0].user, "alice");
+    assert_eq!(failed[0].ip_subnet, subnet_name(PEER));
     let details: Value =
         rmp_serde::from_slice(&failed[0].details_canonical_msgpack).expect("details");
     assert_eq!(details["reason"], "key_not_active");
     assert_eq!(details["key_id"], direct.key_id);
+
+    direct.keys.inactive_key_verified(
+        &direct.key_id,
+        "alice",
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+    );
+    direct
+        .keys
+        .inactive_key_verified("unknown-key-id", "nobody", PEER);
+    assert_eq!(
+        audited(&direct.server.audit, "auth_failed").len(),
+        1,
+        "flow and callback share one record per key per minute; unknown ids are not audited"
+    );
     direct.server.stop().await;
 }
 

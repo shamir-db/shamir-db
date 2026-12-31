@@ -27,6 +27,30 @@ pub(super) fn unix_seconds() -> i64 {
 pub(super) struct KeyState {
     pub(super) keys: Arc<dyn JackKeyStore>,
 }
+
+impl KeyState {
+    pub(super) fn lookup_registered_key(&self, kid: &str) -> Option<([u8; 32], String)> {
+        let key = self.keys.lookup(kid)?;
+        if key.key_id != kid || key_id(&key.public_key) != kid {
+            return None;
+        }
+        Some((key.public_key, key.user_name))
+    }
+
+    pub(super) fn is_active(&self, key_id: &str) -> bool {
+        self.keys.is_active(key_id)
+    }
+
+    pub(super) fn inactive_key_verified(
+        &self,
+        key_id: &str,
+        user_name: &str,
+        peer: std::net::IpAddr,
+    ) {
+        self.keys.inactive_key_verified(key_id, user_name, peer);
+    }
+}
+
 impl StateStore for KeyState {
     fn view(&self) -> StateView {
         StateView::default()
