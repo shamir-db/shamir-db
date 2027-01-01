@@ -67,27 +67,32 @@ impl TableManager {
         let interner = self.interner.get().await?;
         for mut status in statuses {
             let in_progress = matches!(&status.state, DdlOpState::InProgress);
-            let Some(completed) = self
+            let completed = self
                 .ddl_op_catalogue_completed(&status.kind, interner)
                 .await
-            else {
-                continue;
-            };
+                .unwrap_or_else(|| {
+                    log::error!(
+                        "unresolved interned names for DDL operation id={} kind={:?}",
+                        status.op_id,
+                        status.kind
+                    );
+                    false
+                });
             if completed {
                 status.state = DdlOpState::SucceededViaCrashRecovery {
                     completed_at_restart: unix_millis(),
                 };
-                shamir_index::base_index::ddl_op_log::write_op_status(&self.info_store, &status)
-                    .await?;
             } else if in_progress {
                 status.state = DdlOpState::Failed {
                     fault: shamir_query_types::wire::WireFault::code(
                         shamir_query_types::wire::WireFaultCode::Internal,
                     ),
                 };
-                shamir_index::base_index::ddl_op_log::write_op_status(&self.info_store, &status)
-                    .await?;
+            } else {
+                continue;
             }
+            shamir_index::base_index::ddl_op_log::write_op_status(&self.info_store, &status)
+                .await?;
         }
         Ok(())
     }
@@ -437,12 +442,9 @@ impl TableManager {
         // EVERY family that matches `old_name` — not just one — silently
         // renaming every colliding sibling instead of the single index the
         // caller meant. A full redesign (explicit per-family disambiguator)
-        // is out of scope here (tracked as #1025); this is the low-risk
-        // "detect and refuse" the R0-C brief permits.
-        let matching_families = [is_regular, is_unique, is_sorted, is_index2]
-            .iter()
-            .filter(|&&m| m)
-            .count();
+        // is out of scope (#1025); this is the low-risk "detect and refuse" option.
+        let matching_families =
+            is_regular as u8 + is_unique as u8 + is_sorted as u8 + is_index2 as u8;
         if matching_families > 1 {
             return Err(shamir_storage::error::DbError::Internal(format!(
                 "index '{old_name}' exists in {matching_families} different index families \

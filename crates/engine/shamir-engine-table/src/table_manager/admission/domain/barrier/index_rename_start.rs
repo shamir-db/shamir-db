@@ -11,7 +11,6 @@ use shamir_index::base_index::ddl_op_log;
 use shamir_index::base_index::index_manager::HashRenameTombstone;
 use shamir_query_types::read::{DdlOpKind, DdlOpState, DdlOpStatus};
 use shamir_storage::error::DbResult;
-use shamir_storage::types::Store;
 use shamir_types::types::record_id::RecordId;
 
 use super::TableManager;

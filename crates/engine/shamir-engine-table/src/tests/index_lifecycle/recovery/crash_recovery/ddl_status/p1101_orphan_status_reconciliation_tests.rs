@@ -1,4 +1,5 @@
-//! Fault injection guards scan and interner error propagation.
+//! Fault injection guards scan and interner error propagation, plus orphaned
+//! known-operation and unknown-operation status reconciliation.
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -95,34 +96,34 @@ async fn manager_with_fault_store(
     (manager, faulty, base)
 }
 
-async fn write_in_progress_drop(store: &Arc<dyn Store>, op_id: RecordId) {
-    ddl_op_log::write_op_status(
-        store,
-        &DdlOpStatus {
-            op_id,
-            kind: DdlOpKind::DropHashIndex {
-                index_name: "orphaned_index".into(),
-            },
-            state: DdlOpState::InProgress,
-        },
-    )
-    .await
-    .expect("seed status write succeeds");
+async fn write_status(store: &Arc<dyn Store>, status: DdlOpStatus) {
+    ddl_op_log::write_op_status(store, &status)
+        .await
+        .expect("seed status write succeeds");
 }
 
-async fn assert_status_remains_in_progress(store: &Arc<dyn Store>, op_id: &RecordId) {
-    let status = ddl_op_log::read_op_status(store, op_id)
+fn in_progress_drop(op_id: RecordId) -> DdlOpStatus {
+    DdlOpStatus {
+        op_id,
+        kind: DdlOpKind::DropHashIndex {
+            index_name: "orphaned_index".into(),
+        },
+        state: DdlOpState::InProgress,
+    }
+}
+
+async fn read_status(store: &Arc<dyn Store>, op_id: &RecordId) -> DdlOpStatus {
+    ddl_op_log::read_op_status(store, op_id)
         .await
         .expect("status read succeeds")
-        .expect("status remains present");
-    assert!(matches!(status.state, DdlOpState::InProgress));
+        .expect("status remains present")
 }
 
 #[tokio::test]
-async fn reconciliation_propagates_status_scan_failure_without_success_status() {
+async fn reconciliation_propagates_status_scan_failure_without_terminal_status() {
     let (manager, faulty, store) = manager_with_fault_store(b"ddl_op:").await;
     let op_id = RecordId::new();
-    write_in_progress_drop(&store, op_id).await;
+    write_status(&store, in_progress_drop(op_id)).await;
 
     faulty.arm();
     let error = manager
@@ -131,14 +132,20 @@ async fn reconciliation_propagates_status_scan_failure_without_success_status() 
         .expect_err("status scan errors must fail reconciliation");
 
     assert!(matches!(error, DbError::Storage(_)));
-    assert_status_remains_in_progress(&store, &op_id).await;
+    assert!(matches!(
+        read_status(&store, &op_id).await.state,
+        DdlOpState::InProgress
+    ));
 }
 
 #[tokio::test]
-async fn reconciliation_propagates_interner_failure_without_success_status() {
+async fn reconciliation_propagates_real_interner_hydration_failure() {
+    // InternerManager is lazy: create and seed the DDL status first, then
+    // fault its actual persisted-dictionary hydration scan.
     let (manager, faulty, store) = manager_with_fault_store(b"\0\0\0\0i.d").await;
     let op_id = RecordId::new();
-    write_in_progress_drop(&store, op_id).await;
+    write_status(&store, in_progress_drop(op_id)).await;
+    assert!(manager.interner().interner_cell().get().is_none());
 
     faulty.arm();
     let error = manager
@@ -147,5 +154,74 @@ async fn reconciliation_propagates_interner_failure_without_success_status() {
         .expect_err("interner hydration errors must fail reconciliation");
 
     assert!(matches!(error, DbError::Storage(_)));
-    assert_status_remains_in_progress(&store, &op_id).await;
+    assert!(manager.interner().interner_cell().get().is_none());
+    assert!(matches!(
+        read_status(&store, &op_id).await.state,
+        DdlOpState::InProgress
+    ));
+}
+
+#[tokio::test]
+async fn reconciliation_fails_known_drop_with_missing_interned_name() {
+    let (manager, _, store) = manager_with_fault_store(b"unused").await;
+    let op_id = RecordId::new();
+    let status = in_progress_drop(op_id);
+    write_status(&store, status.clone()).await;
+
+    manager
+        .reconcile_orphan_ddl_statuses()
+        .await
+        .expect("missing interned name is a terminal failed operation, not an open error");
+
+    let actual = read_status(&store, &op_id).await;
+    assert_eq!(actual.op_id, op_id);
+    assert_eq!(actual.kind, status.kind);
+    assert!(matches!(actual.state, DdlOpState::Failed { .. }));
+}
+
+#[tokio::test]
+async fn reconciliation_fails_known_rename_with_missing_interned_names() {
+    let (manager, _, store) = manager_with_fault_store(b"unused").await;
+    let op_id = RecordId::new();
+    let status = DdlOpStatus {
+        op_id,
+        kind: DdlOpKind::RenameIndex2 {
+            old_name: "missing_old_index".into(),
+            new_name: "missing_new_index".into(),
+        },
+        state: DdlOpState::InProgress,
+    };
+    write_status(&store, status.clone()).await;
+
+    manager
+        .reconcile_orphan_ddl_statuses()
+        .await
+        .expect("missing interned names should fail the orphaned rename");
+
+    let actual = read_status(&store, &op_id).await;
+    assert_eq!(actual.op_id, op_id);
+    assert_eq!(actual.kind, status.kind);
+    assert!(matches!(actual.state, DdlOpState::Failed { .. }));
+}
+
+#[tokio::test]
+async fn reconciliation_leaves_unknown_operation_kind_untouched() {
+    let (manager, _, store) = manager_with_fault_store(b"unused").await;
+    let op_id = RecordId::new();
+    let status = DdlOpStatus {
+        op_id,
+        kind: DdlOpKind::Other,
+        state: DdlOpState::InProgress,
+    };
+    write_status(&store, status.clone()).await;
+
+    manager
+        .reconcile_orphan_ddl_statuses()
+        .await
+        .expect("unknown operation kinds remain outside reconciliation");
+
+    let actual = read_status(&store, &op_id).await;
+    assert_eq!(actual.op_id, op_id);
+    assert_eq!(actual.kind, status.kind);
+    assert!(matches!(actual.state, DdlOpState::InProgress));
 }

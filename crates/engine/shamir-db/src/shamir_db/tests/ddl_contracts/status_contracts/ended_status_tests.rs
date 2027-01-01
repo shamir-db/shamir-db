@@ -284,6 +284,9 @@ async fn regular_busy_rename_retries_through_dispatch_with_same_request_id() {
     assert!(!table.index_exists("by_city_new").await);
     assert_eq!(state(&table, op_id).await, None);
 
+    // The hook is table-scoped, so remove it before the same request retries
+    // Phase D; otherwise the retry would park at the old rendezvous again.
+    table.set_phase_d_pause_hook(None);
     shamir.execute("testdb", &request).await.unwrap();
     assert!(!table.index_exists("by_city").await);
     assert!(table.index_exists("by_city_new").await);
