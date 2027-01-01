@@ -247,7 +247,8 @@ impl TableManager {
                 &dropping_unique_before,
                 &interner,
                 Arc::clone(&info_store),
-            ).await
+            )
+            .await
             .map_err(|e| {
                 log::error!("#1048: failed to write SucceededViaCrashRecovery status for recovered hash DROP operations: {e}");
                 shamir_storage::error::DbError::Internal(format!(
@@ -663,6 +664,11 @@ impl TableManager {
         // definition FIRST. See `recover_hash_renames`'s doc for the full
         // crash-state matrix.
         on_heap(|| mgr.recover_hash_renames_admitted(open_permit)).await?;
+        // The catalogue is stable after recovery. InProgress DROP/RENAME rows
+        // are completed or failed by their family's condition; CREATE statuses
+        // and existing terminal history remain untouched. Failed sorted rows
+        // use that same catalogue condition.
+        on_heap(|| mgr.reconcile_orphan_ddl_statuses()).await?;
 
         mgr.restore_index2_identity_failures().await?;
         // Restore in-memory state from persisted data.
