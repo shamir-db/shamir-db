@@ -6,6 +6,7 @@ use crate::index2_backfill_hook::BackfillPauseHook as Index2BackfillPauseHook;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
+use shamir_engine_repo::RepoWriteDomain;
 use shamir_index::base_index::backfill_pause_hook::BackfillPauseHook;
 use shamir_index::base_index::ddl_op_log;
 use shamir_query_types::admin::types::CreateIndexOp;
@@ -280,13 +281,24 @@ impl Stores {
             .await
             .unwrap();
         let gate = Arc::new(RepoTxGate::new(newest.map_or(0, |n| n.highest), 1));
-        let mvcc = MvccStore::new(Arc::clone(&self.history), Arc::clone(&gate));
+        let mvcc = Arc::new(MvccStore::new(Arc::clone(&self.history), Arc::clone(&gate)));
         mvcc.set_retention(Retention::keep_history()).unwrap();
-        let table = TableManager::create("t".into(), Arc::clone(&self.data), info)
-            .await
-            .unwrap()
-            .with_mvcc_store(Arc::new(mvcc))
-            .with_changefeed(Arc::clone(&gate));
+        // As the repository does it: recovery at the open reads the rows.
+        let domain = RepoWriteDomain::new("t");
+        let permit = domain.admit().await.unwrap();
+        let table = TableManager::open_with_domain_admitted(
+            "t".into(),
+            Arc::clone(&self.data),
+            info,
+            Arc::clone(&domain),
+            &permit,
+            Some(Arc::clone(&mvcc)),
+            None,
+        )
+        .await
+        .unwrap()
+        .with_mvcc_store(mvcc)
+        .with_changefeed(Arc::clone(&gate));
         (table, gate)
     }
 
