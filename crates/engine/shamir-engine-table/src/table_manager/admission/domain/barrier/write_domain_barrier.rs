@@ -668,7 +668,14 @@ impl TableManager {
         // are completed or failed by their family's condition; CREATE statuses
         // and existing terminal history remain untouched. Failed sorted rows
         // use that same catalogue condition.
-        on_heap(|| mgr.reconcile_orphan_ddl_statuses()).await?;
+        // A status is a report: without it the table still opens, and the next
+        // open tries again.
+        if let Err(error) = on_heap(|| mgr.reconcile_orphan_ddl_statuses()).await {
+            log::error!(
+                "table '{}': statuses of index operations stay as they are: {error}",
+                mgr.name()
+            );
+        }
 
         mgr.restore_index2_identity_failures().await?;
         // Restore in-memory state from persisted data.
