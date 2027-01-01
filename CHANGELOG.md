@@ -202,6 +202,8 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Replication: the status of a replica names a version of the leader only when its rows can be read.
+  It was a moment ahead, so a program that waited for a version could then read old rows (#2878).
 - Embedded API: a request of an interactive transaction uses the repository it was checked
   against, also when a rename gives the name to another one in between; before, it could leave
   a record lock in the other repository for ever. A COMMIT whose future is dropped before its
