@@ -202,6 +202,10 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Index operations: after a crash every `DROP INDEX` and `RENAME INDEX` gets a final status when the
+  repository is opened, `succeeded_via_crash_recovery` or `failed`, as the indexes show; some stayed
+  `in_progress` for ever. A `RENAME INDEX` that was refused with `server_busy` after it had begun leaves
+  nothing behind and can be sent again; before, the next open carried it out (#2846).
 - Plain `CREATE TABLE` and `CREATE REPO … TABLES (…)` open their table stores before answering, under repository write admission, so the first read does not incur the cold open. A store-open failure after catalog persistence is logged and leaves the normal lazy retry path available (#2859).
 - A `dictionary_mismatch` retry follows each client's refusal rules; a marker
   is not needed for every safe retry. For a batch containing a `call`, only the
