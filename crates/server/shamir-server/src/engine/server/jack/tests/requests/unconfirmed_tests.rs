@@ -189,8 +189,10 @@ fn refusal_names_object_and_place_for_each_gated_operation() {
             r#"database "app", repository "main", table "users", index "idx""#,
         ),
         ("drop_user", "bob", r#"user "bob""#),
-        ("drop_function", "f", r#"function "f""#),
-        ("drop_validator", "v", r#"validator "v""#),
+        ("drop_function", "f", r#"server-wide function "f""#),
+        ("drop_validator", "v", r#"server-wide validator "v""#),
+        ("create_function", "f", r#"server-wide function "f""#),
+        ("create_validator", "v", r#"server-wide validator "v""#),
     ];
     for (operation, name, object) in cases {
         let json = match operation {
@@ -204,14 +206,40 @@ fn refusal_names_object_and_place_for_each_gated_operation() {
             "drop_user" => format!(r#"{{"gone": {{"drop_user": "{name}"}}}}"#),
             "drop_function" => format!(r#"{{"gone": {{"drop_function": "{name}"}}}}"#),
             "drop_validator" => format!(r#"{{"gone": {{"drop_validator": "{name}"}}}}"#),
+            "create_function" => format!(
+                r#"{{"gone": {{"create_function": "{name}", "source": "return 1", "lang": "shamir", "replace": true}}}}"#
+            ),
+            "create_validator" => format!(
+                r#"{{"gone": {{"create_validator": "{name}", "source": "return true", "lang": "shamir", "replace": true}}}}"#
+            ),
             _ => format!(r#"{{"gone": {{"drop_db": "{name}"}}}}"#),
         };
         let reply = message(&batch(&json), true, 4096).expect("a refusal");
-        assert!(reply.contains(object), "{operation}: {reply}");
-        assert!(
-            reply.contains("at $.batch.queries.gone"),
-            "{operation}: {reply}"
+        let expected = format!(
+            r#"not confirmed: add "hmac": "confirm" to {operation} {object} at $.batch.queries.gone"#
         );
+        assert_eq!(reply, expected, "{operation}");
+    }
+}
+
+/// The affected state is part of the confirmation target for both server-wide account flags.
+#[test]
+fn refusal_distinguishes_each_account_flag_and_value() {
+    for (operation, flag) in [
+        ("set_superuser", "superuser"),
+        ("set_replicator", "replicator"),
+    ] {
+        for on in [true, false] {
+            let request = format!(r#"{{"op": "{operation}", "user": "bob", "on": {on}}}"#);
+            let expected = format!(
+                r#"not confirmed: add "hmac": "confirm" to {operation} user "bob", on {on} at $"#
+            );
+            assert_eq!(
+                message(&request, true, 4096).as_deref(),
+                Some(expected.as_str()),
+                "{flag} {on}"
+            );
+        }
     }
 }
 

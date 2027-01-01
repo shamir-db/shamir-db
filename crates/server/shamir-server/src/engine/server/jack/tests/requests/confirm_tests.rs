@@ -125,7 +125,7 @@ async fn an_account_request_takes_the_word_too() {
     let promote =
         |hmac: &str| format!(r#"{{"op": "set_superuser", "user": "bob", "on": true{hmac}}}"#);
     let reply = root.ask(&promote("")).await;
-    assert_unconfirmed(&reply, r#"set_superuser user "bob" at $"#);
+    assert_unconfirmed(&reply, r#"set_superuser user "bob", on true at $"#);
     // The word is no help to anyone else, so it is not asked for.
     let alice = server.caller("alice", false).await;
     let reply = alice.ask(&promote("")).await;

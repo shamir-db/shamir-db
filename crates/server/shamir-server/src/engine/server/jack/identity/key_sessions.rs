@@ -31,6 +31,13 @@ use super::{AdmittedRequest, KeyHolder};
 
 /// Networks one session is told to be used from; further ones are not recorded.
 const MAX_NETWORKS: usize = 16;
+/// One-second session-opening budgets. The per-key cap keeps one faulty client
+/// from spending the subnet allowance.
+/// The per-key limit is independent of the auth-init limit for other transports.
+const MAX_KEY_OPENINGS_PER_SECOND: usize = 2;
+/// Per-subnet opening budget on JACK, limiting a burst of idle clients. No TCP
+/// auth-init limit is shared here.
+const MAX_SUBNET_OPENINGS_PER_SECOND: usize = 50;
 /// Key-use state is a small, sweepable cache, not an unbounded history of key ids.
 const MAX_KEY_USE_STATES: usize = 4096;
 
@@ -94,8 +101,12 @@ pub(in crate::engine::server::jack) enum SessionRefusal {
     SessionLimit,
     /// The session runs as many requests as it may.
     TooManyRequests,
-    /// The session used up its request rate or opening budget.
+    /// The session used up its request rate.
     RateLimited,
+    /// The key used up its session-opening budget.
+    KeyOpeningRateLimited,
+    /// The subnet used up its session-opening budget.
+    SubnetRateLimited,
     /// No clock or no random numbers.
     Unavailable,
 }
@@ -105,7 +116,11 @@ impl SessionRefusal {
         match self {
             Self::NotAdmitted => Some("not_admitted"),
             Self::SessionLimit => Some("session_limit"),
-            Self::TooManyRequests | Self::RateLimited | Self::Unavailable => None,
+            Self::TooManyRequests
+            | Self::RateLimited
+            | Self::KeyOpeningRateLimited
+            | Self::SubnetRateLimited
+            | Self::Unavailable => None,
         }
     }
 }
@@ -127,6 +142,11 @@ struct OpeningWindow {
     openings: usize,
 }
 
+struct OpeningReservation {
+    key_window: u64,
+    subnet_window: u64,
+}
+
 enum Entrance {
     Admitted(AdmittedRequest),
     Ended,
@@ -144,8 +164,7 @@ pub(in crate::engine::server::jack) struct KeySessions {
     by_key: HashIndex<String, Arc<KeySession>, THasher>,
     open: AtomicUsize,
     refused_ns: HashMap<String, u64, THasher>,
-    /// Fixed one-second opening limit, per key id and per subnet.
-    opening_rate_per_second: u32,
+    /// Fixed one-second opening limits, per key id and per subnet.
     opening_limits: HashMap<OpeningKey, OpeningWindow, THasher>,
     /// At most one in-flight usage stamp per key, throttled for a minute.
     key_use: HashMap<String, Arc<KeyUseState>, THasher>,
@@ -168,7 +187,6 @@ impl KeySessions {
         services: JackServices,
         audience: &str,
         idle_limit_ns: u64,
-        opening_rate_per_second: u32,
     ) -> Self {
         Self {
             services,
@@ -177,7 +195,6 @@ impl KeySessions {
             by_key: HashIndex::with_hasher(THasher::default()),
             open: AtomicUsize::new(0),
             refused_ns: HashMap::with_hasher(THasher::default()),
-            opening_rate_per_second: opening_rate_per_second.max(1),
             opening_limits: HashMap::with_hasher(THasher::default()),
             key_use: HashMap::with_hasher(THasher::default()),
             key_use_count: AtomicUsize::new(0),
@@ -345,11 +362,11 @@ impl KeySessions {
         let opening = match self.by_key.entry_sync(key_id.to_owned()) {
             Entry::Occupied(occupied) => return Ok(Arc::clone(occupied.get())),
             Entry::Vacant(vacant) => {
-                self.reserve_opening(key_id, subnet_of(peer), now_ns)?;
+                let reservation = self.reserve_opening(key_id, subnet_of(peer), now_ns)?;
                 let opening = match self.open(holder, peer, now_ns) {
                     Ok(opening) => opening,
                     Err(error) => {
-                        self.unreserve_opening(key_id, subnet_of(peer), now_ns);
+                        self.unreserve_opening(key_id, subnet_of(peer), reservation);
                         return Err(error);
                     }
                 };
@@ -380,15 +397,14 @@ impl KeySessions {
 
     /// Account a session opening as auth-init against fixed one-second per-key and per-subnet windows.
     /// The key index serializes concurrent creation of one session, map-entry guards serialize each
-    /// independent counter, and failed session creation refunds its two reservations.
+    /// independent counter, and failed session creation refunds the actual charged windows.
     fn reserve_opening(
         &self,
         key_id: &str,
         subnet: Subnet,
         now_ns: u64,
-    ) -> Result<(), SessionRefusal> {
+    ) -> Result<OpeningReservation, SessionRefusal> {
         let window = now_ns / ns::SECOND;
-        let bound = self.opening_rate_per_second as usize;
         let mut key = self
             .opening_limits
             .entry_sync(OpeningKey::Key(key_id.to_owned()))
@@ -396,16 +412,15 @@ impl KeySessions {
                 window_ns: window,
                 openings: 0,
             });
-        if key.get().window_ns < window {
+        let key_window = key.get().window_ns.max(window);
+        if key.get().window_ns < key_window {
             *key.get_mut() = OpeningWindow {
-                window_ns: window,
+                window_ns: key_window,
                 openings: 0,
             };
-        } else if key.get().window_ns > window {
-            return Err(SessionRefusal::RateLimited);
         }
-        if key.get().openings >= bound {
-            return Err(SessionRefusal::RateLimited);
+        if key.get().openings >= MAX_KEY_OPENINGS_PER_SECOND {
+            return Err(SessionRefusal::KeyOpeningRateLimited);
         }
         key.get_mut().openings += 1;
         drop(key);
@@ -417,23 +432,23 @@ impl KeySessions {
                 window_ns: window,
                 openings: 0,
             });
-        if net.get().window_ns < window {
+        let subnet_window = net.get().window_ns.max(window);
+        if net.get().window_ns < subnet_window {
             *net.get_mut() = OpeningWindow {
-                window_ns: window,
+                window_ns: subnet_window,
                 openings: 0,
             };
-        } else if net.get().window_ns > window {
-            drop(net);
-            self.unreserve_key_opening(key_id, window);
-            return Err(SessionRefusal::RateLimited);
         }
-        if net.get().openings >= bound {
+        if net.get().openings >= MAX_SUBNET_OPENINGS_PER_SECOND {
             drop(net);
-            self.unreserve_key_opening(key_id, window);
-            return Err(SessionRefusal::RateLimited);
+            self.unreserve_key_opening(key_id, key_window);
+            return Err(SessionRefusal::SubnetRateLimited);
         }
         net.get_mut().openings += 1;
-        Ok(())
+        Ok(OpeningReservation {
+            key_window,
+            subnet_window,
+        })
     }
 
     fn unreserve_key_opening(&self, key_id: &str, window: u64) {
@@ -447,11 +462,10 @@ impl KeySessions {
         }
     }
 
-    fn unreserve_opening(&self, key_id: &str, subnet: Subnet, now_ns: u64) {
-        let window = now_ns / ns::SECOND;
-        self.unreserve_key_opening(key_id, window);
+    fn unreserve_opening(&self, key_id: &str, subnet: Subnet, reservation: OpeningReservation) {
+        self.unreserve_key_opening(key_id, reservation.key_window);
         if let Some(mut net) = self.opening_limits.get_sync(&OpeningKey::Subnet(subnet)) {
-            if net.get().window_ns == window {
+            if net.get().window_ns == reservation.subnet_window {
                 net.get_mut().openings = net.get().openings.saturating_sub(1);
             }
         }

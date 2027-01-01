@@ -23,7 +23,7 @@ use tower::{Layer, ServiceExt};
 
 use super::endpoint::{transport_error, EndpointService};
 use super::outcome::mark_outcome;
-use super::sdk_adapters::{unix_seconds, KeyState, WINDOW_SECONDS};
+use super::sdk_adapters::{unix_seconds, with_lookup_audit, KeyState, WINDOW_SECONDS};
 use crate::admission::{AddressToken, KeyAdmission};
 use crate::config::{JackAuthenticationRefusal, JackLimits, JackServerEvent, JackTimeoutPhase};
 use crate::dispatch::{JackDispatcher, JackReceipt};
@@ -34,6 +34,13 @@ pub(super) const SIGNING_MARGIN: Duration = Duration::from_secs(10);
 
 /// Room for a body before its first bytes arrive.
 const FIRST_BODY_ROOM: usize = 64 * 1024;
+/// The listener-wide budget shared by rejected request bodies.
+const REJECTED_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// RFC 8032 test vector public key; a valid key used only for unknown-key verification.
+const UNKNOWN_DUMMY_PUBLIC_KEY: [u8; 32] = [
+    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
+    0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+];
 
 const JACK_AUTH: &str = "Jack-Auth";
 
@@ -90,22 +97,33 @@ impl Refusal {
     }
 }
 
-/// The key material, if present, captured when a head is rejected as inactive. Unknown keys use
-/// the same rejected path without retaining verification material.
+/// The key captured when a head is classified active, so the SDK can audit a key revoked while
+/// its body was being read without a second lookup or an extra body hash on active success.
+struct ActiveKey {
+    auth: RequestAuth,
+    public_key: [u8; 32],
+    user_name: String,
+}
+
+/// The key material, if present, captured when a head is rejected as inactive. Unknown keys keep
+/// the parsed auth so they follow the same body hashing and signature-verification path.
 enum HeadAdmission {
-    Active,
-    Rejected(Option<InactiveKey>),
+    Active(ActiveKey),
+    Rejected {
+        auth: RequestAuth,
+        inactive: Option<InactiveKey>,
+    },
 }
 
 impl HeadAdmission {
     fn is_rejected(&self) -> bool {
-        matches!(self, Self::Rejected(_))
+        matches!(self, Self::Rejected { .. })
     }
 }
 
-/// The key identity captured when the head is classified as inactive.
+/// The key material captured for a registered key rejected at the head or revoked while its body
+/// was read.
 struct InactiveKey {
-    auth: RequestAuth,
     public_key: [u8; 32],
     user_name: String,
 }
@@ -117,10 +135,27 @@ struct BodyCharge<'a> {
     budget: &'a Semaphore,
     bytes: usize,
     permit: Option<SemaphorePermit<'a>>,
+    rejected_budget: Option<&'a Semaphore>,
+    rejected_permit: Option<SemaphorePermit<'a>>,
+    rejected_slot: bool,
+    prepaid: usize,
 }
 
 impl BodyCharge<'_> {
     fn add(&mut self, bytes: usize) -> Result<(), Refusal> {
+        let prepaid = bytes.min(self.prepaid);
+        self.prepaid -= prepaid;
+        self.add_unpaid(bytes - prepaid)
+    }
+
+    fn add_capacity(&mut self, bytes: usize) -> Result<(), Refusal> {
+        self.add_unpaid(bytes)
+    }
+
+    fn add_unpaid(&mut self, bytes: usize) -> Result<(), Refusal> {
+        if bytes == 0 {
+            return Ok(());
+        }
         if !self.peer.take_body_bytes(bytes) {
             return Err(Refusal::new(
                 JackServerEvent::AddressBufferLimit,
@@ -139,10 +174,53 @@ impl BodyCharge<'_> {
                     "Request buffer capacity reached",
                 )
             })?;
+        let rejected = self
+            .rejected_budget
+            .map(|budget| {
+                u32::try_from(bytes)
+                    .ok()
+                    .and_then(|bytes| budget.try_acquire_many(bytes).ok())
+                    .ok_or_else(Refusal::unknown_key)
+            })
+            .transpose()?;
         match &mut self.permit {
             Some(held) => held.merge(permit),
             None => self.permit = Some(permit),
         }
+        if let Some(rejected) = rejected {
+            match &mut self.rejected_permit {
+                Some(held) => held.merge(rejected),
+                None => self.rejected_permit = Some(rejected),
+            }
+        }
+        Ok(())
+    }
+
+    /// Charges a declared rejected body buffer before its allocation. `bytes` is capacity, except
+    /// that an exact empty body reserves one byte so it still participates in the quota.
+    fn reserve_rejected(&mut self, bytes: usize) -> Result<(), Refusal> {
+        if !self.rejected_slot {
+            return Ok(());
+        }
+        if bytes > REJECTED_BODY_BYTES {
+            return Err(Refusal::unknown_key());
+        }
+        let address_fits = self.peer.take_body_bytes(bytes);
+        if !address_fits {
+            return Err(Refusal::unknown_key());
+        }
+        self.bytes += bytes;
+        let total = u32::try_from(bytes)
+            .ok()
+            .and_then(|bytes| self.budget.try_acquire_many(bytes).ok())
+            .ok_or_else(Refusal::unknown_key)?;
+        let rejected = u32::try_from(bytes)
+            .ok()
+            .and_then(|bytes| self.rejected_budget?.try_acquire_many(bytes).ok())
+            .ok_or_else(Refusal::unknown_key)?;
+        self.permit = Some(total);
+        self.rejected_permit = Some(rejected);
+        self.prepaid = bytes;
         Ok(())
     }
 }
@@ -150,19 +228,37 @@ impl BodyCharge<'_> {
 impl Drop for BodyCharge<'_> {
     fn drop(&mut self) {
         self.peer.give_body_bytes(self.bytes);
+        if self.rejected_slot {
+            self.peer.give_rejected_body();
+        }
     }
 }
 
 /// Copies a body of at most `limit` bytes into one buffer.
 ///
 /// Every part is a slice of an 8 KiB read buffer and keeps all of it alive, however small the
-/// slice is, so no part is kept until the next one is read. `charge` is asked for every part
-/// before it is copied; `silence` bounds the wait for each.
+/// slice is, so no part is kept until the next one is read. Ordinary reads charge each part before
+/// it is copied. Capacity-tracked reads start with an upfront quota reservation and charge each
+/// capacity increase before growing the buffer. `silence` bounds the wait for each.
+#[cfg(test)]
 pub(crate) async fn collect_body<B>(
+    body: B,
+    limit: usize,
+    silence: Duration,
+    charge: impl FnMut(usize) -> Result<(), Refusal>,
+) -> Result<Bytes, Refusal>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
+    collect_body_inner(body, limit, silence, false, charge).await
+}
+
+async fn collect_body_inner<B>(
     mut body: B,
     limit: usize,
     silence: Duration,
-    mut charge: impl FnMut(usize) -> Result<(), Refusal>,
+    capacity_charged: bool,
+    mut charge_capacity: impl FnMut(usize) -> Result<(), Refusal>,
 ) -> Result<Bytes, Refusal>
 where
     B: Body<Data = Bytes> + Unpin,
@@ -172,7 +268,8 @@ where
         .exact()
         .and_then(|length| usize::try_from(length).ok())
         .map_or(limit, |length| length.min(limit));
-    let mut collected = Vec::with_capacity(expected.min(FIRST_BODY_ROOM));
+    let initial_capacity = expected.min(FIRST_BODY_ROOM);
+    let mut collected = Vec::with_capacity(initial_capacity);
     while let Some(part) = timeout(silence, body.frame())
         .await
         .map_err(|_| Refusal::body_timed_out())?
@@ -191,13 +288,20 @@ where
         if data.len() > limit - collected.len() {
             return Err(Refusal::body_too_large());
         }
-        charge(data.len())?;
+        if !capacity_charged {
+            charge_capacity(data.len())?;
+        }
         if data.len() > collected.capacity() - collected.len() {
             // Doubles, but never beyond the longest body that can still come.
             let growth = collected
                 .len()
                 .min(expected.saturating_sub(collected.len()));
-            collected.reserve_exact(growth.max(data.len()));
+            let additional = growth.max(data.len());
+            let desired_capacity = collected.len().saturating_add(additional);
+            if capacity_charged {
+                charge_capacity(desired_capacity.saturating_sub(collected.capacity()))?;
+            }
+            collected.reserve_exact(additional);
         }
         collected.extend_from_slice(&data);
     }
@@ -221,7 +325,10 @@ pub(crate) struct RequestHandler {
     limits: JackLimits,
     verifications: Semaphore,
     body_budget: Semaphore,
+    rejected_body_budget: Semaphore,
     active_keys: Arc<KeyAdmission>,
+    #[cfg(test)]
+    rejected_verification_checks: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl RequestHandler {
@@ -240,12 +347,20 @@ impl RequestHandler {
             limits,
             verifications: Semaphore::new(limits.max_requests),
             body_budget: Semaphore::new(limits.max_buffered_bytes),
+            rejected_body_budget: Semaphore::new(REJECTED_BODY_BYTES),
             active_keys: Arc::new(KeyAdmission::new(limits.requests_per_key())),
+            #[cfg(test)]
+            rejected_verification_checks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
     pub(super) fn limits(&self) -> &JackLimits {
         &self.limits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rejected_verification_checks(&self) -> usize {
+        self.rejected_verification_checks.load(Ordering::SeqCst)
     }
 
     /// Answers one request of the host of `peer`; marks its outcome when it is not simply
@@ -273,6 +388,7 @@ impl RequestHandler {
         exchange: &Exchange,
     ) -> Result<Response<Full<Bytes>>, Refusal> {
         let (parts, body) = request.into_parts();
+        let declared_length = body.size_hint().exact();
         let admission = self.admit_head(&parts, body.size_hint().lower())?;
         // Held until the reply is built: the body lives as long as its dispatch.
         let mut charge = BodyCharge {
@@ -280,11 +396,49 @@ impl RequestHandler {
             budget: &self.body_budget,
             bytes: 0,
             permit: None,
+            rejected_budget: admission
+                .is_rejected()
+                .then_some(&self.rejected_body_budget),
+            rejected_permit: None,
+            rejected_slot: false,
+            prepaid: 0,
         };
         let limits = &self.limits;
-        let body = collect_body(body, limits.max_body_bytes, limits.head_timeout, |bytes| {
-            charge.add(bytes)
-        });
+        if admission.is_rejected() {
+            if !peer.take_rejected_body() {
+                return Err(Refusal::unknown_key());
+            }
+            charge.rejected_slot = true;
+            match declared_length {
+                Some(length) if length > REJECTED_BODY_BYTES as u64 => {
+                    return Err(Refusal::unknown_key());
+                }
+                Some(length) => {
+                    charge.reserve_rejected((length as usize).max(1))?;
+                }
+                None => {
+                    let initial_capacity = limits
+                        .max_body_bytes
+                        .min(REJECTED_BODY_BYTES)
+                        .min(FIRST_BODY_ROOM);
+                    charge.reserve_rejected(initial_capacity.max(1))?;
+                }
+            }
+        }
+        let capacity_charged = admission.is_rejected() && declared_length.is_none();
+        let body = collect_body_inner(
+            body,
+            limits.max_body_bytes,
+            limits.head_timeout,
+            capacity_charged,
+            |bytes| {
+                if capacity_charged {
+                    charge.add_capacity(bytes)
+                } else {
+                    charge.add(bytes)
+                }
+            },
+        );
         let body = match timeout(limits.body_timeout, body).await {
             Ok(Ok(body)) => body,
             Ok(Err(_)) if admission.is_rejected() => return Err(Refusal::unknown_key()),
@@ -293,12 +447,13 @@ impl RequestHandler {
             Err(_) => return Err(Refusal::body_timed_out()),
         };
         exchange.unread.store(false, Ordering::Release);
-        if let HeadAdmission::Rejected(inactive) = admission {
-            if let Some(inactive) = inactive {
-                self.refuse_verified_inactive(&parts, &body, peer.address(), inactive);
-            }
+        if let HeadAdmission::Rejected { auth, inactive } = admission {
+            self.refuse_verified_rejected(&parts, &body, peer.address(), &auth, inactive);
             return Err(Refusal::unknown_key());
         }
+        let HeadAdmission::Active(active) = admission else {
+            unreachable!("rejected admissions returned above");
+        };
         let _verification = self.verifications.try_acquire().map_err(|_| {
             Refusal::new(
                 JackServerEvent::RequestLimit,
@@ -316,8 +471,50 @@ impl RequestHandler {
             outcome: Arc::clone(&exchange.outcome),
         });
         let deadline = limits.dispatch_timeout.saturating_add(SIGNING_MARGIN);
-        let request = Request::from_parts(parts, Full::new(body));
-        match timeout(deadline, service.oneshot(request)).await {
+        let request = Request::from_parts(parts, Full::new(body.clone()));
+        let keys = Arc::clone(&self.keys);
+        let audience = self.audience.clone();
+        let method = request.method().as_str().to_owned();
+        let target = if request.uri().scheme().is_none() && request.uri().authority().is_none() {
+            request
+                .uri()
+                .path_and_query()
+                .map(|value| value.as_str().to_owned())
+        } else {
+            None
+        };
+        let peer_address = peer.address();
+        #[cfg(test)]
+        let audit_checks = Arc::clone(&self.rejected_verification_checks);
+        let future = service.oneshot(request);
+        match timeout(
+            deadline,
+            with_lookup_audit(
+                move |kid| {
+                    if kid == active.auth.kid {
+                        verify_and_report_rejected(RejectedVerification {
+                            keys: &keys,
+                            audience: &audience,
+                            method: &method,
+                            target: target.as_deref(),
+                            body: &body,
+                            peer: peer_address,
+                            auth: &active.auth,
+                            inactive: Some(InactiveKey {
+                                public_key: active.public_key,
+                                user_name: active.user_name.clone(),
+                            }),
+                            report: true,
+                            #[cfg(test)]
+                            checks: &audit_checks,
+                        });
+                    }
+                },
+                future,
+            ),
+        )
+        .await
+        {
             Ok(Ok(response)) => Ok(classify_sdk_response(response, &exchange.outcome).await),
             Ok(Err(never)) => match never {},
             Err(_) => Err(Refusal::new(
@@ -328,43 +525,32 @@ impl RequestHandler {
         }
     }
 
-    /// Verifies a fully collected request from a key classified inactive at the head. Whether the
-    /// signature is valid affects audit reporting only, never the response.
-    fn refuse_verified_inactive(
+    fn refuse_verified_rejected(
         &self,
         parts: &Parts,
         body: &[u8],
         peer: std::net::IpAddr,
-        inactive: InactiveKey,
+        auth: &RequestAuth,
+        inactive: Option<InactiveKey>,
     ) {
-        let target = parts.uri.path_and_query().map(|value| value.as_str());
-        let valid_target = target.is_some_and(|target| {
-            parts.uri.scheme().is_none()
-                && parts.uri.authority().is_none()
-                && target.starts_with('/')
-                && target.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-        });
-        if !valid_target
-            || unix_seconds().abs_diff(inactive.auth.ts) > WINDOW_SECONDS.unsigned_abs()
-        {
-            return;
-        }
-        let Ok(signature) = decode_b64url_fixed(&inactive.auth.sig, 64) else {
-            return;
+        let target = if parts.uri.scheme().is_none() && parts.uri.authority().is_none() {
+            parts.uri.path_and_query().map(|value| value.as_str())
+        } else {
+            None
         };
-        let signing = request_signing_string(
-            parts.method.as_str(),
-            target.expect("valid target was checked"),
-            &self.audience,
-            &inactive.auth.kid,
-            inactive.auth.ts,
-            &inactive.auth.nonce,
+        verify_and_report_rejected(RejectedVerification {
+            keys: &self.keys,
+            audience: &self.audience,
+            method: parts.method.as_str(),
+            target,
             body,
-        );
-        if verify(&inactive.public_key, signing.as_bytes(), &signature) {
-            self.keys
-                .inactive_key_verified(&inactive.auth.kid, &inactive.user_name, peer);
-        }
+            peer,
+            auth,
+            inactive,
+            report: true,
+            #[cfg(test)]
+            checks: &self.rejected_verification_checks,
+        });
     }
 
     /// Decides what needs no body, before a byte of it is read. `length` is the declared length
@@ -390,11 +576,14 @@ impl RequestHandler {
                 Refusal::body_too_large()
             });
         }
+        if admission.is_rejected() && length > REJECTED_BODY_BYTES as u64 {
+            return Err(Refusal::unknown_key());
+        }
         Ok(admission)
     }
 
     /// Classifies the head. Rejected keys share the body path; only inactive registered keys keep
-    /// key material and exact request auth through body collection for audit verification.
+    /// verification material through body collection for audit reporting.
     fn recognize(&self, headers: &HeaderMap) -> Result<HeadAdmission, JackError> {
         let refused = |code: &str, message: &str| JackError::new(401, code, message);
         let mut values = Vec::new();
@@ -405,7 +594,10 @@ impl RequestHandler {
         }
         let auth = parse_request_auth(&values)?;
         let Some((public_key, user_name)) = self.keys.lookup_registered_key(&auth.kid) else {
-            return Ok(HeadAdmission::Rejected(None));
+            return Ok(HeadAdmission::Rejected {
+                auth,
+                inactive: None,
+            });
         };
         if self.keys.is_active(&auth.kid) {
             if unix_seconds().abs_diff(auth.ts) > WINDOW_SECONDS.unsigned_abs() {
@@ -414,16 +606,83 @@ impl RequestHandler {
                     "timestamp is outside the acceptance window",
                 ));
             }
-            return Ok(HeadAdmission::Active);
+            return Ok(HeadAdmission::Active(ActiveKey {
+                auth,
+                public_key,
+                user_name,
+            }));
         }
-        Ok(HeadAdmission::Rejected(Some(InactiveKey {
+        Ok(HeadAdmission::Rejected {
             auth,
-            public_key,
-            user_name,
-        })))
+            inactive: Some(InactiveKey {
+                public_key,
+                user_name,
+            }),
+        })
     }
 }
 
+struct RejectedVerification<'a> {
+    keys: &'a KeyState,
+    audience: &'a str,
+    method: &'a str,
+    target: Option<&'a str>,
+    body: &'a [u8],
+    peer: std::net::IpAddr,
+    auth: &'a RequestAuth,
+    inactive: Option<InactiveKey>,
+    report: bool,
+    #[cfg(test)]
+    checks: &'a std::sync::atomic::AtomicUsize,
+}
+
+/// Runs the same signature/audit work for every fully received rejected request. Unknown keys
+/// verify against a fixed, valid Ed25519 public key; that result is deliberately discarded.
+fn verify_and_report_rejected(context: RejectedVerification<'_>) {
+    let RejectedVerification {
+        keys,
+        audience,
+        method,
+        target,
+        body,
+        peer,
+        auth,
+        inactive,
+        report,
+        #[cfg(test)]
+        checks,
+    } = context;
+    let target_valid = target.is_some_and(|target| {
+        target.starts_with('/') && target.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    });
+    let timestamp_valid = unix_seconds().abs_diff(auth.ts) <= WINDOW_SECONDS.unsigned_abs();
+    let Ok(signature) = decode_b64url_fixed(&auth.sig, 64) else {
+        return;
+    };
+    let signing = request_signing_string(
+        method,
+        target.filter(|_| target_valid).unwrap_or(""),
+        audience,
+        &auth.kid,
+        auth.ts,
+        &auth.nonce,
+        body,
+    );
+    let (public_key, audit_identity) = match inactive.as_ref() {
+        Some(inactive) => (&inactive.public_key, Some(inactive.user_name.as_str())),
+        None => (&UNKNOWN_DUMMY_PUBLIC_KEY, None),
+    };
+    let valid = verify(public_key, signing.as_bytes(), &signature);
+    #[cfg(test)]
+    checks.fetch_add(1, Ordering::SeqCst);
+    if let Some(user_name) = audit_identity {
+        if valid && target_valid && timestamp_valid && report {
+            keys.inactive_key_verified(&auth.kid, user_name, peer);
+        }
+    } else {
+        std::hint::black_box(valid);
+    }
+}
 async fn classify_sdk_response(
     response: Response<Full<Bytes>>,
     outcome: &AtomicU8,

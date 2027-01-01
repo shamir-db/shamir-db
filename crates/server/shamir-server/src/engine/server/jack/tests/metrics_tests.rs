@@ -34,6 +34,32 @@ fn assert_shows(text: &str, line: &str) {
 }
 
 #[test]
+fn every_authentication_connection_result_is_exported_at_zero() {
+    let text = scraped(show_zero_counters);
+    for result in [
+        "auth_missing",
+        "auth_malformed",
+        "auth_unsupported_version",
+        "auth_unknown_key",
+        "auth_inactive_key",
+        "auth_timestamp",
+        "auth_signature",
+        "auth_replay",
+        "auth_unavailable",
+        "auth_encryption_required",
+        "auth_encryption_session",
+        "auth_decryption",
+        "auth_session_limit",
+        "auth_other",
+    ] {
+        assert_shows(
+            &text,
+            &format!("shamir_jack_connections_total{{result=\"{result}\"}} 0"),
+        );
+    }
+}
+
+#[test]
 fn connections_and_requests_are_counted_by_what_became_of_them() {
     let (audit, writer) = kept_audit();
     let text = scraped(|| {

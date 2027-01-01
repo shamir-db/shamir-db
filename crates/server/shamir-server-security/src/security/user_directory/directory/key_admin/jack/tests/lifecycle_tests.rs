@@ -17,7 +17,10 @@ use crate::user_directory::jack_key_id::{jack_key_id, JackKeyLookup, JackKeyReca
 use crate::user_directory::record::strict_decode_user;
 use crate::user_directory::FjallUserDirectory;
 
-use super::super::{replace_account_with_limit, JackIndex, JackKeyHint};
+use super::super::{
+    replace_account_with_limit, InactiveHintStaging, JackIndex, JackKeyHint,
+    MAX_RETAINED_INACTIVE_HINTS,
+};
 
 fn key(seed: u8) -> ([u8; 32], String) {
     let pair = Ed25519Keypair::from_seed(&[seed; 32]);
@@ -157,6 +160,7 @@ fn assert_matches_scan(directory: &FjallUserDirectory, key_id: &str) {
                 public_key,
                 user_name,
                 active: true,
+                ..
             },
         ) => {
             assert_eq!(public_key, *expected_key);
@@ -189,7 +193,7 @@ fn assert_matches_scan(directory: &FjallUserDirectory, key_id: &str) {
             let mut expected_ids: Vec<_> = entries.iter().map(|entry| entry.1).collect();
             expected_ids.sort_unstable();
             expected_ids.dedup();
-            assert_eq!(user_ids, expected_ids);
+            assert_eq!(user_ids.as_ref(), expected_ids.as_slice());
         }
         (entries, result) => panic!(
             "index/scan mismatch: {} candidates, {result:?}",
@@ -694,25 +698,76 @@ fn malformed_account_key_is_evicted_and_later_writes_still_refresh() {
 #[test]
 fn inactive_hint_capacity_is_bounded_reclaimed_and_never_blocks_active_keys() {
     fn hint(user_id: [u8; 16], kid: &str, active: bool) -> JackKeyHint {
+        hint_at(
+            user_id,
+            kid,
+            active,
+            kid.rsplit('-').next().and_then(|part| part.parse().ok()),
+        )
+    }
+
+    fn hint_at(
+        user_id: [u8; 16],
+        kid: &str,
+        active: bool,
+        revoked_at_ns: Option<u64>,
+    ) -> JackKeyHint {
         JackKeyHint {
             user_id,
             kid: kid.to_string(),
             public_key: [kid.as_bytes()[0]; 32],
             user_name: Arc::from(format!("user-{}", user_id[0])),
             active,
+            revoked_at_ns: if active { None } else { revoked_at_ns },
         }
     }
 
     fn has_hint(index: &JackIndex, key_id: &str, user_id: [u8; 16], active: bool) -> bool {
         index
             .by_key_id
-            .peek_with(key_id, |_, hints| {
-                hints
+            .peek_with(key_id, |_, entry| {
+                entry
+                    .hints
                     .iter()
                     .any(|hint| hint.user_id == user_id && hint.active == active)
             })
             .unwrap_or(false)
     }
+
+    let scan_user = [9; 16];
+    let mut staging = InactiveHintStaging::new(3);
+    let stage = |staging: &mut InactiveHintStaging, key_id: &str, kid: &str, time: u64| {
+        staging.stage_inactive(
+            key_id.to_string(),
+            hint_at(scan_user, kid, false, Some(time)),
+        );
+        assert!(staging.by_pair.len() <= 3);
+    };
+    stage(&mut staging, "same-key", "newest", 100);
+    stage(&mut staging, "same-key", "older", 20);
+    stage(&mut staging, "same-key", "newer", 110);
+    assert_eq!(staging.by_pair.len(), 1);
+    assert_eq!(staging.order.len(), 1);
+    stage(&mut staging, "other-key", "other", 90);
+    stage(&mut staging, "third-key", "third", 80);
+    stage(&mut staging, "newest-key", "latest", 105);
+    stage(&mut staging, "same-key", "newest", 111);
+    stage(&mut staging, "oldest-key", "too-old", 85);
+    assert_eq!(staging.order.len(), 3);
+    let staged: Vec<_> = staging.into_entries().collect();
+    assert_eq!(staged.len(), 3);
+    assert!(!staged.iter().any(|(key_id, _)| {
+        key_id == "active-key" || key_id == "third-key" || key_id == "oldest-key"
+    }));
+    assert!(staged.iter().any(|(key_id, hint)| {
+        key_id == "same-key" && hint.kid == "newest" && hint.revoked_at_ns == Some(111)
+    }));
+    assert!(staged
+        .iter()
+        .any(|(key_id, hint)| { key_id == "other-key" && hint.revoked_at_ns == Some(90) }));
+    assert!(staged
+        .iter()
+        .any(|(key_id, hint)| { key_id == "newest-key" && hint.revoked_at_ns == Some(105) }));
 
     let index = JackIndex::new();
     let first = [1; 16];
@@ -720,55 +775,212 @@ fn inactive_hint_capacity_is_bounded_reclaimed_and_never_blocks_active_keys() {
     replace_account_with_limit(
         &index,
         &first,
-        vec![("revoked-1".into(), hint(first, "old-1", false))],
+        (1..=100)
+            .map(|timestamp| {
+                (
+                    "revoked-1".into(),
+                    hint_at(
+                        first,
+                        &format!("old-1-{timestamp:03}"),
+                        false,
+                        Some(timestamp),
+                    ),
+                )
+            })
+            .collect(),
         1,
     );
-    replace_account_with_limit(
-        &index,
-        &second,
-        vec![
-            ("revoked-2".into(), hint(second, "old-2", false)),
-            ("active-2".into(), hint(second, "active-2", true)),
-        ],
-        1,
-    );
-
     assert!(has_hint(&index, "revoked-1", first, false));
-    assert!(!has_hint(&index, "revoked-2", second, false));
-    assert!(has_hint(&index, "active-2", second, true));
+    assert_eq!(
+        index
+            .by_key_id
+            .peek_with("revoked-1", |_, entry| entry.hints.len()),
+        Some(1)
+    );
+    assert_eq!(
+        index
+            .by_key_id
+            .peek_with("revoked-1", |_, entry| entry.hints[0].revoked_at_ns),
+        Some(Some(100))
+    );
     assert_eq!(index.inactive_hint_count.load(Ordering::Relaxed), 1);
 
-    // Replacing the first account removes its retained inactive slot. The next
-    // account refresh can retain its revoked audit hint without losing its active key.
-    replace_account_with_limit(&index, &first, Vec::new(), 1);
     replace_account_with_limit(
         &index,
         &second,
         vec![
-            ("revoked-2".into(), hint(second, "old-2", false)),
+            (
+                "revoked-2".into(),
+                hint_at(second, "old-2-125", false, Some(125)),
+            ),
+            (
+                "revoked-2".into(),
+                hint_at(second, "old-2-140", false, Some(140)),
+            ),
             ("active-2".into(), hint(second, "active-2", true)),
         ],
         1,
     );
+    assert!(has_hint(&index, "revoked-2", second, false));
+    assert!(has_hint(&index, "active-2", second, true));
     assert!(!has_hint(&index, "revoked-1", first, false));
-    assert!(has_hint(&index, "revoked-2", second, false));
-    assert!(has_hint(&index, "active-2", second, true));
     assert_eq!(index.inactive_hint_count.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        index
+            .by_key_id
+            .peek_with("revoked-2", |_, entry| entry.recall.clone()),
+        Some(JackKeyRecall::One {
+            active: false,
+            revoked_accounts: 1,
+            ..
+        })
+    ));
 
-    // A same-account refresh (e.g. after a credential-epoch change) keeps a
-    // retained revoked hint available for recall while current active membership survives.
+    let shared = "shared-revoked";
+    let third = [3; 16];
+    let fourth = [4; 16];
+    let active_and_revoked = JackIndex::new();
     replace_account_with_limit(
-        &index,
-        &second,
+        &active_and_revoked,
+        &third,
         vec![
-            ("revoked-2".into(), hint(second, "old-2", false)),
-            ("active-2".into(), hint(second, "active-2", true)),
+            (shared.into(), hint_at(third, "old-key", false, Some(200))),
+            (shared.into(), hint_at(third, "new-key", true, None)),
         ],
-        1,
+        10,
     );
-    assert!(has_hint(&index, "revoked-2", second, false));
-    assert!(has_hint(&index, "active-2", second, true));
-    assert_eq!(index.inactive_hint_count.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        active_and_revoked
+            .by_key_id
+            .peek_with(shared, |_, entry| entry.hints.len()),
+        Some(1)
+    );
+    assert!(matches!(
+        active_and_revoked
+            .by_key_id
+            .peek_with(shared, |_, entry| entry.recall.clone()),
+        Some(JackKeyRecall::One {
+            active: true,
+            revoked_accounts: 0,
+            ..
+        })
+    ));
+
+    let active_ambiguous = JackIndex::new();
+    replace_account_with_limit(
+        &active_ambiguous,
+        &third,
+        vec![(shared.into(), hint_at(third, "third-active", true, None))],
+        10,
+    );
+    replace_account_with_limit(
+        &active_ambiguous,
+        &fourth,
+        vec![(shared.into(), hint_at(fourth, "fourth-active", true, None))],
+        10,
+    );
+    assert!(matches!(
+        active_ambiguous.by_key_id.peek_with(shared, |_, entry| entry.recall.clone()),
+        Some(JackKeyRecall::Ambiguous { user_names }) if user_names.len() == 2
+    ));
+
+    let shared_index = JackIndex::new();
+    replace_account_with_limit(
+        &shared_index,
+        &third,
+        vec![(shared.into(), hint_at(third, "third-old", false, Some(200)))],
+        10,
+    );
+    replace_account_with_limit(
+        &shared_index,
+        &fourth,
+        vec![(
+            shared.into(),
+            hint_at(fourth, "fourth-new", false, Some(300)),
+        )],
+        10,
+    );
+    assert!(matches!(
+        shared_index.by_key_id.peek_with(shared, |_, entry| entry.recall.clone()),
+        Some(JackKeyRecall::One {
+            user_name,
+            active: false,
+            revoked_accounts: 2,
+            ..
+        }) if user_name.as_ref() == "user-4"
+    ));
+
+    let full = JackIndex::new();
+    let older_account = (1u128).to_be_bytes();
+    let latest_account = (2u128).to_be_bytes();
+    let older_hints: Vec<_> = (1..=MAX_RETAINED_INACTIVE_HINTS + 1)
+        .map(|timestamp| {
+            (
+                format!("revoked-{timestamp:04}"),
+                hint_at(
+                    older_account,
+                    &format!("revocation-{timestamp}"),
+                    false,
+                    Some(timestamp as u64),
+                ),
+            )
+        })
+        .collect();
+    replace_account_with_limit(
+        &full,
+        &older_account,
+        older_hints.clone(),
+        MAX_RETAINED_INACTIVE_HINTS,
+    );
+    assert_eq!(
+        full.inactive_hint_count.load(Ordering::Relaxed),
+        MAX_RETAINED_INACTIVE_HINTS
+    );
+    assert!(!has_hint(&full, "revoked-0001", older_account, false));
+    assert!(has_hint(
+        &full,
+        &format!("revoked-{:04}", MAX_RETAINED_INACTIVE_HINTS + 1),
+        older_account,
+        false
+    ));
+
+    let latest_first = JackIndex::new();
+    replace_account_with_limit(
+        &latest_first,
+        &latest_account,
+        vec![(
+            format!("revoked-{:04}", MAX_RETAINED_INACTIVE_HINTS + 1),
+            hint_at(
+                latest_account,
+                "latest-revocation",
+                false,
+                Some((MAX_RETAINED_INACTIVE_HINTS + 2) as u64),
+            ),
+        )],
+        MAX_RETAINED_INACTIVE_HINTS,
+    );
+    replace_account_with_limit(
+        &latest_first,
+        &older_account,
+        older_hints,
+        MAX_RETAINED_INACTIVE_HINTS,
+    );
+    assert_eq!(
+        latest_first.inactive_hint_count.load(Ordering::Relaxed),
+        MAX_RETAINED_INACTIVE_HINTS
+    );
+    assert!(!has_hint(
+        &latest_first,
+        "revoked-0001",
+        older_account,
+        false
+    ));
+    assert!(has_hint(
+        &latest_first,
+        &format!("revoked-{:04}", MAX_RETAINED_INACTIVE_HINTS + 1),
+        latest_account,
+        false
+    ));
 }
 
 #[test]

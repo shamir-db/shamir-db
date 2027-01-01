@@ -3,13 +3,19 @@
 use crate::engine::server::jack::observe::subnet_name;
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, OnceLock};
 
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusRecorder};
 use serde_json::Value;
+use shamir_connect::common::crypto::Ed25519Keypair;
 use shamir_connect::common::time::{ns, UnixNanos};
+use shamir_server_security::jack_key_id;
 use shamir_transport_jack::mcp_jack::client::ClientError;
 use shamir_transport_jack::{JackDispatchError, JackKeyStore as _};
 
 use super::super::support::{audited, seed_of, Direct, JackServer, PEER};
+use crate::engine::server::jack::identity::DirectoryKeys;
+use crate::engine::server::jack::observe::show_zero_counters;
 
 const PING: &str = r#"{"op": "ping"}"#;
 
@@ -60,6 +66,77 @@ async fn a_key_of_two_accounts_serves_none_of_them() {
 }
 
 #[tokio::test]
+async fn two_revoked_accounts_report_the_latest_user_and_retained_count() {
+    static RECORDER: OnceLock<PrometheusRecorder> = OnceLock::new();
+    let recorder = RECORDER.get_or_init(|| PrometheusBuilder::new().build_recorder());
+    let handle = recorder.handle();
+    let server = JackServer::start_with_local_recorder(recorder).await;
+    server.run(async { show_zero_counters() }).await;
+    let shared = seed_of("shared-revoked");
+
+    server.user("alice", false);
+    server.user("bob", false);
+    let alice_kid = server.enroll("alice", shared);
+    let bob_kid = server.enroll("bob", shared);
+    let client = server.client(shared).await;
+    let revoked_at = UnixNanos::now().0;
+    for (name, kid, at) in [
+        ("alice", alice_kid, revoked_at),
+        ("bob", bob_kid, revoked_at + ns::SECOND),
+    ] {
+        let revoked = server
+            .services
+            .user_dir
+            .revoke_auth_key(name, &kid, "test", at);
+        assert!(revoked.expect("revoke").revoked);
+    }
+
+    assert_unknown(client.try_ask(PING).await);
+    let failed = audited(&server.audit, "auth_failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].user, "bob");
+    let details: Value =
+        rmp_serde::from_slice(&failed[0].details_canonical_msgpack).expect("details");
+    assert_eq!(details["reason"], "key_not_active");
+    assert_eq!(details["revoked_accounts"], 2);
+    assert_eq!(
+        details["key_id"],
+        jack_key_id(&Ed25519Keypair::from_seed(&shared).public_bytes())
+    );
+
+    let recalled_key_id = details["key_id"].as_str().expect("key id");
+    let keys = DirectoryKeys::new(
+        Arc::clone(&server.services.user_dir),
+        Arc::clone(&server.services.audit),
+    );
+    let recalled = keys
+        .lookup(recalled_key_id)
+        .expect("inactive key stays recallable");
+    assert_eq!(recalled.user_name, "bob");
+    assert!(!keys.is_active(recalled_key_id));
+    assert!(keys.holder(recalled_key_id).is_none());
+    server.stop().await;
+
+    let metrics = handle.render();
+    assert_eq!(
+        metrics
+            .lines()
+            .filter(|line| {
+                line.starts_with("shamir_jack_connections_total{result=\"auth_unknown_key\"} ")
+            })
+            .collect::<Vec<_>>(),
+        ["shamir_jack_connections_total{result=\"auth_unknown_key\"} 1"],
+        "listener recorder did not capture exactly the revoked-key request:\n{metrics}"
+    );
+    assert!(
+        metrics
+            .lines()
+            .any(|line| line == "shamir_jack_ambiguous_keys_total 0"),
+        "the signed request touched ambiguous-key accounting:\n{metrics}"
+    );
+}
+
+#[tokio::test]
 async fn a_revoked_key_ends_its_session_and_no_other() {
     let server = JackServer::start().await;
     let alice = server.user("alice", false);
@@ -88,9 +165,7 @@ async fn a_revoked_key_ends_its_session_and_no_other() {
         rmp_serde::from_slice(&failed[0].details_canonical_msgpack).expect("details");
     assert_eq!(
         details["key_id"],
-        shamir_server_security::jack_key_id(
-            &shamir_connect::common::crypto::Ed25519Keypair::from_seed(&[1; 32]).public_bytes()
-        )
+        jack_key_id(&Ed25519Keypair::from_seed(&[1; 32]).public_bytes())
     );
     assert_eq!(details["reason"], "key_not_active");
     server.stop().await;

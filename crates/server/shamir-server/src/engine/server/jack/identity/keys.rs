@@ -56,6 +56,7 @@ impl DirectoryKeys {
         let JackKeyRecall::One {
             user_name,
             active: false,
+            revoked_accounts,
             ..
         } = self.user_dir.recall_jack_key(key_id)
         else {
@@ -113,7 +114,7 @@ impl DirectoryKeys {
                     now_ns: now.0,
                 },
                 key_id,
-                "key_not_active",
+                ("key_not_active", revoked_accounts),
             );
         }
     }
@@ -134,11 +135,11 @@ impl DirectoryKeys {
                 public_key,
                 credential_epoch,
             }),
-            JackKeyLookup::Ambiguous { user_ids } => {
-                let states = user_ids.iter();
-                let states = states.filter_map(|id| self.user_dir.state_by_user_id(id));
-                let names: Vec<Arc<str>> = states.map(|state| state.username.into()).collect();
-                self.report_ambiguous(&names);
+            JackKeyLookup::Ambiguous { .. } => {
+                match self.user_dir.recall_jack_key(key_id) {
+                    JackKeyRecall::Ambiguous { user_names } => self.report_ambiguous(&user_names),
+                    _ => self.report_ambiguous(&[]),
+                }
                 None
             }
         }

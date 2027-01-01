@@ -97,12 +97,23 @@ fn session_refusals_say_whether_waiting_helps() {
         (SessionRefusal::SessionLimit, "server_busy", true),
         (SessionRefusal::TooManyRequests, "server_busy", true),
         (SessionRefusal::RateLimited, "server_busy", true),
+        (SessionRefusal::KeyOpeningRateLimited, "server_busy", true),
+        (SessionRefusal::SubnetRateLimited, "server_busy", true),
         (SessionRefusal::Unavailable, "internal", true),
     ] {
         let reply = read(Refusal::from(refusal));
         assert_eq!(reply["code"], code, "{refusal:?}");
         assert_eq!(reply["retryable"], retryable, "{refusal:?}");
         assert_eq!(reply["outcome"], "not_applied", "{refusal:?}");
+        if refusal == SessionRefusal::KeyOpeningRateLimited {
+            let message = reply["message"].as_str().expect("key refusal message");
+            assert!(message.contains("2 openings per second"), "{reply}");
+        }
+        if refusal == SessionRefusal::SubnetRateLimited {
+            let message = reply["message"].as_str().expect("subnet refusal message");
+            assert!(message.contains("50 openings per second"), "{reply}");
+            assert!(message.contains("wait a second"), "{reply}");
+        }
     }
 }
 

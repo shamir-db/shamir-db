@@ -445,6 +445,88 @@ async fn run(guard: &FlakeGuard) {
 }
 
 #[test]
+fn launcher_registers_jack_zero_series_before_first_observability_scrape() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime")
+                .block_on(async {
+                    let temp = tempfile::tempdir().expect("boot tempdir");
+                    let mut config = boot_config(temp.path().to_path_buf());
+                    config.security.jack_listener.enabled = true;
+                    config.security.jack_listener.addr = "127.0.0.1:0".into();
+                    config.security.jack_listener.audience = "startup-metrics-test".into();
+                    let handle = Box::pin(
+                        ServerLauncher {
+                            config,
+                            bootstrap: BootstrapMode::Password {
+                                username: USERNAME.into(),
+                                password: Zeroizing::new(PASSWORD.to_vec()),
+                            },
+                            node_mode: Default::default(),
+                        }
+                        .launch(),
+                    )
+                    .await
+                    .unwrap_or_else(|_| panic!("launcher boot with JACK enabled"));
+                    let jack = handle.jack_addr.expect("JACK listener bound");
+                    let observability = handle
+                        .activity_test_seam
+                        .as_ref()
+                        .expect("load test seam")
+                        .observability_bound_addr;
+                    // First scrape after real startup, before any JACK traffic.
+                    let body = scrape(observability).await;
+                    let mut expected = vec!["shamir_jack_ambiguous_keys_total 0".to_owned()];
+                    for result in [
+                        "auth_missing",
+                        "auth_malformed",
+                        "auth_unsupported_version",
+                        "auth_unknown_key",
+                        "auth_inactive_key",
+                        "auth_timestamp",
+                        "auth_signature",
+                        "auth_replay",
+                        "auth_unavailable",
+                        "auth_encryption_required",
+                        "auth_encryption_session",
+                        "auth_decryption",
+                        "auth_session_limit",
+                        "auth_other",
+                    ] {
+                        expected.push(format!(
+                            "shamir_jack_connections_total{{result=\"{result}\"}} 0"
+                        ));
+                    }
+                    for outcome in ["answered", "refused", "not_run", "not_shown", "lost"] {
+                        expected.push(format!(
+                            "shamir_jack_requests_total{{outcome=\"{outcome}\"}} 0"
+                        ));
+                    }
+                    expected.push("shamir_jack_sessions 0".to_owned());
+                    for sample in expected {
+                        let (metric, want_zero) = sample.rsplit_once(' ').expect("sample value");
+                        let rendered = body
+                            .lines()
+                            .find(|line| line.starts_with(metric))
+                            .unwrap_or_else(|| panic!("missing startup sample {metric}"));
+                        let value = rendered.rsplit_once(' ').expect("rendered metric value").1;
+                        assert_eq!(value, want_zero, "startup metric was not zero: {rendered}");
+                    }
+                    assert!(jack.port() != 0);
+                    shutdown(handle).await;
+                });
+        })
+        .expect("spawn test thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+#[test]
 fn load_metrics_scrape_live_sources_from_this_boot() {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)

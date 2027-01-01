@@ -81,6 +81,8 @@ impl Object {
                     format!("{kind} {name}")
                 } else if *kind == "all sessions" {
                     "all sessions".to_owned()
+                } else if *kind == "on" {
+                    format!("on {name}")
                 } else if *kind == "group" && name == "none" {
                     format!("{kind} {name}")
                 } else {
@@ -382,22 +384,18 @@ fn operation_object(op: &BatchOp, db: &str) -> Object {
             },
             ("user id", op.user.to_string()),
         ]),
-        BatchOp::CreateFunction(op) => Object::new(vec![
-            named("database", db),
-            named("function", &op.create_function),
-        ]),
-        BatchOp::CreateValidator(op) => Object::new(vec![
-            named("database", db),
-            named("validator", &op.create_validator),
-        ]),
-        BatchOp::DropFunction(op) => Object::new(vec![
-            named("database", db),
-            named("function", &op.drop_function),
-        ]),
-        BatchOp::DropValidator(op) => Object::new(vec![
-            named("database", db),
-            named("validator", &op.drop_validator),
-        ]),
+        BatchOp::CreateFunction(op) => {
+            Object::new(vec![named("server-wide function", &op.create_function)])
+        }
+        BatchOp::CreateValidator(op) => {
+            Object::new(vec![named("server-wide validator", &op.create_validator)])
+        }
+        BatchOp::DropFunction(op) => {
+            Object::new(vec![named("server-wide function", &op.drop_function)])
+        }
+        BatchOp::DropValidator(op) => {
+            Object::new(vec![named("server-wide validator", &op.drop_validator)])
+        }
         BatchOp::DropReplicationProfile(op) => Object::new(vec![named(
             "replication profile",
             &op.drop_replication_profile,
@@ -415,8 +413,8 @@ fn operation_object(op: &BatchOp, db: &str) -> Object {
 fn request_object(request: &DbRequest) -> Object {
     match request {
         DbRequest::CreateScramUser { name, .. } => Object::new(vec![("user", name.clone())]),
-        DbRequest::SetSuperuser { user, .. } | DbRequest::SetReplicator { user, .. } => {
-            Object::new(vec![("user", user.clone())])
+        DbRequest::SetSuperuser { user, on, .. } | DbRequest::SetReplicator { user, on, .. } => {
+            Object::new(vec![("user", user.clone()), ("on", on.to_string())])
         }
         DbRequest::KickSessions { user, session, .. } => {
             let mut parts = vec![("user", user.clone())];

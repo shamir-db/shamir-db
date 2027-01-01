@@ -45,6 +45,7 @@ struct Keys {
     bob: Arc<dyn Signer>,
     inactive_kid: Option<String>,
     inactive_verified: Arc<AtomicUsize>,
+    inactive_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl JackKeyStore for Keys {
@@ -60,7 +61,7 @@ impl JackKeyStore for Keys {
     }
 
     fn is_active(&self, key_id: &str) -> bool {
-        self.inactive_kid.as_deref() != Some(key_id)
+        self.inactive_kid.as_deref() != Some(key_id) || self.inactive_active.load(Ordering::Acquire)
     }
 
     fn inactive_key_verified(&self, key_id: &str, _user_name: &str, _peer: IpAddr) {
@@ -346,6 +347,7 @@ pub(super) async fn start_server_options(
     let calls = Arc::new(AtomicUsize::new(0));
     let receipts = Receipts::default();
     let inactive_verified = Arc::new(AtomicUsize::new(0));
+    let inactive_active = Arc::new(std::sync::atomic::AtomicBool::new(!control.inactive));
     let inactive_kid = control.inactive.then(|| signer.kid().to_owned());
     let task = tokio::spawn(serve_from(
         listener,
@@ -356,6 +358,7 @@ pub(super) async fn start_server_options(
                 bob: bob(),
                 inactive_kid,
                 inactive_verified: Arc::clone(&inactive_verified),
+                inactive_active: Arc::clone(&inactive_active),
             }),
             dispatcher: Arc::new(Dispatch {
                 reply,
@@ -699,6 +702,8 @@ pub(super) struct PipeServer {
     handler: Arc<RequestHandler>,
     hosts: Arc<AddressAdmission>,
     pub(super) signer: Arc<dyn Signer>,
+    inactive_active: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) inactive_verified: Arc<AtomicUsize>,
 }
 
 pub(super) struct PipeConnection {
@@ -720,13 +725,15 @@ impl PipeServer {
         .unwrap();
         let signer: Arc<dyn Signer> = Arc::new(InMemorySigner::from_seed(&[51; 32]).unwrap());
         let inactive_verified = Arc::new(AtomicUsize::new(0));
+        let inactive_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let handler = request_handler(
             &config,
             Arc::new(Keys {
                 alice: Arc::clone(&signer),
                 bob: bob(),
-                inactive_kid: None,
+                inactive_kid: Some(signer.kid().to_owned()),
                 inactive_verified: Arc::clone(&inactive_verified),
+                inactive_active: Arc::clone(&inactive_active),
             }),
             Arc::new(dispatch),
             &[93; 32],
@@ -742,7 +749,17 @@ impl PipeServer {
                 limits.per_address_window,
             )),
             signer,
+            inactive_active,
+            inactive_verified,
         }
+    }
+
+    pub(super) fn set_active(&self, active: bool) {
+        self.inactive_active.store(active, Ordering::Release);
+    }
+
+    pub(super) fn rejected_verification_checks(&self) -> usize {
+        self.handler.rejected_verification_checks()
     }
 
     /// Opens a connection of the host 192.0.2.`host` over a pipe of `room` bytes each way.
@@ -784,6 +801,24 @@ impl PipeConnection {
             .await
             .expect("the server does not take the input")
             .unwrap();
+    }
+
+    /// Reads and validates the interim 100 response to a head that uses `Expect: 100-continue`.
+    pub(super) async fn continue_signal(&mut self) {
+        let mut interim = Vec::new();
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                let mut byte = [0];
+                self.peer.read_exact(&mut byte).await.unwrap();
+                interim.push(byte[0]);
+                if interim.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the server neither continued nor refused the request");
+        assert!(interim.starts_with(b"HTTP/1.1 100 "), "{interim:?}");
     }
 
     /// Reads until the server ends its side.

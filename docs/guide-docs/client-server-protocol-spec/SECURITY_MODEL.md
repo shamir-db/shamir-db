@@ -130,10 +130,7 @@ revocations.
 A request cannot be replayed, also not after a restart; the exception is an unencrypted
 request of `encryption: optional`, when the clock of the server was ahead and was set
 back before a restart. After a write, every unsigned answer—including HTTP 503—leaves the
-outcome unknown; its status or body is not proof that the write did not run. Do not read
-or repeat immediately. Wait from signing for at least `30 seconds +
-security.query_limits.max_execution_time_secs + 30 seconds` (120 seconds with the default
-60-second execution limit), then reconcile the affected data and send only what is missing.
+outcome unknown; its status or body is not proof that the write did not run. After an uncertain write outcome, do not read or retry until 30 seconds for signature acceptance + 30 seconds for clock skew + `security.query_limits.max_execution_time_secs` + 30 seconds of margin have elapsed from signing (150 seconds with the default 60-second execution limit).
 A verified signed `not_applied` is distinct: it proves no change, and the request may be
 retried only when `retryable` is true. Prefer safe idempotent writes or `expected_version`
 to make recovery safer. Details and the limits of these promises:

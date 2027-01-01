@@ -174,6 +174,14 @@ impl From<SessionRefusal> for Refusal {
                 WireFaultCode::ServerBusy,
                 "this key sends requests faster than it may; wait a second",
             ),
+            SessionRefusal::KeyOpeningRateLimited => Self::not_now(
+                WireFaultCode::ServerBusy,
+                "this key reached its limit of 2 openings per second; wait a second",
+            ),
+            SessionRefusal::SubnetRateLimited => Self::not_now(
+                WireFaultCode::ServerBusy,
+                "this network reached its limit of 50 openings per second; wait a second",
+            ),
             SessionRefusal::Unavailable => Self::not_now(
                 WireFaultCode::Internal,
                 "the server could not open a session",
